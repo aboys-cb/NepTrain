@@ -103,7 +103,7 @@ def test_incar_roundtrips_nlspline(tmp_path, value):
     written = Vasp()
     read_vasp_input(written, path)
     assert written.input_params["custom"]["nlspline"] == value
-    assert written.float_params["encut"] == 600
+    assert written.asdict()["inputs"]["encut"] == 600
 
 
 @pytest.mark.parametrize("setting", [
