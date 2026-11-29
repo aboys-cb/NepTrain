@@ -1999,10 +1999,12 @@ def slurm_workflow(tmp_path, monkeypatch, legacy_workflow_protocol, request):
         f"    label: {{executor: slurm, host: login, work_root: {remote}, "
         f"partition: cpu, labeling_resource_path: {resources}, cpus_per_task: 4}}",
     )
-    if getattr(request, "param", "label") == "explore":
+    mode = getattr(request, "param", "label")
+    if mode in {"explore", "packed"}:
+        cells = (4.0, 4.2, 4.4) if mode == "packed" else (4.0, 4.2)
         ase_write(
             tmp_path / "structures.xyz",
-            [Atoms("Fe", cell=[a] * 3, pbc=True) for a in (4.0, 4.2)],
+            [Atoms("Fe", cell=[a] * 3, pbc=True) for a in cells],
             format="extxyz",
         )
         start = text.index("    - id: default\n")
@@ -2020,6 +2022,9 @@ def slurm_workflow(tmp_path, monkeypatch, legacy_workflow_protocol, request):
             "partition: DSPRHBM, qos: huge-cpu, cpus_per_task: 1, "
             "directives: [--ntasks=4]}\n    md-local: {executor: process}",
         )
+    if mode == "packed":
+        text = text.replace("cpus_per_task: 1, directives: [--ntasks=4]",
+                            "gpus_per_node: 1, tasks_per_job: 2, mpi_ranks: 4")
     config.write_text(text)
     prep = prepare_workflow(config, initial, tmp_path / "workflow")
     scheduler = tmp_path / "scheduler"
@@ -2183,6 +2188,71 @@ def test_resume_md_array_reuses_receipt_and_retries_only_failed_trajectory(
     assert second["task_id"] != old_task_id
     assert second["handle"]["execution_id"] == "102"
     assert second["retry_history"][-1]["handle"]["execution_id"] == "101_1"
+
+
+@pytest.mark.parametrize("slurm_workflow", ["packed"], indirect=True)
+def test_packed_md_dispatch_and_partial_failure_recovery(slurm_workflow):
+    _, scheduler, network, _, open_controller = slurm_workflow
+    controller = open_controller()
+    controller.tick()
+    network["lose_reply"] = True
+    with pytest.raises(ExecutionError, match="returned no receipt"):
+        controller.tick()
+    controller = open_controller()
+    controller.tick()
+    _, *tasks = controller.state["current"]["tasks"]
+    assert [item["handle"]["execution_id"] for item in tasks] == ["101_0", "101_0", "101_1"]
+    journal, = (scheduler / "submissions").read_text().splitlines()
+    script = Path(journal) / "submit.sh"
+    assert "#SBATCH --array=0-1" in script.read_text()
+    bundles = [Path(item["handle"]["remote_bundle"]) for item in tasks]
+    for bundle in bundles:
+        spec = json.loads((bundle / "task.json").read_text())
+        assert spec["stage_input"]["mpi_ranks"] == 4
+        assert spec["config"]["md"]["inference_backend"] == "cpu"
+
+    bin_dir = scheduler.parent / "bin"
+    _write(bin_dir / "python3", "#!/bin/sh\necho 2,3,4,5,10,11,12,13\n").chmod(0o755)
+    _write(bin_dir / "taskset", '#!/bin/sh\nset -e\ntest "$1" = -c\n'
+           'export TEST_CPUS="$2"\nshift 2\nexec "$@"\n').chmod(0o755)
+    _write(bin_dir / "neptrain", '#!/bin/sh\nset -e\ntest "$1" = stage-worker\n'
+           'test "$2" = "$PWD"\ntest "$TEST_CPUS" = "$I_MPI_PIN_PROCESSOR_LIST"\n'
+           'echo "$TEST_CPUS $OMP_NUM_THREADS" > dispatch\ntest ! -e fail\n').chmod(0o755)
+    (bundles[1] / "fail").touch()
+    env = dict(os.environ, SLURM_JOB_ID="104", SLURM_ARRAY_JOB_ID="101",
+               SLURM_ARRAY_TASK_ID="0", SLURM_CPUS_ON_NODE="4")
+    assert subprocess.run(["bash", script], env=env).returncode == 2
+    assert not any((bundle / "dispatch").exists() for bundle in bundles)
+    env["SLURM_CPUS_ON_NODE"] = "8"
+    assert subprocess.run(["bash", script], env=env).returncode == 1
+    assert (bundles[1] / "stdout-101_0.log").exists()
+    assert not (bundles[2] / "dispatch").exists()
+    env["SLURM_ARRAY_TASK_ID"] = "1"
+    subprocess.run(["bash", script], env=env, check=True)
+    assert [(bundle / "dispatch").read_text().strip() for bundle in bundles] == [
+        "2,3,4,5 1", "10,11,12,13 1", "2,3,4,5 1",
+    ]
+
+    _write(scheduler / "queue", "101_0|PENDING|\n101_1|PENDING|\n")
+    controller.tick()
+    for index, (item, bundle) in enumerate(zip(tasks, bundles)):
+        state = "FAILED" if index == 1 else "COMPLETED"
+        if state == "COMPLETED":
+            ImmediateExecutor(None, []).launch(StageTask(
+                item["task_id"], controller.workflow_id, 1, "explore", item["target"], Path(item["bundle"]),
+            ))
+        _write(bundle / "execution.json", json.dumps({"state": state}))
+    _write(scheduler / "queue", "")
+    _write(scheduler / "account", "101_0|FAILED|1:0\n101_1|COMPLETED|0:0\n")
+    assert controller.tick().state == "failed"
+    controller.retry()
+    controller.tick()
+    local, first, failed, last = controller.state["current"]["tasks"]
+    assert all(item["collected_bundle"] for item in (local, first, last))
+    assert [first["task_id"], last["task_id"]] == [tasks[0]["task_id"], tasks[2]["task_id"]]
+    assert failed["task_id"] != tasks[1]["task_id"]
+    assert failed["handle"]["execution_id"] == "102"
+    assert failed["retry_history"][-1]["handle"]["execution_id"] == "101_0"
 
 
 @pytest.mark.parametrize("recovery_source", ["receipt", "squeue", "sacct"])

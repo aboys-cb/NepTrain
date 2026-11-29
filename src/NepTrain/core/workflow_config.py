@@ -23,7 +23,7 @@ _RESOURCE_FIELDS = {
     "partition", "qos", "time", "cpus_per_task", "gpus_per_node",
     "memory_ladder", "directives",
 }
-_LAUNCH_FIELDS = {"command", "environment", "setup_script"}
+_LAUNCH_FIELDS = {"command", "environment", "setup_script", "tasks_per_job", "mpi_ranks"}
 _TRAINING_INPUT_ROLES = {
     "training.config_path": "training_config",
     "training.response_path": "training_response",

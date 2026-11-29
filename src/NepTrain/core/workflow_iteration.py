@@ -1656,7 +1656,9 @@ class WorkflowIterationAdapter:
                         "NEPTRAIN_MPIEXEC", "mpirun"
                     ),
                     mpi_ranks=int(
-                        os.environ.get("SLURM_CPUS_PER_TASK", "1")
+                        context.stage_input.get(
+                            "mpi_ranks", os.environ.get("SLURM_CPUS_PER_TASK", "1")
+                        )
                     ),
                     pre_failure_frames=int(
                         candidate_pool.get("pre_failure_frames", 2)

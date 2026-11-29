@@ -7,7 +7,7 @@ Slurm array.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -266,7 +266,7 @@ def _write_operation(
         "structure_id_version": STRUCTURE_ID_VERSION,
         "created_at": _now(),
         "state": "prepared",
-        "target": asdict(target),
+        "target": target.to_mapping(),
         "output": str(output.expanduser().resolve()),
         "max_concurrent": int(max_concurrent),
         "jobs": [dict(item) for item in jobs],

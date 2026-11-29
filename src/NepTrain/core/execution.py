@@ -356,6 +356,17 @@ class ExecutionTarget:
     memory_ladder: tuple[str, ...] = ()
     labeling_resource_path: str | None = None
     environment: Mapping[str, str] = field(default_factory=dict)
+    tasks_per_job: int = 1
+    mpi_ranks: int | None = None
+
+    def to_mapping(self) -> dict[str, Any]:
+        # Keep existing task identities for targets that use the original launcher.
+        value = asdict(self)
+        if self.tasks_per_job == 1:
+            del value["tasks_per_job"]
+        if self.mpi_ranks is None:
+            del value["mpi_ranks"]
+        return value
 
     @classmethod
     def from_mapping(cls, name: str, value: Mapping[str, Any]) -> "ExecutionTarget":
@@ -411,6 +422,13 @@ class ExecutionTarget:
             raise ExecutionError(
                 f"Slurm execution target {name} requires partition"
             )
+        width = value.get("tasks_per_job", 1)
+        ranks = value.get("mpi_ranks")
+        for field_name in ("tasks_per_job", "mpi_ranks"):
+            if field_name in value:
+                number = value[field_name]
+                if type(number) is not int or number < 1 or executor != "slurm":
+                    raise ExecutionError(f"{name}.{field_name} requires Slurm and a positive integer")
         cpus = value.get("cpus_per_task")
         gpus = value.get("gpus_per_node")
         if cpus is not None and int(cpus) < 1:
@@ -505,6 +523,8 @@ class ExecutionTarget:
             cpus_per_task=int(cpus) if cpus is not None else None,
             gpus_per_node=int(gpus) if gpus is not None else None,
             directives=directives,
+            tasks_per_job=width,
+            mpi_ranks=ranks,
             memory_ladder=memory_ladder,
             labeling_resource_path=(
                 str(labeling_resource_path)
@@ -660,6 +680,12 @@ def build_stage_task(
         stage == "label"
         and resolved_stage_input.get("empty_selection") is True
     )
+    if stage == "explore" and (target.tasks_per_job > 1 or target.mpi_ranks is not None):
+        md = portable_config.setdefault("md", {})
+        if md.get("backend", "lammps") != "lammps" or md.get("inference_backend") == "cuda":
+            raise ExecutionError("Slurm MD packing requires CPU LAMMPS")
+        md["inference_backend"] = "cpu"
+        resolved_stage_input["mpi_ranks"] = target.mpi_ranks or 1
     if stage == "explore" and requested_route_id:
         portable_config["sampling"]["routes"] = [
             route
@@ -854,7 +880,7 @@ def build_stage_task(
         "identity": identity,
         "config": portable_config,
         "target": {
-            **asdict(target),
+            **target.to_mapping(),
             "setup_script": (
                 "target-setup.sh"
                 if (temporary / "target-setup.sh").is_file()
@@ -2197,6 +2223,56 @@ def _worker_command(target: ExecutionTarget, bundle: str) -> str:
     return shlex.join([*shlex.split(target.command), "stage-worker", bundle])
 
 
+def _packed_md_command(
+    target: ExecutionTarget, bundles: Sequence[str], packaged_setup: bool, setup: str | None,
+) -> str:
+    """Divide a single-node allocation among independent local MPI runs."""
+    ranks = target.mpi_ranks or 1
+    worker = [
+        "set -eo pipefail",
+        'cd "$1"',
+        'source "$1/target-setup.sh"' if packaged_setup else setup,
+        *(f"export {key}={shlex.quote(value)}" for key, value in target.environment.items()),
+        "export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1",
+        # Intel MPI must fork on this node without requesting a nested Slurm step.
+        "export I_MPI_HYDRA_BOOTSTRAP=fork I_MPI_HYDRA_RMK=user I_MPI_PIN_RESPECT_CPUSET=1",
+        'unset I_MPI_PIN_DOMAIN',
+        'export I_MPI_PIN=1 I_MPI_PIN_PROCESSOR_LIST="$2"',
+        f'echo "CPU MD: {ranks} MPI rank(s), logical CPUs $2"',
+        shlex.join([*shlex.split(target.command), "stage-worker"]) + ' "$1"',
+    ]
+    shell = shlex.quote("\n".join(line for line in worker if line))
+    return f"""bundles=({shlex.join(bundles)})
+start=$(( ${{SLURM_ARRAY_TASK_ID:-0}} * {target.tasks_per_job} ))
+batch=( "${{bundles[@]:start:{target.tasks_per_job}}}" )
+required=$(( ${{#batch[@]}} * {ranks} ))
+if (( ${{SLURM_JOB_NUM_NODES:-1}} != 1 || ${{SLURM_CPUS_ON_NODE:?}} < required )); then
+  echo "CPU MD needs one node and $required allocated CPUs for this batch" >&2
+  exit 2
+fi
+# Use only CPUs in the Slurm batch process's actual affinity mask.
+allowed=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')
+IFS=, read -r -a cpus <<< "$allowed"
+if (( ${{#cpus[@]}} < required || ${{#cpus[@]}} > SLURM_CPUS_ON_NODE )); then
+  echo "Cannot partition the batch CPU affinity ($allowed) within $SLURM_CPUS_ON_NODE allocated CPUs" >&2
+  exit 2
+fi
+log_id=${{SLURM_JOB_ID}}
+if [[ -n "${{SLURM_ARRAY_JOB_ID:-}}" ]]; then log_id="${{SLURM_ARRAY_JOB_ID}}_${{SLURM_ARRAY_TASK_ID}}"; fi
+pids=()
+offset=0
+for bundle in "${{batch[@]}}"; do
+  slot=$(IFS=,; echo "${{cpus[*]:offset:{ranks}}}")
+  taskset -c "$slot" bash -c {shell} _ "$bundle" "$slot" > "$bundle/stdout-$log_id.log" 2>&1 &
+  pids+=("$!")
+  offset=$((offset + {ranks}))
+done
+status=0
+for pid in "${{pids[@]}}"; do wait "$pid" || status=1; done
+exit "$status"
+"""
+
+
 def _pid_matches_bundle(pid: int, bundle: str) -> bool:
     environment = os.environ.copy()
     environment["COLUMNS"] = "10000"
@@ -2748,7 +2824,12 @@ cat "$bundle/execution.json"
             bundles = tuple(str(task.bundle) for task in tasks)
         name = f"nt-{first.stage}-{submission_id}"
         journal = f"{parent}/.{name}"
-        is_array = len(tasks) > 1
+        packed = first.stage == "explore" and (
+            self.target.tasks_per_job > 1 or self.target.mpi_ranks is not None
+        )
+        width = self.target.tasks_per_job if packed else 1
+        jobs = (len(tasks) + width - 1) // width
+        is_array = jobs > 1
 
         def transact(mode: str, script: str = "") -> str:
             # Claim before sbatch. An inconclusive claim must never be submitted again.
@@ -2849,7 +2930,10 @@ fi
                 _prepare_setup(self.target, task)
             setup = setup_line(self.target.setup_script, local=self.target.host is None)
             packaged_setup = (first.bundle / "target-setup.sh").is_file()
-            if is_array:
+            if packed:
+                command = _packed_md_command(self.target, bundles, packaged_setup, setup)
+                setup = ""
+            elif is_array:
                 dispatch = ['case "$SLURM_ARRAY_TASK_ID" in']
                 dispatch.extend(
                     f"  {index}) neptrain_bundle={shlex.quote(bundle)} ;;"
@@ -2874,14 +2958,17 @@ fi
                 if packaged_setup:
                     setup = f"source {shlex.quote(f'{bundles[0]}/target-setup.sh')}"
                 command = _worker_command(self.target, bundles[0])
+            workdir = journal if packed or is_array else bundles[0]
+            output = "stdout-%j.log"
+            if is_array:
+                output = "scheduler-%A_%a.log"
+            elif packed:
+                output = "scheduler-%j.log"
             script = render_script(
                 SlurmScript(
                     job_name=name,
-                    output_path=(
-                        f"{journal}/scheduler-%A_%a.log"
-                        if is_array else f"{bundles[0]}/stdout-%j.log"
-                    ),
-                    workdir=journal if is_array else bundles[0],
+                    output_path=f"{workdir}/{output}",
+                    workdir=workdir,
                     command=command,
                     partition=str(self.target.partition),
                     time_limit=self.target.time,
@@ -2891,7 +2978,7 @@ fi
                     directives=directives,
                     environment=self.target.environment,
                     setup_line=setup,
-                    array=f"0-{len(tasks) - 1}" if is_array else None,
+                    array=f"0-{jobs - 1}" if is_array else None,
                 )
             )
             self.transport.deploy_many(tasks, resolved_root=root)
@@ -2916,7 +3003,7 @@ fi
                 task.task_id,
                 self.target.name,
                 "slurm",
-                f"{job_id}_{index}" if is_array else job_id,
+                f"{job_id}_{index // width}" if is_array else job_id,
                 str(task.bundle),
                 remote_bundle=bundle if self.target.host else None,
                 metadata={"job_name": name, "submission_dir": journal},
@@ -3185,7 +3272,7 @@ done
 if [ "${#valid_ids[@]}" -eq 0 ]; then
   exit 0
 fi
-csv=$(IFS=,; printf '%s' "${valid_ids[*]}")
+csv=$(printf '%s\n' "${valid_ids[@]}" | sort -u | paste -sd, -)
 queue_options=(--format '%A|%T|%N')
 account_csv=$csv
 account_format='JobIDRaw,State,ExitCode'
@@ -3446,7 +3533,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 exit 0
 """,
-            *(handle.execution_id for handle in active_handles),
+            *dict.fromkeys(handle.execution_id for handle in active_handles),
         )
         refreshed = self.inspect_many(active_handles)
         if len(refreshed) != len(active_handles):

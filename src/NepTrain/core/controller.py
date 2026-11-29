@@ -370,6 +370,8 @@ class PersistentController:
             setup = str(bundle / setup)
         return replace(
             target, command=saved.get("command", target.command),
+            tasks_per_job=saved.get("tasks_per_job", 1),
+            mpi_ranks=saved.get("mpi_ranks"),
             environment=saved.get("environment", {}), setup_script=setup,
         )
 
@@ -381,6 +383,7 @@ class PersistentController:
         return canonical_sha256({
             "target": target.name, "command": target.command,
             "environment": dict(target.environment), "setup": setup,
+            "tasks_per_job": target.tasks_per_job, "mpi_ranks": target.mpi_ranks,
         })
 
     def _save(self) -> None:

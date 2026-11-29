@@ -146,6 +146,28 @@ execution:
 
 TorchNEP 训练会按任务内可见 GPU 数自动启用单节点多卡 DDP；训练 target 只需申请相应的 `gpus_per_node`，保留 `--nodes=1` 和 `--ntasks=1`。批量语义、单卡选择和环境要求见[独立步骤中的训练说明](manual.md)。
 
+在 Sai 的 GPU 分区运行 CPU LAMMPS 采样时，在现有 `execution` 配置中指定采样 target。例如，1 张卡随配 8 个逻辑 CPU，每个作业同时跑 2 条轨迹，每条用 4 个 MPI 进程：
+
+```yaml
+execution:
+  stage_targets:
+    sampling: md
+  targets:
+    md:
+      executor: slurm
+      partition: 16V100
+      qos: rush-1o2gpu
+      gpus_per_node: 1
+      directives: ["--account=caep-xuben", "--nodes=1", "--ntasks=1"]
+      setup_script: ./env-lammps.sh
+      tasks_per_job: 2
+      mpi_ranks: 4
+```
+
+在能运行 NepTrain 的 setup 脚本中加入 `module use /org/caep-xuben/share/makefiles` 和 `module load lammps/nep-cpu-release`。默认启动命令为 `mpirun -np 4 lmp …`。将 `mpi_ranks` 改为 2 后，每条用 `mpirun -np 2`；设为 1 时直接启动 `lmp`。如需指定程序，可通过 `NEPTRAIN_LMP_COMMAND` 和 `NEPTRAIN_MPIEXEC` 分别设置 LAMMPS 和 MPI 启动器。
+
+`tasks_per_job` 是单个作业内的轨迹上限。超过上限的轨迹分到后续 Slurm 数组元素，末组有几条就跑几条。工作流为同组轨迹划分互不重叠的逻辑 CPU，每个 MPI 进程使用一个 OpenMP 线程。单节点实际分配的 CPU 数须能容纳本组轨迹；资源不足时作业会在启动 LAMMPS 前报错。在 Sai 此分区让调度器按卡分配 CPU，省略 `cpus_per_task`。两个参数都省略时沿用原采样启动方式。
+
 默认情况下，全部 route 使用 `execution.stage_targets.sampling`。需要把某条
 route 送到另一台 Slurm 平台时，只写例外映射：
 
@@ -801,7 +823,7 @@ neptrain workflow resume workflow
 `memory_ladder`，以及仅用于申请资源的 Slurm `directives`。这些资源修改用于随后提交的任务，
 已提交或正在运行的作业保持原来的资源申请。主机、执行器以及执行目标的增删仍不支持直接修改。
 
-已有执行目标的 `command`、`environment`、`setup_script` 路径和脚本内容也可以修改。
+已有执行目标的 `command`、`environment`、`setup_script` 路径和脚本内容，以及采样目标的 `tasks_per_job` 和 `mpi_ranks` 也可以修改。
 恢复时会提示这些修改可能改变程序版本或数值环境，并保存新版本，无需手动维护哈希。
 环境变量值在提示和变更记录中隐藏。新的启动设置只用于随后新建的任务包；已经准备、排队或
 运行的任务保留其保存的启动设置，恢复不会自动重提这些作业，也不会重算历史结果。

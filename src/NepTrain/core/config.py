@@ -130,6 +130,8 @@ _TARGET_FIELDS = {
     "time",
     "cpus_per_task",
     "gpus_per_node",
+    "tasks_per_job",
+    "mpi_ranks",
     "directives",
     "memory_ladder",
     "labeling_resource_path",
@@ -950,6 +952,12 @@ def validate_config(config: Mapping[str, Any]) -> None:
             "execution.sampling_route_targets refers to unknown targets: "
             + ", ".join(str(value) for value in unknown_sampling_targets)
         )
+
+    for name in {routes["sampling"], *route_targets.values()}:
+        target = parsed_targets[name]
+        if target.tasks_per_job > 1 or target.mpi_ranks is not None:
+            if md.get("backend", "lammps") != "lammps" or md.get("inference_backend") == "cuda":
+                raise ConfigError(f"execution.targets.{name} MD packing requires CPU LAMMPS")
 
 
 def load_config(path: str | Path) -> tuple[dict[str, Any], list[str]]:

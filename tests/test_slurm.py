@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import subprocess
 
+import pytest
+
 from NepTrain.core.slurm import (
     SlurmScript,
     SlurmSubmissionError,
@@ -14,7 +16,17 @@ from NepTrain.core.slurm import (
     submit_job,
     submission_is_throttled,
 )
-from NepTrain.core.execution import ExecutionTarget
+from NepTrain.core.execution import ExecutionError, ExecutionTarget
+
+
+@pytest.mark.parametrize("field,value", [
+    ("mpi_ranks", 0), ("mpi_ranks", 2.5), ("tasks_per_job", True),
+])
+def test_md_packing_requires_positive_integer_on_slurm(field, value):
+    with pytest.raises(ExecutionError, match=field):
+        ExecutionTarget.from_mapping("md", {"executor": "slurm", "partition": "gpu", field: value})
+    with pytest.raises(ExecutionError, match=field):
+        ExecutionTarget.from_mapping("md", {"executor": "process", field: 2})
 
 
 def test_execution_target_normalizes_sexagesimal_yaml_time():
