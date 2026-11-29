@@ -1,6 +1,7 @@
 """ASE I/O for NepTrain datasets with GPUMD row-major virials."""
 
 from copy import copy
+from io import StringIO
 import re
 
 import numpy as np
@@ -47,6 +48,31 @@ def read_atoms(path, index=None, *, format=None):
 def iread_extxyz(path, index=":"):
     """Stream EXTXYZ structures with row-major virials."""
     return iread(path, index=index, format="extxyz", properties_parser=_read_header)
+
+
+def extxyz_offsets(path):
+    """Locate raw trajectory occurrences for later random-access label requests."""
+    offsets = []
+    with open(path, "rb") as stream:
+        while line := stream.readline():
+            if not line.strip():
+                continue
+            offsets.append(stream.tell() - len(line))
+            for _ in range(1 + int(line)):
+                if not stream.readline():
+                    raise ValueError("incomplete EXTXYZ frame")
+    return np.asarray(offsets, dtype=np.int64)
+
+
+def read_extxyz_at(path, offsets):
+    frames = []
+    with open(path, "rb") as stream:
+        for offset in offsets:
+            stream.seek(int(offset))
+            first = stream.readline()
+            block = first + b"".join(stream.readline() for _ in range(1 + int(first)))
+            frames.append(read_atoms(StringIO(block.decode()), format="extxyz"))
+    return frames
 
 
 def _encode_frame(atoms):

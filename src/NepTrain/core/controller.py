@@ -750,6 +750,94 @@ class PersistentController:
         self._save()
         return len(handles)
 
+    def _append_label_tasks(self, current, plan, context, frames, start):
+        size = int(
+            self.config.get("labeling", {}).get(
+                "structures_per_job", DEFAULT_STRUCTURES_PER_LABEL_JOB
+            )
+        )
+        target_name = self.stage_targets["labeling"]
+        tasks = []
+        for offset in range(start, len(frames), size):
+            stop = min(offset + size, len(frames))
+            indices = list(range(offset, stop))
+            batch = len(current["tasks"]) + len(tasks) + 1
+            stage_input = {"batch_index": batch, "frame_indices": indices}
+            if start or current.get("extra_count"):
+                stage_input["request_sha256"] = current["request_sha256"]
+            task = build_stage_task(
+                self.workspace.tasks_dir,
+                workflow_root=self.workspace.root,
+                workflow_id=self.workflow_id,
+                generation=plan.generation,
+                stage="label",
+                attempt=current["attempt"],
+                target=self.targets[target_name],
+                plan=plan,
+                config=self.config,
+                initial_training=self.initial_training,
+                context=context,
+                workflow_instance_id=self.manifest["instance_id"],
+                stage_input=stage_input,
+            )
+            name = (
+                f"{offset + 1:06d}-{frames[offset].get_chemical_formula()}"
+                if len(indices) == 1
+                else f"{offset + 1:06d}-{stop:06d}"
+            )
+            tasks.append(
+                {
+                    "task_id": task.task_id,
+                    "batch_index": batch,
+                    "frame_indices": indices,
+                    "display_name": name,
+                    "target": target_name,
+                    "bundle": str(task.bundle),
+                    "handle": None,
+                }
+            )
+        current["tasks"].extend(tasks)
+
+    @staticmethod
+    def _label_request_context(current, context):
+        if current.get("request_path"):
+            path = Path(current["request_path"])
+            if file_sha256(path) != current["request_sha256"]:
+                raise ControllerError(
+                    "floating label request manifest changed after dispatch"
+                )
+            context = replace(
+                context, artifacts={**context.artifacts, "selected_input": path}
+            )
+        return context
+
+    def _extend_label_group(self, current, plan, context, outcomes):
+        from .workflow_iteration import WorkflowIterationAdapter
+
+        extra_count = current.get("extra_count", 0)
+        if extra_count >= plan.max_extra_selected:
+            return False
+        adapter = WorkflowIterationAdapter(
+            self.config,
+            initial_training=self.initial_training,
+            base_dir=self.workspace.root,
+        )
+        wave = adapter.next_label_wave(context, outcomes, extra_count=extra_count)
+        if wave is None:
+            return False
+        path, frames = wave
+        start = current["base_count"] + extra_count
+        current.update(
+            request_path=str(path),
+            request_sha256=file_sha256(path),
+            extra_count=len(frames) - current["base_count"],
+        )
+        context = replace(
+            context, artifacts={**context.artifacts, "selected_input": path}
+        )
+        self._append_label_tasks(current, plan, context, frames, start)
+        return True
+
     def _tick_task_group(
         self,
         current: dict[str, Any],
@@ -1272,15 +1360,30 @@ class PersistentController:
             if item.generation == int(current["generation"])
         )
         _, context = self.generation_controller.stage_context(plan, stage)
+        context = self._label_request_context(current, context)
         collected_items = [
             item for item in current["tasks"] if item.get("collected_bundle")
         ]
         outcomes: list[StageOutcome] = []
         successful_items = []
         invalid_results = []
+        check_receipts = stage == "label" and "coverage_features" in context.artifacts
+        if check_receipts:
+            from .scientific_data import ScientificDataError, structure_id
+            from .workflow_iteration import WorkflowIterationAdapter, WorkflowIterationError
+            requested_ids = [structure_id(f) for f in read_atoms(context.artifacts["selected_input"], index=":")]
+            protocol = json.loads(context.artifacts["selection_result"].read_text()).get("dft_protocol_sha256")
         for item in collected_items:
             try:
                 _, outcome = load_stage_result(item["collected_bundle"])
+                if check_receipts:
+                    try:
+                        received = WorkflowIterationAdapter.dft_receipt(
+                            outcome.artifacts, backend=self.config["labeling"]["backend"], protocol=protocol)
+                        if list(received) != [requested_ids[i] for i in item["frame_indices"]]:
+                            raise WorkflowIterationError("label receipt belongs to a different requested input")
+                    except (WorkflowIterationError, ScientificDataError, ValueError, KeyError, OSError) as error:
+                        raise ExecutionError(str(error)) from error
             except ExecutionError as error:
                 invalid_bundle = item.pop("collected_bundle")
                 item.pop("completed_at", None)
@@ -1316,6 +1419,10 @@ class PersistentController:
                 if item.get("terminal_failure")
                 and not item.get("retryable", True)
             ]
+        if stage == "label" and plan.max_extra_selected and self._extend_label_group(current, plan, context, outcomes):
+            self.state["state"] = "launching"
+            self._save()
+            return ControllerTick("launching", plan.generation, stage, detail="planned additional coverage labels")
         if not successful_items:
             self.state["state"] = "stalled"
             self.state["reason"] = (
@@ -1347,6 +1454,7 @@ class PersistentController:
                 merged = adapter.merge_label_outcomes(
                     context,
                     outcomes,
+                    base_count=current.get("base_count") if plan.max_extra_selected else None,
                     successful_frame_indices=[
                         int(index)
                         for item in successful_items
@@ -1708,84 +1816,29 @@ class PersistentController:
             self.state["state"] = "launching"
             self._save()
             return self.tick(should_stop=should_stop)
-        if (
-            stage == "label"
-            and self.config.get("labeling", {}).get("backend", "vasp")
-            in {"vasp", "abacus"}
-            and context.artifacts["selected_input"].stat().st_size > 0
-        ):
-            frames = read_atoms(context.artifacts["selected_input"], index=":")
-            if not isinstance(frames, list):
-                frames = [frames]
-            structures_per_job = int(
-                self.config.get("labeling", {}).get(
-                    "structures_per_job",
-                    DEFAULT_STRUCTURES_PER_LABEL_JOB,
-                )
-            )
-            maximum = int(
-                self.config.get("labeling", {}).get(
-                    "max_concurrent",
-                    DEFAULT_MAX_CONCURRENT,
-                )
-            )
+        if stage == "label" and self.config.get("labeling", {}).get("backend", "vasp") in {"vasp", "abacus"}:
+            source = context.artifacts["selected_input"]
+            frames = read_atoms(source, index=":") if source.stat().st_size else []
+            base_count = len(frames)
             target_name = self.stage_targets["labeling"]
             target = self.targets[target_name]
-            attempt = self._attempt(plan.generation, stage)
-            tasks = []
-            for start in range(0, len(frames), structures_per_job):
-                stop = min(start + structures_per_job, len(frames))
-                batch_index = start // structures_per_job + 1
-                task = build_stage_task(
-                    self.workspace.tasks_dir,
-                    workflow_root=self.workspace.root,
-                    workflow_id=self.workflow_id,
-                    generation=plan.generation,
-                    stage=stage,
-                    attempt=attempt,
-                    target=target,
-                    plan=plan,
-                    config=self.config,
-                    initial_training=self.initial_training,
-                    context=context,
-                    workflow_instance_id=self.manifest["instance_id"],
-                    stage_input={
-                        "batch_index": batch_index,
-                        "frame_indices": list(range(start, stop)),
-                    },
-                )
-                display_name = (
-                    f"{start + 1:06d}-{frames[start].get_chemical_formula()}"
-                    if stop - start == 1
-                    else f"{start + 1:06d}-{stop:06d}"
-                )
-                tasks.append(
-                    {
-                        "task_id": task.task_id,
-                        "batch_index": batch_index,
-                        "frame_indices": list(range(start, stop)),
-                        "display_name": display_name,
-                        "target": target_name,
-                        "bundle": str(task.bundle),
-                        "handle": None,
-                    }
-                )
-            self.state["current"] = {
-                "kind": "task_group",
-                "generation": plan.generation,
-                "stage": stage,
-                "resource": "labeling",
-                "attempt": attempt,
-                "max_concurrent": maximum,
-                "tasks": tasks,
-                "created_at": _now(),
+            current = {
+                "kind": "task_group", "generation": plan.generation, "stage": stage,
+                "resource": "labeling", "attempt": self._attempt(plan.generation, stage),
+                "max_concurrent": int(self.config.get("labeling", {}).get("max_concurrent", DEFAULT_MAX_CONCURRENT)),
+                "tasks": [], "created_at": _now(), "base_count": base_count,
             }
             if target.executor == "slurm":
-                # An active group from an older controller may have unrecorded single jobs.
-                self.state["current"]["slurm_label_arrays"] = True
-            self.state["state"] = "launching"
-            self._save()
-            return self.tick(should_stop=should_stop)
+                current["slurm_label_arrays"] = True
+            if frames:
+                self._append_label_tasks(current, plan, context, frames, 0)
+            elif plan.max_extra_selected:
+                self._extend_label_group(current, plan, context, [])
+            if current["tasks"]:
+                self.state["current"] = current
+                self.state["state"] = "launching"
+                self._save()
+                return self.tick(should_stop=should_stop)
         empty_label = bool(
             stage == "label"
             and context.artifacts["selected_input"].stat().st_size == 0
@@ -1889,6 +1942,7 @@ class PersistentController:
                     plan,
                     str(current["stage"]),
                 )
+                context = self._label_request_context(current, context)
                 new_attempt = int(current.get("attempt", 1)) + 1
                 retried = 0
                 for item in current["tasks"]:

@@ -439,3 +439,139 @@ def test_update_pauses_one_route_keeps_other_route_running_then_reports_diagnosi
             break
     else:
         pytest.fail("workflow still runnable after the healthy route completed")
+
+
+@pytest.mark.parametrize("partial_success", [False, True])
+def test_dft_route_history_uses_only_successful_per_attempt_coverage(
+    route_config, tmp_path, partial_success
+):
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from NepTrain.core.content_addressing import file_sha256
+    from NepTrain.core.trajectory_coverage import build_coverage
+
+    initial = Path(route_config["routes"][0]["structures"][0])
+    adapter = WorkflowIterationAdapter(
+        {"labeling": {"backend": "vasp"}, "sampling": route_config},
+        initial_training=initial,
+    )
+    route = adapter.routes[0]
+    attempts = adapter.scenario_ladders[route.route_id].schedule(
+        ["one", "two", "three"],
+        route_id=route.route_id,
+        route_fingerprint=route.fingerprint,
+        template_sha256=route.template_sha256,
+        pressure=0,
+        generation=1,
+        seed=1,
+        limit=3,
+        model_id="m",
+    )
+    a, b, c = [v.attempt_id for v in attempts]
+
+    def point(x, owner, step):
+        f = Atoms("Fe", positions=[[x, 0.0, 0.0]], cell=[30] * 3, pbc=True)
+        f.info.update(phase="bcc", scenario_attempt_id=owner, frame_step=step)
+        return f
+
+    frames = [point(0, a, 0), point(10, b, 0), point(5, b, 1), point(9.9, c, 0)]
+
+    def reference(f):
+        f = f.copy()
+        f.calc = SinglePointCalculator(f, energy=0.0, forces=np.zeros((1, 3)))
+        f.info.update(
+            virial=np.zeros((3, 3)),
+            neptrain_label_origin="dft",
+            neptrain_label_backend="vasp",
+            neptrain_input_structure_id=structure_id(f),
+        )
+        return f
+
+    import numpy as np
+
+    ids = [structure_id(f) for f in frames]
+    cache = tmp_path / "coverage.npz"
+    build_coverage(
+        cache,
+        frames,
+        ids,
+        {k: f.positions[0, :1] for k, f in zip(ids, frames)},
+        [reference(frames[0])],
+        np.zeros((1, 1)),
+        {},
+        model="m",
+        threshold=1.0,
+        backend="vasp",
+        protocol="p",
+    )
+
+    def record(name, value):
+        path = tmp_path / (name + ".json")
+        path.write_text(json.dumps(value))
+        return path
+
+    artifacts = {
+        "coverage_features": cache,
+        "selection_result": record(
+            "select",
+            dict(
+                sampling_model_sha256="m",
+                selected_attempt_ids=[b],
+                remaining_novelty_by_condition={"R=npt|T=50|P=0": 0},
+            ),
+        ),
+        "scenario_plan": record(
+            "plan",
+            dict(
+                version=3,
+                model_id="m",
+                routes=[
+                    dict(
+                        route_id=route.route_id,
+                        route_fingerprint=route.fingerprint,
+                        pressure=0,
+                        structure_ids=[v.structure_id for v in attempts],
+                        attempts=[asdict(v) for v in attempts],
+                        completed={v.attempt_id: True for v in attempts},
+                    )
+                ],
+            ),
+        ),
+    }
+    if partial_success:
+        path = tmp_path / "label.xyz"
+        ase_write(path, reference(frames[1]))
+        artifacts.update(
+            labeled=path,
+            label_provenance=record(
+                "receipt",
+                dict(
+                    origin="dft",
+                    backend="vasp",
+                    labels_sha256=file_sha256(path),
+                    input_structure_ids=[ids[1]],
+                ),
+            ),
+        )
+    history, _ = adapter._record_route_histories(
+        StageContext(1, tmp_path, GenerationPlan(1, 1, 1), artifacts, {}),
+        diagnostic={"attempt_accepted": {b: True} if partial_success else {}},
+        validation_metrics=None,
+        evidence_validation=None,
+        validation_accepted=None,
+        model_improved=False,
+        novelty_converged=True,
+        final_model_id="m",
+    )
+    records = {
+        e["attempt_id"]: e
+        for r in history["routes"][route.route_id]["history"]["scenarios"].values()
+        for e in r["evidence"]
+    }
+    assert records[a]["accepted"] and records[a]["label_coverage"]["covered"]
+    assert records[b]["accepted"] is None and records[b]["md_completed"]
+    assert (
+        not records[c]["label_coverage"]["covered"] and records[c]["accepted"] is None
+    )
+    assert records[c]["label_coverage"]["maximum"] == pytest.approx(
+        0.1 if partial_success else 9.9
+    )

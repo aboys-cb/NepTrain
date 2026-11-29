@@ -36,8 +36,11 @@ class GenerationPlan:
     max_selected: int
     selection_novelty_threshold: float = 0.0
     completion_coverage_threshold: float = 0.0
+    max_extra_selected: int = 0
 
     def __post_init__(self) -> None:
+        if type(self.max_extra_selected) is not int or self.max_extra_selected < 0:
+            raise ValueError("max_extra_selected must be a non-negative integer")
         if self.generation < 1:
             raise ValueError("generation must be at least 1")
         if self.seed < 0 or self.max_selected < 1:
@@ -47,9 +50,15 @@ class GenerationPlan:
         if self.completion_coverage_threshold < 0:
             raise ValueError("completion_coverage_threshold must be non-negative")
 
+    def to_dict(self) -> dict[str, Any]:
+        values = asdict(self)
+        if not self.max_extra_selected:
+            values.pop("max_extra_selected")  # Preserve existing immutable plan hashes.
+        return values
+
     @property
     def sha256(self) -> str:
-        return canonical_sha256(asdict(self))
+        return canonical_sha256(self.to_dict())
 
 
 def progressive_plans(
@@ -57,6 +66,7 @@ def progressive_plans(
     *,
     seed: int = 20260721,
     max_selected: int = 8,
+    max_extra_selected: int = 0,
     selection_novelty_threshold: float = 0.0,
     completion_coverage_threshold: float = 0.0,
 ) -> tuple[GenerationPlan, ...]:
@@ -72,6 +82,7 @@ def progressive_plans(
                 generation=generation,
                 seed=seed + offset,
                 max_selected=int(max_selected),
+                max_extra_selected=max_extra_selected,
                 selection_novelty_threshold=float(selection_novelty_threshold),
                 completion_coverage_threshold=float(completion_coverage_threshold),
             )

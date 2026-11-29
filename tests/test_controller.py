@@ -6318,3 +6318,139 @@ def test_repeated_activation_rollback_stops_before_md_and_reopens_train_only_aft
     reopened = PersistentController(prepared.output_dir)
     assert len(starts) == 1 and reopened._next()[1] == "train"
     assert not reopened.state.get("activation_diagnosis_generation")
+
+
+@pytest.mark.usefixtures("legacy_workflow_protocol")
+def test_floating_dft_wave_resumes_after_failed_base_label(tmp_path):
+    from NepTrain.core.trajectory_coverage import build_coverage
+    from NepTrain.core.xyz import extxyz_offsets
+
+    config, initial = _controller_inputs(tmp_path)
+    _write(tmp_path / "INCAR", "IBRION = -1\nNSW = 0\nISPIN = 1\n")
+    _write_vasp_resources(tmp_path)
+    config.write_text(
+        config.read_text()
+        .replace("max_selected: 2", "max_selected: 1\n    max_extra_selected: 2")
+        .replace(
+            "labeling:\n  backend: toy",
+            "labeling:\n  backend: vasp\n  input_path: ./INCAR"
+            "\n  resource_path: ./potpaw\n  potcar_manifest_path: ./vasp-resources.json"
+            "\n  structures_per_job: 1",
+        )
+    )
+    root = prepare_workflow(config, initial, tmp_path / "workflow").output_dir
+    launches = []
+
+    class FixtureExecutor(ImmediateExecutor):
+        def launch(self, task):
+            handle = super().launch(task)
+            descriptor = json.loads(task.descriptor.read_text())
+            result_path = task.bundle / "result.json"
+            result = json.loads(result_path.read_text())
+            artifacts = result["artifacts"]
+
+            def output(name):
+                return task.bundle / artifacts[name]["path"]
+
+            if task.stage == "explore":
+                original = ase_read(output("candidates"))
+                frames = []
+                for index in range(4):
+                    a = original.copy()
+                    a.positions[0, 0] = index * 3.0
+                    a.info.update(
+                        phase="bcc", scenario_attempt_id="a", frame_step=index
+                    )
+                    frames.append(a)
+                ase_write(output("candidates"), frames)
+            elif task.stage == "select":
+                frames = ase_read(
+                    task.bundle / descriptor["artifacts"]["candidates"], index=":"
+                )
+                ids = [structure_id(a) for a in frames]
+                # Select the first input as base. The executor fails that task after launch.
+                ase_write(output("selected_input"), frames[0])
+                outdir = task.bundle / "output"
+                cache = outdir / "features.npz"
+                build_coverage(
+                    cache,
+                    frames,
+                    ids,
+                    dict(zip(ids, np.arange(4.0)[:, None])),
+                    [],
+                    np.empty((0, 1)),
+                    {},
+                    model="fixture",
+                    threshold=0.1,
+                    backend="vasp",
+                    protocol="p",
+                    offsets=extxyz_offsets(
+                        task.bundle / descriptor["artifacts"]["candidates"]
+                    ),
+                )
+                artifacts["coverage_features"] = {
+                    "path": str(cache.relative_to(task.bundle))
+                }
+                selection = outdir / "selection.json"
+                selection.write_text(
+                    json.dumps(
+                        {"sampling_model_sha256": "fixture", "selected_ids": [ids[0]]}
+                    )
+                )
+                artifacts["selection_result"] = {
+                    "path": str(selection.relative_to(task.bundle))
+                }
+            elif task.stage == "label":
+                path = output("labeled")
+                ids = [
+                    a.info[INPUT_STRUCTURE_ID_KEY] for a in ase_read(path, index=":")
+                ]
+                output("label_provenance").write_text(
+                    json.dumps(
+                        dict(
+                            origin="dft",
+                            backend="vasp",
+                            labels_sha256=_sha256(path),
+                            input_structure_ids=ids,
+                        )
+                    )
+                )
+            for record in artifacts.values():
+                path = task.bundle / record["path"]
+                record.update(size=path.stat().st_size, sha256=_sha256(path))
+            result_path.write_text(json.dumps(result))
+            return handle
+
+        def inspect(self, handle):
+            task = json.loads((Path(handle.local_bundle) / "task.json").read_text())
+            if task["identity"]["stage"] == "label" and task["stage_input"][
+                "frame_indices"
+            ] == [0]:
+                return ExecutionStatus("failed", "injected DFT failure")
+            return super().inspect(handle)
+
+    def controller():
+        return PersistentController(
+            root, executor_factory=lambda target: FixtureExecutor(target, launches)
+        )
+
+    ctrl = controller()
+    restarted = False
+    for _ in range(80):
+        ctrl.tick()
+        current = ctrl.state.get("current") or {}
+        if current.get("extra_count") == 2 and not restarted:
+            restarted = True
+            ctrl = controller()
+        ledger = json.loads((root / ".neptrain/ledger.json").read_text())
+        label = (
+            ledger.get("generations", {}).get("1", {}).get("stages", {}).get("label")
+        )
+        if label:
+            break
+    assert restarted and label["metrics"]["extra_requested"] == 2
+    assert (
+        label["metrics"]["failed_frame_indices"] == [0]
+        and label["metrics"]["labeled_count"] == 2
+    )
+    assert sum(stage == "label" for stage, _ in launches) == 3

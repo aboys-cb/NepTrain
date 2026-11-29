@@ -58,6 +58,9 @@ def final_check_lines(checks):
         lines.append(f"- {check['route_id']} / {check.get('structure_hash', '?')} / {check['temperature']:g} K / "
                      f"P={check.get('pressure')}. Historical: {proof}. "
                      f"Final: {check['requested_steps']} steps, {outcome}.")
+        if check.get("current_check_kind") == "short_canary":
+            lines.append(f"  - Current model short canary; independently recorded full-duration MD replicas: "
+                         f"{check['current_full_duration_md_replicas']}/{check['current_full_duration_md_required']}.")
         path = check.get("trajectory") or check.get("calculation_dir")
         if path:
             lines.append(f"  - {'Trajectory' if check.get('trajectory') else 'Calculation directory'}: `{path}`")

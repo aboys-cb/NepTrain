@@ -139,6 +139,7 @@ _STAGE_ARTIFACTS = {
         "md_attempts",
     ),
     "evaluate": (
+        "coverage_features", "label_provenance", "label_requests",
         "training_input",
         "training_set",
         "model",
@@ -160,6 +161,7 @@ _STAGE_ARTIFACTS = {
 }
 _STAGE_ARTIFACTS["merge"] = (
     *_STAGE_ARTIFACTS["merge"],
+    "coverage_features", "label_provenance", "label_requests",
     "model",
     "model_evaluation",
     "acquisition_signals",
@@ -607,7 +609,7 @@ def build_stage_task(
 
     requested_route_id = str(resolved_stage_input.get("route_id", ""))
     needs_routes = bool(
-        implementation_stage in {"explore", "merge"}
+        implementation_stage in {"explore", "merge", "select"}
         or (
             implementation_stage == "evaluate"
             and resolved_stage_input.get("generation_kind", "legacy") == "legacy"
@@ -686,6 +688,8 @@ def build_stage_task(
             )
 
     path_fields = set(_STAGE_CONFIG_PATH_FIELDS[implementation_stage])
+    if implementation_stage == "select" and config.get("labeling", {}).get("backend") in {"vasp", "abacus"}:
+        path_fields.update(("labeling.input_path", "labeling.resource_manifest_path", "labeling.potcar_manifest_path"))
     if empty_label:
         path_fields.clear()
     if (
@@ -858,7 +862,7 @@ def build_stage_task(
             ),
         },
         "initial_training": initial_value,
-        "plan": asdict(plan),
+        "plan": plan.to_dict(),
         "stage_input": resolved_stage_input,
         "artifacts": copy_artifacts(
             context.artifacts,

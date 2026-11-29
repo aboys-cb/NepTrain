@@ -323,6 +323,10 @@ def label(request: LabelRequest, backend: str) -> LabelResult:
             "origin": spec.origin,
             **dict(result.provenance),
         }
+        if spec.origin == "dft" and (protocol := request.settings.get("dft_protocol_sha256")):
+            provenance["dft_protocol_sha256"] = protocol
+            for frame in output_frames:
+                frame.info["neptrain_dft_protocol_sha256"] = protocol
         _annotate_provenance(
             output_frames,
             backend=backend,

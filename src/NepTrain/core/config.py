@@ -102,6 +102,7 @@ _SAMPLING_FIELDS = {
     "selection": {
         "descriptor_reduction",
         "max_selected",
+        "max_extra_selected",
         "novelty",
     },
 }
@@ -474,6 +475,11 @@ def validate_config(config: Mapping[str, Any]) -> None:
         TrajectoryHealthPolicy.from_mapping(candidate_pool.get("health", {}))
     except TrajectoryHealthError as error:
         raise ConfigError(str(error)) from error
+    extra = selection.get("max_extra_selected", 0)
+    if type(extra) is not int or extra < 0:
+        raise ConfigError("sampling.selection.max_extra_selected must be a non-negative integer")
+    if extra and labeling.get("backend", "vasp") not in {"vasp", "abacus"}:
+        raise ConfigError("extra coverage labels require a DFT labeling backend")
     if int(selection.get("max_selected", 100)) < 1:
         raise ConfigError("sampling.selection.max_selected must be positive")
     if selection.get("descriptor_reduction", "global_mean") not in {

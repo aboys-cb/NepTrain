@@ -541,6 +541,12 @@ class ScenarioLadder:
             best = max(best, successes)
         return best
 
+    def full_duration_md_replicas(self, record, model_id):
+        """Healthy independent runs on this model, regardless of label funding."""
+        return len({e["seed"] for e in record.get("evidence", ())
+                    if e.get("model_id") == model_id and e.get("md_completed") is True
+                    and e.get("steps", 0) >= self.steps["production_ready"] and "seed" in e})
+
     def production_proof(self, record):
         """Best uninterrupted production replica count from a single model."""
         models = {e["model_id"] for e in record.get("evidence", ())
@@ -737,6 +743,7 @@ class ScenarioLadder:
         final_model_id: str,
         novelty_converged_by_attempt: Mapping[str, bool] | None = None,
         missing_labels: Collection[str] = (),
+        coverage_by_attempt: Mapping[str, Mapping[str, Any]] | None = None,
         failure_steps: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
         """Append attempt evidence and promote only trusted completed replicas."""
@@ -830,10 +837,12 @@ class ScenarioLadder:
             deferred_reason = None
             if not completed[attempt.attempt_id]:
                 trusted = False
-            elif attempt.attempt_id in missing_labels:
+            elif coverage_by_attempt is not None and diagnostic_passed is False:
+                trusted = False
+            elif attempt.attempt_id in missing_labels and not (coverage_by_attempt is not None and has_no_new_sample):
                 trusted = None
                 deferred_reason = "missing_labels"
-            elif diagnostic_passed is None and not has_no_new_sample:
+            elif not has_no_new_sample and (coverage_by_attempt is not None or diagnostic_passed is None):
                 trusted = None
                 deferred_reason = "insufficient_evidence"
             else:
@@ -854,7 +863,11 @@ class ScenarioLadder:
                     **({"deferred_reason": deferred_reason} if deferred_reason else {}),
                     **({"failure_step": failure_steps[attempt.attempt_id]}
                        if failure_steps and attempt.attempt_id in failure_steps else {}),
+                    "seed": attempt.seed,
                     "md_completed": completed[attempt.attempt_id],
+                    **({"label_coverage": dict(coverage_by_attempt.get(attempt.attempt_id, {"covered": False,
+                                                                                           "reason": "unknown"}))}
+                       if coverage_by_attempt is not None else {}),
                     "diagnostic_accepted": diagnostic_passed,
                     "progression_confident": bool(
                         trusted
@@ -991,6 +1004,7 @@ class ScenarioLadder:
         structures = sorted(set(str(value) for value in structure_ids))
         by_temperature: dict[str, dict[str, Any]] = {}
         verified_total = 0
+        current_md_total = 0
         for temperature in self.production_temperatures:
             verified = 0
             for structure in structures:
@@ -1002,6 +1016,7 @@ class ScenarioLadder:
                     temperature,
                     pressure,
                 )
+                current_md_total += int(self.full_duration_md_replicas(record, model_id) >= required_successes)
                 _, successes = self.production_proof(record)
                 verified += int(successes >= required_successes)
             total = len(structures)
@@ -1030,6 +1045,8 @@ class ScenarioLadder:
             "minimum_coverage": float(min_coverage),
             "minimum_successful_replicas": required_successes,
             "verified": verified_total,
+            "current_model_sha256": model_id,
+            "current_full_duration_md_verified": current_md_total,
             "total": total,
             "coverage": coverage,
             "by_temperature": by_temperature,

@@ -315,6 +315,7 @@ def _plans(
         sampling_generations + (1 if settings.get("convergence") else 0),
         seed=int(settings.get("seed", 20260721)),
         max_selected=int(selection.get("max_selected", 100)),
+        max_extra_selected=selection.get("max_extra_selected", 0),
         selection_novelty_threshold=selection_threshold,
         completion_coverage_threshold=completion_threshold,
     )
@@ -719,7 +720,7 @@ def prepare_workflow(
         "config": config,
         "initial_training": str(initial),
         "initial_training_sha256": file_sha256(initial),
-        "plans": [asdict(plan) for plan in plans],
+        "plans": [plan.to_dict() for plan in plans],
         "command": command,
         "dependencies": source_dependencies,
     }
@@ -789,7 +790,7 @@ def prepare_workflow(
     plan_paths: list[Path] = []
     for plan in plans:
         plan_path = workspace.plans_dir / f"generation-{plan.generation}.json"
-        atomic_write_json(plan_path, asdict(plan))
+        atomic_write_json(plan_path, plan.to_dict())
         plan_paths.append(plan_path)
     manifest = {
         "version": 7,
@@ -874,7 +875,7 @@ def extend_workflow(
         ]
         existing_count = len(preparation.plans)
         if [
-            canonical_sha256(asdict(plan)) for plan in all_plans[:existing_count]
+            canonical_sha256(plan.to_dict()) for plan in all_plans[:existing_count]
         ] != [canonical_sha256(value) for value in existing_values]:
             raise WorkflowError("workflow extension changed an existing generation plan")
 
@@ -883,7 +884,7 @@ def extend_workflow(
         workspace = WorkflowWorkspace.locate(preparation.output_dir)
         for plan in new_plans:
             path = workspace.plans_dir / f"generation-{plan.generation}.json"
-            atomic_write_json(path, asdict(plan))
+            atomic_write_json(path, plan.to_dict())
             new_plan_paths.append(path)
 
         manifest["plans"].extend(
@@ -1276,6 +1277,7 @@ def _generation_science(
         "stage_sequence": sequence,
         "plan": {
             "max_selected": int(plan["max_selected"]),
+            "max_extra_selected": int(plan.get("max_extra_selected", 0)),
             "selection_novelty_threshold": float(
                 plan.get("selection_novelty_threshold", 0.0)
             ),
@@ -1305,6 +1307,8 @@ def _generation_science(
             "sampling_model_sha256": explore.get("sampling_model_sha256"),
             "counts_by_stratum": dict(select.get("counts_by_stratum", {})),
             "labeled_count": label.get("labeled_count"),
+            "regular_requested": label.get("regular_requested", select.get("selected_count")),
+            "extra_requested": label.get("extra_requested", 0),
         },
         "training": {
             "before_count": train.get("training_count"),

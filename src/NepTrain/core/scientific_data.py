@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 from ase import Atoms
 
+from .content_addressing import canonical_sha256, file_sha256
 from .spin import MFORCE_KEY, SPIN_KEY, SpinDataError, validate_spin_structure
 
 
@@ -100,6 +101,46 @@ def structure_id(atoms: Atoms) -> str:
     return digest.hexdigest()
 
 
+def dft_protocol_id(options, base_dir):
+    """Bind labelled references to the project's DFT inputs, potentials and constraints."""
+    identity = {
+        k: options.get(k)
+        for k in (
+            "backend",
+            "kpoint_mode",
+            "kpoints",
+            "ka",
+            "kspacing",
+            "gamma_centered",
+            "hubbard",
+            "constrained_elements",
+        )
+    }
+    for key in ("input_path", "resource_manifest_path", "potcar_manifest_path"):
+        if value := options.get(key):
+            path = Path(base_dir) / value
+            identity[key] = file_sha256(path)
+    return canonical_sha256(identity)
+
+
+def compatible_dft_reference(frame, backend, protocol, *, receipt=None):
+    info = frame.info
+    receipt = receipt or {}
+    if (
+        info.get("neptrain_label_origin", receipt.get("origin")) != "dft"
+        or info.get("neptrain_label_backend", receipt.get("backend")) != backend
+        or info.get("neptrain_dft_protocol_sha256", protocol) != protocol
+    ):
+        return False
+    if "deltaspin_max_error" in info and "deltaspin_tolerance" in info:
+        error, tolerance = (
+            float(info["deltaspin_max_error"]),
+            float(info["deltaspin_tolerance"]),
+        )
+        return bool(np.isfinite(tolerance) and 0 <= error <= tolerance)
+    return True
+
+
 def known_labeled_structure_ids(frames: Iterable[Atoms]) -> set[str]:
     """Recognize both a label's final state and its persisted DFT input.
 
@@ -151,7 +192,8 @@ def bind_labeled_frames_to_inputs(
         # DFT readers may return fresh Atoms objects without sampling provenance.
         for key in ("route_id", "route_fingerprint", "scenario_id", "scenario_attempt_id",
                     "temperature", "pressure", "md_window", "md_step", "lammps_step",
-                    "sampling_model_sha256"):
+                    "sampling_model_sha256", "scenario_structure_id", "phase", "magnetic_branch",
+                    "loading_branch", "frame_step"):
             if key in source.info:
                 result.info[key] = source.info[key]
         result.info[INPUT_STRUCTURE_ID_KEY] = identifier
