@@ -14,7 +14,7 @@ import numpy as np
 from ase import Atoms
 
 from .structures import StructureReadError, read_structures
-from .xyz import extxyz_offsets, read_extxyz_at, write_extxyz
+from .xyz import extxyz_offsets, write_extxyz
 from .trajectory_coverage import TrajectoryCoverage, build_coverage
 
 from .candidate_pool import (
@@ -2289,6 +2289,9 @@ class WorkflowIterationAdapter:
         all_ids = [structure_id(f) for f in all_candidates]
         candidates = [f for key, f in zip(all_ids, all_candidates) if key not in known_ids]
 
+        upfront = context.stage_input.get("select_extra_upfront", True)
+        extra_budget = context.plan.max_extra_selected if dft_backend and upfront else 0
+
         def coverage_artifacts(basis, references, threshold, elements):
             if not dft_backend:
                 return {}
@@ -2304,7 +2307,7 @@ class WorkflowIterationAdapter:
                                    training, references, seeds, model=pool_manifest.model_sha256,
                                    threshold=threshold, backend=labeling["backend"], protocol=protocol,
                                    offsets=extxyz_offsets(context.artifacts["candidates"])
-                                   if context.plan.max_extra_selected else ())
+                                   if context.plan.max_extra_selected and not upfront else ())
             return {"coverage_features": cache}
 
         if not candidates:
@@ -2314,6 +2317,7 @@ class WorkflowIterationAdapter:
                 context.work_dir / "selection-result.json",
                 {
                     "selected_indices": [],
+                    **({"base_count": 0, "extra_count": 0} if extra_budget else {}),
                     "selected_ids": [],
                     "selected_novelty": [],
                     "counts_by_stratum": {},
@@ -2367,6 +2371,7 @@ class WorkflowIterationAdapter:
                     "duplicate_candidate_count": 0,
                     "selected_count": 0,
                     "remaining_novelty": 0.0,
+                    **({"base_count": 0, "extra_count": 0} if extra_budget else {}),
                     "configured_max_selected": context.plan.max_selected,
                     "regular_batch_minimum": regular_batch_minimum(
                         context.plan.max_selected
@@ -2467,12 +2472,27 @@ class WorkflowIterationAdapter:
                 candidates, candidate_descriptors, [training[i] for i in compatible],
                 reference_descriptors[np.asarray(compatible, dtype=int)],
             )
+        coverage = coverage_artifacts(
+            dict(zip(unique_candidates, candidate_descriptors, strict=True)),
+            reference_descriptors, completion_threshold, elements,
+        ) if dft_backend else {}
+        extra_evidence = []
+        if extra_budget:
+            baseline = TrajectoryCoverage(coverage["coverage_features"], model=pool_manifest.model_sha256)
+            missing = {attempt for attempt, rows in baseline.attempts.items()
+                       if not baseline.summary(rows)["covered"]}
+            for frame, stratum in zip(candidates, strata, strict=True):
+                attempt = str(frame.info.get("scenario_attempt_id", ""))
+                extra_evidence.append((_condition_stratum(stratum), attempt if attempt in missing else ""))
+            del baseline
         result = hierarchical_farthest_point_sampling(
             candidates,
             candidate_descriptors,
             candidate_ids,
             strata,
             budget=context.plan.max_selected,
+            extra_budget=extra_budget,
+            extra_evidence=extra_evidence,
             min_novelty=selection_threshold,
             reference_structures=training,
             reference_descriptors=reference_descriptors,
@@ -2482,6 +2502,8 @@ class WorkflowIterationAdapter:
             ],
         )
         selected = [candidates[index] for index in result.selected_indices]
+        base_count = min(context.plan.max_selected, len(selected))
+        counts = {"base_count": base_count, "extra_count": len(selected) - base_count} if extra_budget else {}
         selected_path = context.work_dir / "selected-input.xyz"
         if selected:
             write_extxyz(selected_path, selected)
@@ -2514,6 +2536,7 @@ class WorkflowIterationAdapter:
             context.work_dir / "selection-result.json",
             {
                 "selected_indices": list(result.selected_indices),
+                **counts,
                 "dft_protocol_sha256": protocol,
                 "selected_pre_failure_counts": {
                     key: len(batch) for key, batch in grouped_frames(
@@ -2579,8 +2602,7 @@ class WorkflowIterationAdapter:
             },
         )
         artifacts = {
-            **coverage_artifacts(dict(zip(unique_candidates, candidate_descriptors, strict=True)), reference_descriptors,
-                                 completion_threshold, elements),
+            **coverage,
             "selected_input": selected_path,
             "selection_result": result_path,
             "selection_pca_report": pca.report,
@@ -2594,6 +2616,7 @@ class WorkflowIterationAdapter:
                 "candidate_count_after_deduplication": len(candidates),
                 "duplicate_candidate_count": duplicate_candidate_count,
                 "selected_count": len(selected),
+                **counts,
                 "remaining_novelty": result.remaining_novelty,
                 "configured_max_selected": context.plan.max_selected,
                 "regular_batch_minimum": regular_minimum,
@@ -2687,29 +2710,10 @@ class WorkflowIterationAdapter:
         state.credit(successes)
         return state
 
-    def next_label_wave(self, context, outcomes, *, extra_count):
-        remaining = context.plan.max_extra_selected - extra_count
-        if remaining <= 0 or "coverage_features" not in context.artifacts:
-            return None
-        state = self._credited_coverage(context, [o.artifacts for o in outcomes])
-        requested = _read_frames(context.artifacts["selected_input"], allow_empty=True)
-        indices = state.extra_indices(
-            {structure_id(f) for f in requested}, min(8, remaining)
-        )
-        if not indices:
-            return None
-        extra = read_extxyz_at(context.artifacts["candidates"], state.offsets[indices])
-        for i, frame in zip(indices, extra, strict=True):
-            if structure_id(frame) != state.ids[state.occurrence[i]]:
-                raise WorkflowIterationError(
-                    "coverage features do not match candidate inputs"
-                )
-            requested.append(frame)
-        path = context.work_dir / f"requested-{len(requested):06d}.xyz"
-        temporary = path.with_suffix(".tmp.xyz")
-        write_extxyz(temporary, requested)
-        temporary.replace(path)
-        return path, requested
+    @staticmethod
+    def next_label_wave(context, outcomes, *, extra_count):
+        # A controller started before an in-place upgrade can still call this hook.
+        return None
 
     def _label(self, context: StageContext) -> StageOutcome:
         if (
@@ -2719,71 +2723,60 @@ class WorkflowIterationAdapter:
             return self._label_batch(context)
         # Portable DFT array workers receive only their immutable input slice.
         requested = _read_frames(context.artifacts["selected_input"], allow_empty=True)
-        base_count = len(requested)
+        selection = json.loads(context.artifacts["selection_result"].read_text())
+        base_count = selection.get("base_count", len(requested))
         outcomes, successes, failures = [], [], []
-        start = 0
         options = self.config["labeling"]
         size = options.get("structures_per_job", DEFAULT_STRUCTURES_PER_LABEL_JOB)
         protocol = dft_protocol_id(options, self.base_dir)
-        while True:
-            for offset in range(start, len(requested), size):
-                indices = list(range(offset, min(offset + size, len(requested))))
-                frames = [requested[i] for i in indices]
-                ids = [structure_id(f) for f in frames]
-                key = canonical_sha256([protocol, ids])
-                directory = context.work_dir / f"batch-{offset:06d}-{key[:12]}"
-                directory.mkdir(exist_ok=True)
-                artifacts = {
-                    "labeled": directory / "selected-labels.xyz",
-                    "label_provenance": directory / "label-provenance.json",
-                }
-                try:
-                    if artifacts["label_provenance"].exists():
-                        if (
-                            list(
-                                self.dft_receipt(
-                                    artifacts,
-                                    backend=options["backend"],
-                                    protocol=protocol,
-                                )
+        for offset in range(0, len(requested), size):
+            indices = list(range(offset, min(offset + size, len(requested))))
+            frames = [requested[i] for i in indices]
+            ids = [structure_id(f) for f in frames]
+            key = canonical_sha256([protocol, ids])
+            directory = context.work_dir / f"batch-{offset:06d}-{key[:12]}"
+            directory.mkdir(exist_ok=True)
+            artifacts = {
+                "labeled": directory / "selected-labels.xyz",
+                "label_provenance": directory / "label-provenance.json",
+            }
+            try:
+                if artifacts["label_provenance"].exists():
+                    if (
+                        list(
+                            self.dft_receipt(
+                                artifacts,
+                                backend=options["backend"],
+                                protocol=protocol,
                             )
-                            != ids
-                        ):
-                            raise WorkflowIterationError(
-                                "previous label batch has different requested inputs"
-                            )
-                        outcome = StageOutcome(
-                            artifacts, {"backend": options["backend"]}
                         )
-                    else:
-                        source = directory / "selected-input.xyz"
-                        write_extxyz(source, frames)
-                        batch = replace(
-                            context,
-                            stage_dir=directory,
-                            artifacts={**context.artifacts, "selected_input": source},
+                        != ids
+                    ):
+                        raise WorkflowIterationError(
+                            "previous label batch has different requested inputs"
                         )
-                        outcome = self._label_batch(batch)
-                        self.dft_receipt(
-                            outcome.artifacts,
-                            backend=options["backend"],
-                            protocol=protocol,
-                        )
-                except (RuntimeError, ScientificDataError) as error:
-                    failures.append({"frame_indices": indices, "detail": str(error)})
-                    continue
-                outcomes.append(outcome)
-                successes.extend(indices)
-            start = len(requested)
-            wave = self.next_label_wave(
-                context, outcomes, extra_count=start - base_count
-            )
-            if wave is None:
-                break
-            combined, requested = wave
-            context = replace(
-                context, artifacts={**context.artifacts, "selected_input": combined}
-            )
+                    outcome = StageOutcome(
+                        artifacts, {"backend": options["backend"]}
+                    )
+                else:
+                    source = directory / "selected-input.xyz"
+                    write_extxyz(source, frames)
+                    batch = replace(
+                        context,
+                        stage_dir=directory,
+                        artifacts={**context.artifacts, "selected_input": source},
+                    )
+                    outcome = self._label_batch(batch)
+                    self.dft_receipt(
+                        outcome.artifacts,
+                        backend=options["backend"],
+                        protocol=protocol,
+                    )
+            except (RuntimeError, ScientificDataError) as error:
+                failures.append({"frame_indices": indices, "detail": str(error)})
+                continue
+            outcomes.append(outcome)
+            successes.extend(indices)
         if not requested:
             return self._label_batch(context)
         if not outcomes:

@@ -753,7 +753,7 @@ class PersistentController:
         self._save()
         return len(handles)
 
-    def _append_label_tasks(self, current, plan, context, frames, start):
+    def _append_label_tasks(self, current, plan, context, frames):
         size = int(
             self.config.get("labeling", {}).get(
                 "structures_per_job", DEFAULT_STRUCTURES_PER_LABEL_JOB
@@ -761,13 +761,11 @@ class PersistentController:
         )
         target_name = self.stage_targets["labeling"]
         tasks = []
-        for offset in range(start, len(frames), size):
+        for offset in range(0, len(frames), size):
             stop = min(offset + size, len(frames))
             indices = list(range(offset, stop))
             batch = len(current["tasks"]) + len(tasks) + 1
             stage_input = {"batch_index": batch, "frame_indices": indices}
-            if start or current.get("extra_count"):
-                stage_input["request_sha256"] = current["request_sha256"]
             task = build_stage_task(
                 self.workspace.tasks_dir,
                 workflow_root=self.workspace.root,
@@ -813,33 +811,6 @@ class PersistentController:
                 context, artifacts={**context.artifacts, "selected_input": path}
             )
         return context
-
-    def _extend_label_group(self, current, plan, context, outcomes):
-        from .workflow_iteration import WorkflowIterationAdapter
-
-        extra_count = current.get("extra_count", 0)
-        if extra_count >= plan.max_extra_selected:
-            return False
-        adapter = WorkflowIterationAdapter(
-            self.config,
-            initial_training=self.initial_training,
-            base_dir=self.workspace.root,
-        )
-        wave = adapter.next_label_wave(context, outcomes, extra_count=extra_count)
-        if wave is None:
-            return False
-        path, frames = wave
-        start = current["base_count"] + extra_count
-        current.update(
-            request_path=str(path),
-            request_sha256=file_sha256(path),
-            extra_count=len(frames) - current["base_count"],
-        )
-        context = replace(
-            context, artifacts={**context.artifacts, "selected_input": path}
-        )
-        self._append_label_tasks(current, plan, context, frames, start)
-        return True
 
     def _tick_task_group(
         self,
@@ -1422,10 +1393,6 @@ class PersistentController:
                 if item.get("terminal_failure")
                 and not item.get("retryable", True)
             ]
-        if stage == "label" and plan.max_extra_selected and self._extend_label_group(current, plan, context, outcomes):
-            self.state["state"] = "launching"
-            self._save()
-            return ControllerTick("launching", plan.generation, stage, detail="planned additional coverage labels")
         if not successful_items:
             self.state["state"] = "stalled"
             self.state["reason"] = (
@@ -1823,6 +1790,8 @@ class PersistentController:
             source = context.artifacts["selected_input"]
             frames = read_atoms(source, index=":") if source.stat().st_size else []
             base_count = len(frames)
+            if plan.max_extra_selected and "selection_result" in context.artifacts:
+                base_count = _read_json(context.artifacts["selection_result"], {}).get("base_count", len(frames))
             target_name = self.stage_targets["labeling"]
             target = self.targets[target_name]
             current = {
@@ -1831,12 +1800,12 @@ class PersistentController:
                 "max_concurrent": int(self.config.get("labeling", {}).get("max_concurrent", DEFAULT_MAX_CONCURRENT)),
                 "tasks": [], "created_at": _now(), "base_count": base_count,
             }
+            if plan.max_extra_selected:
+                current["extra_count"] = len(frames) - base_count
             if target.executor == "slurm":
                 current["slurm_label_arrays"] = True
             if frames:
-                self._append_label_tasks(current, plan, context, frames, 0)
-            elif plan.max_extra_selected:
-                self._extend_label_group(current, plan, context, [])
+                self._append_label_tasks(current, plan, context, frames)
             if current["tasks"]:
                 self.state["current"] = current
                 self.state["state"] = "launching"

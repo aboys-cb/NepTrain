@@ -1307,8 +1307,8 @@ def _generation_science(
             "sampling_model_sha256": explore.get("sampling_model_sha256"),
             "counts_by_stratum": dict(select.get("counts_by_stratum", {})),
             "labeled_count": label.get("labeled_count"),
-            "regular_requested": label.get("regular_requested", select.get("selected_count")),
-            "extra_requested": label.get("extra_requested", 0),
+            "regular_requested": label.get("regular_requested", select.get("base_count", select.get("selected_count"))),
+            "extra_requested": label.get("extra_requested", select.get("extra_count", 0)),
         },
         "training": {
             "before_count": train.get("training_count"),

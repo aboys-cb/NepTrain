@@ -77,6 +77,25 @@ def test_shared_fps_uses_global_novelty_before_stratum_coverage():
     assert result.counts_by_stratum == {"A": 3, "B": 1}
 
 
+def test_upfront_extras_preserve_prefix_prioritize_gaps_and_return_to_fps():
+    structures = [_atoms("Fe")] * 6 + [_atoms("O")]
+    points = np.array([[20], [19.9], [8], [6], [3], [5.9], [12]])
+    ids = ["base", "near-base", "global", "new-condition", "new-owner", "near-extra", "oxygen"]
+    conditions = ["hot", "rare", "hot", "rare", "hot", "rare", "hot"]
+    groups = ["A", "E", "A", "B", "C", "B", "O"]
+    kwargs = dict(budget=2, min_novelty=1, reference_structures=[_atoms("Fe"), _atoms("O")],
+                  reference_descriptors=np.zeros((2, 1)))
+    base = hierarchical_farthest_point_sampling(structures, points, ids, conditions, **kwargs)
+    result = hierarchical_farthest_point_sampling(
+        structures, points, ids, conditions, **kwargs, extra_budget=50,
+        extra_evidence=list(zip(conditions, groups)),
+    )
+    assert result.selected_ids == (*base.selected_ids, "new-condition", "new-owner", "global")
+    assert result.selected_novelty[:2] == base.selected_novelty
+    assert all(d > 1 for d in result.selected_novelty)
+    assert sum(r.selected_count for r in result.groups.values()) == len(result.selected_ids)
+
+
 def test_sqrt_quotas_and_stratum_anchors():
     structures = [_atoms("Fe")] * 9 + [_atoms("FeO")] * 4
     descriptors = np.asarray(

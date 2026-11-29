@@ -331,11 +331,13 @@ FPS 前同时检查训练标签的最终结构 ID 和已保存的 `neptrain_inpu
 只记录一致重复，不表示删除数量。主动学习应在付费标注前排除已知输入，而不是靠合并
 失败来拦截。
 `sampling.selection.max_selected` 限制常规选样数。VASP/ABACUS 还可设置
-`sampling.selection.max_extra_selected`（非负整数，默认 0）。例如常规 150、浮动 50，
-本代最多请求 200 个不同输入。常规名额和浮动名额都可少用。常规标签返回后，
-控制器从同一代已保存的轨迹中按剩余覆盖收益补选，每批至多 8 个；同批近邻先临时去重，
-收到成功 DFT 标签后才核销缺口。失败的输入不再预订，替代输入占剩余浮动名额。
-`label/label-requests.json` 记录启用浮动时的输入及常规/追加计数。
+`sampling.selection.max_extra_selected`（非负整数，默认 0）。例如常规 100、浮动最多 50，
+`select` 在同一候选池中先选常规帧，再优先为尚无本轮请求的缺证条件和轨迹各选代表帧。
+每次选中一帧都会更新剩余描述符距离；其余浮动名额回到全局 FPS，只有超过新颖度阈值才选。
+最终清单一次交给 DFT，实际并发由 `labeling.max_concurrent` 和调度器决定。若只有 20 个
+合格的额外构型，本轮就请求 120 帧。DFT 失败会记录，只用协议匹配的成功标签核销覆盖。
+`select/selected-input.xyz` 按常规帧在前、浮动帧在后排列，`label/label-requests.json`
+记录启用浮动时的输入及两部分计数。
 
 `scenario-maturity.json` 中每个 DFT 轨迹的 `md_completed`、`label_coverage` 和
 `diagnostic_accepted` 分别记录 MD 完成情况、成功标签覆盖和模型误差。

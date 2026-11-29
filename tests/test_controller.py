@@ -6391,9 +6391,8 @@ def test_repeated_activation_rollback_stops_before_md_and_reopens_train_only_aft
 
 
 @pytest.mark.usefixtures("legacy_workflow_protocol")
-def test_floating_dft_wave_resumes_after_failed_base_label(tmp_path):
+def test_preselected_dft_group_resumes_without_replacement(tmp_path):
     from NepTrain.core.trajectory_coverage import build_coverage
-    from NepTrain.core.xyz import extxyz_offsets
 
     config, initial = _controller_inputs(tmp_path)
     _write(tmp_path / "INCAR", "IBRION = -1\nNSW = 0\nISPIN = 1\n")
@@ -6438,8 +6437,8 @@ def test_floating_dft_wave_resumes_after_failed_base_label(tmp_path):
                     task.bundle / descriptor["artifacts"]["candidates"], index=":"
                 )
                 ids = [structure_id(a) for a in frames]
-                # Select the first input as base. The executor fails that task after launch.
-                ase_write(output("selected_input"), frames[0])
+                # The published request contains one regular frame and two extras.
+                ase_write(output("selected_input"), frames[:3])
                 outdir = task.bundle / "output"
                 cache = outdir / "features.npz"
                 build_coverage(
@@ -6454,9 +6453,6 @@ def test_floating_dft_wave_resumes_after_failed_base_label(tmp_path):
                     threshold=0.1,
                     backend="vasp",
                     protocol="p",
-                    offsets=extxyz_offsets(
-                        task.bundle / descriptor["artifacts"]["candidates"]
-                    ),
                 )
                 artifacts["coverage_features"] = {
                     "path": str(cache.relative_to(task.bundle))
@@ -6464,7 +6460,7 @@ def test_floating_dft_wave_resumes_after_failed_base_label(tmp_path):
                 selection = outdir / "selection.json"
                 selection.write_text(
                     json.dumps(
-                        {"sampling_model_sha256": "fixture", "selected_ids": [ids[0]]}
+                        {"sampling_model_sha256": "fixture", "selected_ids": ids[:3], "base_count": 1}
                     )
                 )
                 artifacts["selection_result"] = {
@@ -6509,7 +6505,10 @@ def test_floating_dft_wave_resumes_after_failed_base_label(tmp_path):
     for _ in range(80):
         ctrl.tick()
         current = ctrl.state.get("current") or {}
-        if current.get("extra_count") == 2 and not restarted:
+        if current.get("stage") == "label" and not restarted:
+            assert (current["base_count"], current["extra_count"]) == (1, 2)
+            assert len(current["tasks"]) == 3
+            assert all(t["handle"] and not t.get("collected_bundle") for t in current["tasks"])
             restarted = True
             ctrl = controller()
         ledger = json.loads((root / ".neptrain/ledger.json").read_text())

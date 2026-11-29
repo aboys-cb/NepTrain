@@ -77,11 +77,9 @@ def test_condition_max_failure_partial_and_aliases(tmp_path):
     state.credit({structure_id(c): "B"})
     assert summary("B")["maximum"] == 5 and not summary("B")["covered"]
     assert summary("C")["maximum"] == pytest.approx(0.1) and summary("D")["covered"]
-    # One explicit audit resolves the remaining single-source interpolation in C.
-    assert state.extra_indices({structure_id(c), structure_id(b)}, 50) == [3]
-    assert not summary("C")["covered"]  # A reservation has no DFT receipt.
+    assert not summary("C")["covered"]  # One nearby witness cannot certify this trajectory.
     state.credit({structure_id(near): "C"})
-    assert state.extra_indices({structure_id(b)}, 50) == []
+    assert summary("C")["covered"]
 
 
 def test_teacher_wrong_protocol_and_physical_branches(tmp_path):
@@ -128,7 +126,7 @@ def test_plan_hash_and_budget():
 
 
 @pytest.mark.parametrize("regular_fails", [False, True])
-def test_direct_selection_receipts_and_bounded_topup(tmp_path, regular_fails):
+def test_direct_selection_plans_extras_before_dft(tmp_path, regular_fails):
     ref = labeled(frame(0, "history"))
     seed = tmp_path / "seed.xyz"
     write_extxyz(seed, [ref])
@@ -196,8 +194,18 @@ def test_direct_selection_receipts_and_bounded_topup(tmp_path, regular_fails):
         },
         {},
     )
+    legacy_dir = tmp_path / "legacy-select"
+    legacy_dir.mkdir()
+    legacy = adapter.run_stage("select", replace(
+        ctx, stage_dir=legacy_dir, stage_input={"select_extra_upfront": False},
+    ))
+    assert legacy.metrics["selected_count"] == 1
+    with np.load(legacy.artifacts["coverage_features"]) as cache:
+        assert len(cache["offsets"]) == len(atoms)
     sel = adapter.run_stage("select", ctx)
-    assert sel.metrics["selected_count"] == 1
+    assert sel.metrics["selected_count"] == 3
+    selection = json.loads(sel.artifacts["selection_result"].read_text())
+    assert selection["base_count"] == 1
     regular_id = structure_id(read_atoms(sel.artifacts["selected_input"], index=0))
     ctx = replace(ctx, artifacts={**ctx.artifacts, **sel.artifacts})
     result = adapter.run_stage("label", ctx)
@@ -207,13 +215,16 @@ def test_direct_selection_receipts_and_bounded_topup(tmp_path, regular_fails):
     )
     requests = json.loads(result.artifacts["label_requests"].read_text())
     receipts = json.loads(result.artifacts["label_provenance"].read_text())
+    assert requests["input_ids"] == [key.split(":")[-1] for key in selection["selected_ids"]]
     assert len(set(requests["input_ids"])) == 3
     expected_successes = requests["input_ids"][1:] if regular_fails else requests["input_ids"]
     assert receipts["input_structure_ids"] == expected_successes
     assert result.metrics["failed_frame_indices"] == ([0] if regular_fails else [])
     state = adapter._credited_coverage(ctx, [result.artifacts])
     assert state.summary(state.attempts["A"])["covered"]
-    assert (state.distance <= 1).sum() == (4 if regular_fails else 5)
+    expected = [a for a in atoms if structure_id(a) in {structure_id(ref), *expected_successes}]
+    np.testing.assert_allclose(state.distance, abs(features(atoms) - features(expected).T).min(axis=1))
+    assert state.exact[state.owners[state.by_id[regular_id]]].all() == (not regular_fails)
 
 
 def test_directed_strain_and_reversals_do_not_share_nearby_labels(tmp_path):
@@ -272,4 +283,3 @@ def test_exact_only_cache_needs_no_descriptor_and_spends_nothing(tmp_path):
     )
     state = TrajectoryCoverage(path, model="m")
     assert state.summary(state.attempts["A"])["covered"]
-    assert state.extra_indices(set(), 50) == []

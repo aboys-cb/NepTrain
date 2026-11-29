@@ -627,6 +627,9 @@ def build_stage_task(
         **dict(stage_input or {}),
     }
 
+    if stage == "select" and plan.max_extra_selected:
+        resolved_stage_input["select_extra_upfront"] = True
+
     requested_route_id = str(resolved_stage_input.get("route_id", ""))
     needs_routes = bool(
         implementation_stage in {"explore", "merge", "select"}
@@ -1058,6 +1061,9 @@ def run_stage_worker(bundle_path: str | Path) -> int:
             work_dir.mkdir()
             initial_value = descriptor.get("initial_training")
             worker_stage_input = dict(descriptor.get("stage_input", {}))
+            # Older controllers add their own label waves and expect a regular-only selection.
+            if descriptor["identity"]["stage"] == "select" and plan.max_extra_selected:
+                worker_stage_input.setdefault("select_extra_upfront", False)
             generation_kind = str(
                 worker_stage_input.get("generation_kind", "legacy")
             )

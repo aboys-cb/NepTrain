@@ -470,6 +470,8 @@ def hierarchical_farthest_point_sampling(
     reference_structures: Sequence[Any] = (),
     reference_descriptors: np.ndarray | None = None,
     evidence_groups: Sequence[str] | None = None,
+    extra_budget: int = 0,
+    extra_evidence: Sequence[tuple[str, str]] = (),
 ) -> HierarchicalFPSResult:
     """Select candidates using element groups, stratum anchors, and conditional FPS.
 
@@ -478,7 +480,8 @@ def hierarchical_farthest_point_sampling(
     slot per non-empty group.  FPS inside a group is warm-started only by
     reference structures with that same element set.  Unused quota is
     redistributed to other groups that still have candidates above
-    ``min_novelty``.
+    ``min_novelty``. Optional extra seats use (condition, missing attempt) metadata
+    after the regular selection. An empty attempt has no evidence priority.
     """
 
     if budget < 0:
@@ -491,6 +494,10 @@ def hierarchical_farthest_point_sampling(
         raise ValueError("candidate metadata must match candidate structures")
     if evidence_groups is not None and len(evidence_groups) != len(candidate_ids):
         raise ValueError("evidence groups must match candidates")
+    if type(extra_budget) is not int or extra_budget < 0:
+        raise ValueError("extra_budget must be a non-negative integer")
+    if extra_budget and len(extra_evidence) != len(candidate_ids):
+        raise ValueError("extra evidence metadata must match candidate structures")
     ids = tuple(str(value) for value in candidate_ids)
     if len(set(ids)) != len(ids):
         raise ValueError("candidate_ids must be unique")
@@ -616,23 +623,42 @@ def hierarchical_farthest_point_sampling(
         state.select(index)
         selected_count += 1
 
-    selections: list[tuple[str, int, float, str]] = []
+    # Preserve the regular prefix, including its historical element-group order.
+    selections = [
+        (int(state.original_indices[i]), novelty)
+        for state in states.values()
+        for i, novelty in zip(state.selected_local, state.selected_novelty, strict=True)
+    ]
+    if extra_budget:
+        conditions = {extra_evidence[i][0] for i, _ in selections}
+        attempts = {extra_evidence[i][1] for i, _ in selections}
+        for _ in range(extra_budget):
+            best = None
+            for key, state in states.items():
+                for i in state.eligible(min_novelty):
+                    condition, attempt = extra_evidence[state.original_indices[i]]
+                    missing = bool(attempt) and attempt not in attempts
+                    priority = (
+                        not (missing and condition not in conditions), not missing,
+                        -state.distances[i], key, state.ids[i], i,
+                    )
+                    if best is None or priority < best:
+                        best = priority
+            if best is None:
+                break
+            _, _, _, key, _, i = best
+            state = states[key]
+            state.select(i)
+            index = int(state.original_indices[i])
+            selections.append((index, state.selected_novelty[-1]))
+            condition, attempt = extra_evidence[index]
+            conditions.add(condition)
+            attempts.add(attempt)
+
     reports: dict[ElementSet, FPSGroupReport] = {}
     total_counts: Counter[str] = Counter()
-    for key in sorted(states):
-        state = states[key]
+    for key, state in states.items():
         selected_ids = tuple(state.ids[index] for index in state.selected_local)
-        for index, novelty in zip(
-            state.selected_local, state.selected_novelty, strict=True
-        ):
-            selections.append(
-                (
-                    state.ids[index],
-                    int(state.original_indices[index]),
-                    novelty,
-                    state.strata[index],
-                )
-            )
         total_counts.update(state.counts_by_stratum)
         reports[key] = FPSGroupReport(
             element_set=key,
@@ -651,9 +677,9 @@ def hierarchical_farthest_point_sampling(
     # The selection sequence is deterministic by policy.  It is intentionally
     # not sorted after the fact because novelty values describe that sequence.
     return HierarchicalFPSResult(
-        selected_indices=tuple(value[1] for value in selections),
-        selected_ids=tuple(value[0] for value in selections),
-        selected_novelty=tuple(value[2] for value in selections),
+        selected_indices=tuple(i for i, _ in selections),
+        selected_ids=tuple(ids[i] for i, _ in selections),
+        selected_novelty=tuple(novelty for _, novelty in selections),
         groups=reports,
         counts_by_stratum=dict(sorted(total_counts.items())),
         remaining_novelty_by_stratum={
