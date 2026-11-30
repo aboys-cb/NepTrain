@@ -3638,6 +3638,10 @@ class WorkflowIterationAdapter:
         if dft and "coverage_features" in context.artifacts:
             receipts = [context.artifacts] if "label_provenance" in context.artifacts else []
             state = self._credited_coverage(context, receipts)
+            evaluated_attempts = {
+                aid: result for aid, result in evaluated_attempts.items()
+                if result is not True or aid in state.credited_attempts
+            }
             coverage = {key: state.summary(rows) for key, rows in state.attempts.items()}
             coverage_basis = {"model_sha256": selection["sampling_model_sha256"], "threshold": state.threshold,
                               "protocol_sha256": state.protocol, "descriptor_reduction": selection.get("descriptor_reduction"),

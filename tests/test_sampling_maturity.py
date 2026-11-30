@@ -554,7 +554,8 @@ def test_dft_route_history_uses_only_successful_per_attempt_coverage(
         )
     history, _ = adapter._record_route_histories(
         StageContext(1, tmp_path, GenerationPlan(1, 1, 1), artifacts, {}),
-        diagnostic={"attempt_accepted": {b: True} if partial_success else {}},
+        # Only the owner of a successful DFT input can use a passing spot check.
+        diagnostic={"attempt_accepted": {b: True, c: True}},
         validation_metrics=None,
         evidence_validation=None,
         validation_accepted=None,
@@ -568,7 +569,8 @@ def test_dft_route_history_uses_only_successful_per_attempt_coverage(
         for e in r["evidence"]
     }
     assert records[a]["accepted"] and records[a]["label_coverage"]["covered"]
-    assert records[b]["accepted"] is None and records[b]["md_completed"]
+    assert records[b]["accepted"] is (True if partial_success else None)
+    assert records[b]["md_completed"] and not records[b]["label_coverage"]["covered"]
     assert (
         not records[c]["label_coverage"]["covered"] and records[c]["accepted"] is None
     )

@@ -93,6 +93,41 @@ def test_temperature_path_unlocks_in_order_and_duration_runs_in_parallel():
     }
 
 
+def test_spot_checked_smoke_unlocks_duration_and_temperature_with_open_coverage():
+    ladder = _ladder()
+    seeds = ["passed", "unchecked", "failed-md", "failed-dft"]
+    options = dict(pressure=0, seed=1, limit=20, model_id="m")
+    attempts = ladder.schedule(seeds, generation=1, **options)
+
+    def record(attempts, history=None):
+        return ladder.record(
+            attempts, history=history,
+            completed={a.attempt_id: a.structure_id != "failed-md" for a in attempts},
+            diagnostic_accepted={
+                a.attempt_id: {"unchecked": None, "failed-dft": False}.get(a.structure_id, True)
+                for a in attempts
+            },
+            coverage_by_attempt={a.attempt_id: {"covered": False} for a in attempts},
+            novelty_converged_by_attempt={a.attempt_id: False for a in attempts},
+            validation_accepted=None, model_improved=False, novelty_converged=False,
+            final_model_id="m",
+        )
+
+    history = record(attempts)
+    for a in attempts:
+        evidence = history["scenarios"][a.scenario_id]["evidence"][-1]
+        assert evidence["accepted"] is {"passed": True, "unchecked": None}.get(a.structure_id, False)
+        assert evidence["label_coverage"]["covered"] is False
+        assert evidence["novelty_converged"] is False
+    following = ladder.schedule(seeds, generation=2, history=history, **options)
+    assert {(a.structure_id, a.temperature) for a in following if a.temperature > 300} == {("passed", 500)}
+    longer, = [a for a in following if a.structure_id == "passed" and a.temperature == 300]
+    assert longer.target_level == "short_stable"
+    still_open = record([longer], history)["scenarios"][longer.scenario_id]
+    assert still_open["maturity"] == "smoke_passed"
+    assert still_open["evidence"][-1]["deferred_reason"] == "insufficient_evidence"
+
+
 def test_intermediate_temperature_stops_after_smoke():
     ladder = _ladder()
     first = ladder.schedule(

@@ -842,6 +842,9 @@ class ScenarioLadder:
             elif attempt.attempt_id in missing_labels and not (coverage_by_attempt is not None and has_no_new_sample):
                 trusted = None
                 deferred_reason = "missing_labels"
+            elif coverage_by_attempt is not None and attempt.target_level == "smoke_passed" and diagnostic_passed is True:
+                # A direct DFT check can qualify a smoke run while its coverage gap stays open.
+                trusted = True
             elif not has_no_new_sample and (coverage_by_attempt is not None or diagnostic_passed is None):
                 trusted = None
                 deferred_reason = "insufficient_evidence"

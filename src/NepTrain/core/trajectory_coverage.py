@@ -251,6 +251,7 @@ class TrajectoryCoverage:
             self.threshold = float(archive["threshold"])
             self.backend = str(archive["backend"])
             self.protocol = str(archive["protocol"])
+        self.credited_attempts = set()
         self.groups = _groups(self.branch)
         self.owners = _groups(self.occurrence)
         self.by_id = {key: i for i, key in enumerate(self.ids)}
@@ -279,6 +280,7 @@ class TrajectoryCoverage:
         for key, owner in successes.items():
             for row in self.owners[self.by_id[key]]:
                 if self.attempt[row] == owner:
+                    self.credited_attempts.add(owner)
                     grouped[self.branch[row]].append((self.by_id[key], owner))
         for branch, anchors in grouped.items():
             if not self.branch_names[branch] or not self.points.shape[1]:
