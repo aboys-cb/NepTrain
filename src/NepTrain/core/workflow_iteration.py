@@ -34,6 +34,8 @@ from .descriptor_features import (
 from .fps import (
     adaptive_novelty_threshold,
     hierarchical_farthest_point_sampling,
+    element_set,
+    regular_pool_budgets,
 )
 from .generation_policy import (
     ACTIVE_LEARNING_ACQUISITION_STAGES,
@@ -2291,6 +2293,23 @@ class WorkflowIterationAdapter:
 
         upfront = context.stage_input.get("select_extra_upfront", True)
         extra_budget = context.plan.max_extra_selected if dft_backend and upfront else 0
+        element_quotas = self.config["sampling"]["selection"].get("element_count_quotas")
+
+        def pool_counts(frames):
+            budgets = regular_pool_budgets(element_quotas, context.plan.max_selected)
+            if not budgets:
+                return {}
+            pools = {k: {"regular_quota": q, "regular_selected": 0, "extra_selected": 0}
+                     for k, q in budgets.items()}
+            for i, frame in enumerate(frames):
+                key = str(len(element_set(frame)))
+                pool = pools[key if key in pools else "other"]
+                pool["regular_selected" if i < context.plan.max_selected else "extra_selected"] += 1
+            for pool in pools.values():
+                delta = pool["regular_selected"] - pool["regular_quota"]
+                pool["released"] = max(0, -delta)
+                pool["received"] = max(0, delta)
+            return {"element_count_pools": pools}
 
         def coverage_artifacts(basis, references, threshold, elements):
             if not dft_backend:
@@ -2317,6 +2336,7 @@ class WorkflowIterationAdapter:
                 context.work_dir / "selection-result.json",
                 {
                     "selected_indices": [],
+                    **pool_counts([]),
                     **({"base_count": 0, "extra_count": 0} if extra_budget else {}),
                     "selected_ids": [],
                     "selected_novelty": [],
@@ -2491,6 +2511,7 @@ class WorkflowIterationAdapter:
             candidate_ids,
             strata,
             budget=context.plan.max_selected,
+            element_count_quotas=element_quotas,
             extra_budget=extra_budget,
             extra_evidence=extra_evidence,
             min_novelty=selection_threshold,
@@ -2536,6 +2557,7 @@ class WorkflowIterationAdapter:
             context.work_dir / "selection-result.json",
             {
                 "selected_indices": list(result.selected_indices),
+                **pool_counts(selected),
                 **counts,
                 "dft_protocol_sha256": protocol,
                 "selected_pre_failure_counts": {

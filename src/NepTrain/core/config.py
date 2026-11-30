@@ -103,6 +103,7 @@ _SAMPLING_FIELDS = {
         "descriptor_reduction",
         "max_selected",
         "max_extra_selected",
+        "element_count_quotas",
         "novelty",
     },
 }
@@ -484,6 +485,13 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ConfigError("extra coverage labels require a DFT labeling backend")
     if int(selection.get("max_selected", 100)) < 1:
         raise ConfigError("sampling.selection.max_selected must be positive")
+    if "element_count_quotas" in selection:
+        from .fps import regular_pool_budgets
+
+        try:
+            regular_pool_budgets(selection["element_count_quotas"], int(selection.get("max_selected", 100)))
+        except ValueError as error:
+            raise ConfigError(str(error)) from error
     if selection.get("descriptor_reduction", "global_mean") not in {
         "global_mean",
         "elementwise_mean_std",
@@ -982,6 +990,10 @@ def load_config(path: str | Path) -> tuple[dict[str, Any], list[str]]:
         raise
     except (TypeError, ValueError, OverflowError) as error:
         raise ConfigError(f"invalid project configuration value: {error}") from error
+    selection = value["sampling"].get("selection", {})
+    if selection.get("element_count_quotas"):
+        # Portable JSON task manifests use string keys.
+        selection["element_count_quotas"] = {str(k): v for k, v in selection["element_count_quotas"].items()}
     return value, []
 
 

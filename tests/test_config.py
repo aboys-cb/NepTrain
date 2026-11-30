@@ -848,3 +848,16 @@ def test_element_spin_health_roundtrips_in_schema_v8(tmp_path):
     project['sampling']['candidate_pool']['health']['spin_magnitude_by_element']['Fe']['min'] = 7.
     with pytest.raises(ConfigError, match='min <= max'):
         load_config(_write(tmp_path, project))
+
+
+def test_element_count_quotas_round_trip_as_task_json_keys(tmp_path):
+    config = _project(sampling={"selection": {"max_selected": 10, "element_count_quotas": {2: 4, 3: 0}}})
+    loaded, _ = load_config(_write(tmp_path, config))
+    assert loaded["sampling"]["selection"]["element_count_quotas"] == {"2": 4, "3": 0}
+
+
+@pytest.mark.parametrize("quotas", [[1, 2], {0: 1}, {"2": -1}, {"3": True}, {"1": 6, "2": 5}])
+def test_invalid_element_count_quotas(tmp_path, quotas):
+    config = _project(sampling={"selection": {"max_selected": 10, "element_count_quotas": quotas}})
+    with pytest.raises(ConfigError, match="element_count_quotas"):
+        load_config(_write(tmp_path, config))

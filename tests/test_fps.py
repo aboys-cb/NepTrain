@@ -276,3 +276,37 @@ def test_deferred_attempts_get_eligible_evidence_within_quota():
         evidence_groups=["empty", "a", "a", "b", "c", "", ""],
     )
     assert set(result.selected_ids) == {"c", "a2", "hot1", "hot2"}
+
+
+@pytest.mark.parametrize(("single", "binary", "ternary", "expected"), [
+    ([6, 4], [14, 12], [30, 25], [2, 1, 1]),
+    ([0, 0], [14, 12], [30, 25, 20], [0, 1, 3]),
+    ([8, 6, 4, 2], [0], [0], [4, 0, 0]),
+    ([0], [0], [2], [0, 0, 1]),
+])
+def test_regular_element_count_pools_release_unused_seats(single, binary, ternary, expected):
+    formulas = ["Al", "NaCl", "LiFeO2"]
+    points = [single, binary, ternary]
+    structures = [_atoms(formula) for formula, values in zip(formulas, points) for _ in values]
+    ids = [str(i) for i in range(len(structures))]
+    result = hierarchical_farthest_point_sampling(
+        structures, np.array(single + binary + ternary)[:, None], ids, ["same"] * len(ids),
+        budget=4, element_count_quotas={1: 2, "2": 1}, min_novelty=1,
+        reference_structures=[_atoms(f) for f in formulas], reference_descriptors=np.zeros((3, 1)),
+    )
+    assert [sum(len(set(structures[i].get_chemical_symbols())) == count for i in result.selected_indices)
+            for count in (1, 2, 3)] == expected
+
+
+def test_pool_reclaims_within_element_count_before_competing_against_other_counts():
+    structures = [_atoms(s) for s in ("Al", "Li", "Li", "Li", "CuO", "CuO", "CuO")]
+    kwargs = dict(budget=4, min_novelty=1, reference_structures=[_atoms(s) for s in ("Al", "Li", "CuO")],
+                  reference_descriptors=np.zeros((3, 1)), extra_budget=1,
+                  extra_evidence=[("route", "needs-evidence")] * len(structures))
+    args = (structures, np.array([[0], [2], [4], [6], [20], [40], [60]]),
+            list("abcdefg"), ["one"] * len(structures))
+    r = hierarchical_farthest_point_sampling(*args, element_count_quotas={"1": 3}, **kwargs)
+    assert set(r.selected_ids[:4]) == set("bcdg")
+    assert r.selected_ids[4:] == ("e",)
+    assert hierarchical_farthest_point_sampling(*args, **kwargs) == hierarchical_farthest_point_sampling(
+        *args, element_count_quotas={}, **kwargs)

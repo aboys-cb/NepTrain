@@ -165,6 +165,28 @@ def _validate_descriptors(
     return array
 
 
+def regular_pool_budgets(quotas: Mapping[int | str, int] | None, budget: int) -> dict[str, int]:
+    """Reserve regular seats by element count; all unlisted counts share the remainder."""
+    if quotas is None:
+        return {}
+    if not isinstance(quotas, Mapping):
+        raise ValueError("element_count_quotas must map element counts to regular seat counts")
+    pools = {}
+    for count, seats in quotas.items():
+        key = str(count)
+        if not key.isascii() or not key.isdecimal() or key.startswith("0") or key in pools:
+            raise ValueError("element_count_quotas keys must be distinct positive element counts")
+        if type(seats) is not int or seats < 0:
+            raise ValueError("element_count_quotas values must be non-negative integers")
+        pools[key] = seats
+    if pools:
+        remaining = budget - sum(pools.values())
+        if remaining < 0:
+            raise ValueError("element_count_quotas exceed the regular selection budget")
+        pools["other"] = remaining
+    return pools
+
+
 def _sqrt_quotas(
     group_sizes: Mapping[ElementSet, int],
     budget: int,
@@ -470,6 +492,7 @@ def hierarchical_farthest_point_sampling(
     reference_structures: Sequence[Any] = (),
     reference_descriptors: np.ndarray | None = None,
     evidence_groups: Sequence[str] | None = None,
+    element_count_quotas: Mapping[int | str, int] | None = None,
     extra_budget: int = 0,
     extra_evidence: Sequence[tuple[str, str]] = (),
 ) -> HierarchicalFPSResult:
@@ -482,6 +505,8 @@ def hierarchical_farthest_point_sampling(
     redistributed to other groups that still have candidates above
     ``min_novelty``. Optional extra seats use (condition, missing attempt) metadata
     after the regular selection. An empty attempt has no evidence priority.
+    Optional element-count pools exhaust eligible candidates within their
+    regular budgets before releasing unused seats to global FPS.
     """
 
     if budget < 0:
@@ -527,6 +552,7 @@ def hierarchical_farthest_point_sampling(
         raise ValueError(
             "reference structures and descriptors must have the same length"
         )
+    requested = regular_pool_budgets(element_count_quotas, budget)
     if not len(candidate_structures):
         return HierarchicalFPSResult((), (), (), {}, {}, {}, 0.0)
 
@@ -534,7 +560,19 @@ def hierarchical_farthest_point_sampling(
     reference_keys = tuple(element_set(value) for value in reference_structures)
     group_sizes = Counter(candidate_keys)
     effective_budget = min(int(budget), len(candidate_structures))
-    quotas = _sqrt_quotas(group_sizes, effective_budget)
+    pools = {}
+    if requested:
+        for key in group_sizes:
+            count = str(len(key))
+            pool = count if count in requested else "other"
+            pools.setdefault(pool, {})[key] = group_sizes[key]
+        quotas = {}
+        for pool, sizes in pools.items():
+            slots = min(requested[pool], sum(sizes.values()))
+            # With fewer seats than element sets, let their eligible novelty compete.
+            quotas.update(_sqrt_quotas(sizes, slots) if slots >= len(sizes) else dict.fromkeys(sizes, 0))
+    else:
+        quotas = _sqrt_quotas(group_sizes, effective_budget)
 
     states: dict[ElementSet, _GroupState] = {}
     for key in sorted(group_sizes):
@@ -599,29 +637,34 @@ def hierarchical_farthest_point_sampling(
 
     # Then redistribute unused seats by the best still-eligible novelty.  This
     # never fills a budget with structures below the novelty threshold.
-    selected_count = sum(len(state.selected_local) for state in states.values())
-    while selected_count < effective_budget:
-        choices = [
-            (state.next_candidate(min_novelty), state)
-            for state in states.values()
-        ]
-        choices = [
-            (index, state)
-            for index, state in choices
-            if index is not None
-        ]
-        if not choices:
-            break
-        index, state = min(
-            choices,
-            key=lambda item: (
-                -float(item[1].distances[item[0]]),
-                item[1].key,
-                item[1].ids[item[0]],
-            ),
-        )
-        state.select(index)
-        selected_count += 1
+    def redistribute(group_states, limit):
+        selected_count = sum(len(state.selected_local) for state in group_states)
+        while selected_count < limit:
+            choices = [
+                (state.next_candidate(min_novelty), state)
+                for state in group_states
+            ]
+            choices = [
+                (index, state)
+                for index, state in choices
+                if index is not None
+            ]
+            if not choices:
+                break
+            index, state = min(
+                choices,
+                key=lambda item: (
+                    -float(item[1].distances[item[0]]),
+                    item[1].key,
+                    item[1].ids[item[0]],
+                ),
+            )
+            state.select(index)
+            selected_count += 1
+
+    for pool, sizes in pools.items():
+        redistribute([states[key] for key in sizes], requested[pool])
+    redistribute(states.values(), effective_budget)
 
     # Preserve the regular prefix, including its historical element-group order.
     selections = [

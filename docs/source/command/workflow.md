@@ -339,6 +339,15 @@ FPS 前同时检查训练标签的最终结构 ID 和已保存的 `neptrain_inpu
 `select/selected-input.xyz` 按常规帧在前、浮动帧在后排列，`label/label-requests.json`
 记录启用浮动时的输入及两部分计数。
 
+需要按化学组成分配常规名额时，可在 `sampling.selection` 设置
+`element_count_quotas`。键表示候选帧实际包含的不同元素数，值为预留的常规帧数。
+例如，`max_selected: 300` 配合 `element_count_quotas: {1: 80}` 给单元素帧预留
+80 个名额，其余元素数的候选共享 220 个。也可同时为多个元素数指定名额，总和须在
+常规预算内。每个池先在内部按元素组合选样；用不完的名额回到仍有合格候选的池，
+所有池都耗尽时可少选。浮动名额继续在同一次选帧中全局分配。配置启用后，
+`selection-result.json` 的 `element_count_pools` 记录各池初始额度、常规与浮动实选数、
+释放及接收的常规名额。省略配置时沿用原有 FPS 分配。
+
 `scenario-maturity.json` 中每个 DFT 轨迹的 `md_completed`、`label_coverage` 和
 `diagnostic_accepted` 分别记录 MD 完成情况、成功标签覆盖和模型误差。
 覆盖保留原始帧的所有来源。相同物理输入共享精确标签；近邻共享要求兼容的元素配比、

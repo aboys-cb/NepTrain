@@ -174,6 +174,8 @@ def test_direct_selection_plans_extras_before_dft(tmp_path, regular_fails):
             }
         },
     }
+    if not regular_fails:
+        config["sampling"]["selection"]["element_count_quotas"] = {"2": 1}
     adapter = WorkflowIterationAdapter(
         config,
         initial_training=seed,
@@ -205,6 +207,13 @@ def test_direct_selection_plans_extras_before_dft(tmp_path, regular_fails):
     sel = adapter.run_stage("select", ctx)
     assert sel.metrics["selected_count"] == 3
     selection = json.loads(sel.artifacts["selection_result"].read_text())
+    if regular_fails:
+        assert "element_count_pools" not in selection
+    else:
+        pools = selection["element_count_pools"]
+        assert pools["2"]["released"] == pools["other"]["received"] == 1
+        assert pools["other"]["regular_selected"] == 1
+        assert pools["other"]["extra_selected"] == 2
     assert selection["base_count"] == 1
     regular_id = structure_id(read_atoms(sel.artifacts["selected_input"], index=0))
     ctx = replace(ctx, artifacts={**ctx.artifacts, **sel.artifacts})
