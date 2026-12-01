@@ -336,7 +336,7 @@ neptrain doctor --project project.yaml
 neptrain workflow run project.yaml --prepare-only
 ```
 
-确认项目快照后运行：
+输出会列出首轮各 route 的 MD 轨迹数、温度、步数和执行 target，以及每代标注预算和收敛开关。确认后运行：
 
 ```bash
 neptrain workflow run workflow
@@ -396,7 +396,7 @@ notifications:
 
 `neptrain doctor --project project.yaml` 会真实发送测试消息。正式通知覆盖成功启动和恢复、
 主动暂停或停止、阶段重算、每代进度、故障和最终完成；正常恢复不会显示为停滞。
-消息注明工作目录及已有作业是否保留。持续查询故障在五分钟后提醒一次，恢复后再通知一次。
+卡片标题区分常规进度、部分结果、失败和最终完成。正文突出新标签的训练前误差或待处理事项，底部保留工作目录和上海时间。持续查询故障在五分钟后提醒一次，恢复后再通知一次。
 待发送消息落盘并在后台有限重试，通知失败不影响计算与收敛。`workflow status` 显示待发送、
 重试中、历史投递失败及最近成功时间；中途启用通知不会重发所有历史代。
 详见[通知说明](docs/source/command/workflow.md)。

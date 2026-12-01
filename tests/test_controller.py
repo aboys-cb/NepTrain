@@ -4025,7 +4025,8 @@ def test_controller_does_not_report_unconverged_work_as_complete(
     if expected_state == "budget_exhausted":
         extend_workflow(preparation.output_dir, 2)
         resumed = workflow_status(preparation.output_dir)
-        assert resumed.state == "prepared"
+        assert resumed.state == "paused"
+        assert "workflow resume" in resumed.next_action
 
 
 class SameSchedulerIdExecutor(ImmediateExecutor):
@@ -6189,7 +6190,7 @@ def test_user_stop_notification_reports_actual_job_policy(tmp_path, monkeypatch,
     if cancel_jobs:
         assert f'Cancellation result: {status}' in text
     else:
-        assert 'were not cancelled' in text
+        assert 'Existing compute jobs are retained.' in text
     assert 'stalled' not in text
     monkeypatch.setattr(controller_module, 'controller_running', lambda *a: False)
     stop_workflow(prep.output_dir, cancel_jobs=False)

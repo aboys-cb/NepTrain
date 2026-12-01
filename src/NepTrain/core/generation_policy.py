@@ -132,6 +132,30 @@ def stage_for_role(record: Mapping[str, Any], role: str) -> str | None:
     return candidate if candidate in sequence else None
 
 
+def generation_stop_state(
+    record: Mapping[str, Any], *, latest: bool = True, releases: Mapping[str, int] | None = None,
+) -> str | None:
+    """Read stopping evidence from the validation stage of the recorded protocol."""
+    if not record.get("complete"):
+        return None
+    if record.get("accepted") is False:
+        return "rejected"
+    if record.get("accepted") is not True:
+        return None
+    stages = record.get("stages", {})
+    validation = stages.get(stage_for_role(record, "validate") or "evaluate", {}).get("metrics", {})
+    if validation.get("workflow_converged") is True:
+        return "complete"
+    update = stages.get("update", {}).get("metrics", {})
+    if latest and update.get("diagnosis_required"):
+        released = releases or {}
+        if all(released.get(sid, -1) < item["paused_generation"] for sid, item in update["paused_scenarios"].items()):
+            return "diagnosis_required"
+    if validation.get("workflow_stalled") is True:
+        return "stalled"
+    return None
+
+
 def generation_disposition(record: Mapping[str, Any] | None) -> str | None:
     """Read the disposition from the last committed stage that reports one."""
 
@@ -220,6 +244,7 @@ __all__ = [
     "generation_stage_sequence",
     "resolve_generation_kind",
     "stage_for_role",
+    "generation_stop_state",
     "stage_implementation",
     "stage_sequence_for_kind",
 ]

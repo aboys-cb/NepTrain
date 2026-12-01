@@ -46,6 +46,7 @@ from .generation_policy import (
 from .labeling import LabelRequest, LabelResult, label
 from .config import DEFAULT_STRUCTURES_PER_LABEL_JOB
 from .iteration import (
+    GenerationPlan,
     StageContext,
     StageOutcome,
 )
@@ -906,29 +907,32 @@ class WorkflowIterationAdapter:
 
         explicit = options.get("finetune_lr")
         scale = options.get("finetune_lr_scale")
+
+        def finetune_rate(current: float) -> float:
+            if explicit is not None:
+                return float(explicit)
+            return current * float(scale) if scale is not None else 1e-3
+
         text = source.read_text(encoding="utf-8")
         output = []
         replaced = False
         for line in text.splitlines(keepends=True):
             newline = "\n" if line.endswith("\n") else ""
             body = line[:-1] if newline else line
-            match = re.match(r"^(\s*lr\s+)(\S+)(.*)$", body)
+            match = re.match(r"^(\s*lr\s+)([^\s#]+)(.*)$", body, re.IGNORECASE)
             if match is None:
                 output.append(line)
                 continue
-            current = float(match.group(2))
-            if explicit is not None:
-                value = float(explicit)
-            elif scale is not None:
-                value = current * float(scale)
-            else:
-                value = 1e-3
+            value = finetune_rate(float(match.group(2)))
             output.append(
                 f"{match.group(1)}{value:.12g}{match.group(3)}{newline}"
             )
             replaced = True
         if not replaced:
-            return source
+            if text and not text.endswith("\n"):
+                output.append("\n")
+            # TorchNEP defaults to lr=0.01 when the training template omits it.
+            output.append(f"lr {finetune_rate(0.01):.12g}\n")
         path = generation_dir / "torchnep-finetune.in"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(output), encoding="utf-8")
@@ -1495,12 +1499,22 @@ class WorkflowIterationAdapter:
         """
 
         self._check_sampling_model(context)
-        previous_route_histories = _previous_routes(context.previous_artifacts)
-        model_id = file_sha256(context.artifacts["model"])
+        return self.sampling_frontier(
+            context.plan,
+            model_id=file_sha256(context.artifacts["model"]),
+            previous_routes=_previous_routes(context.previous_artifacts),
+            final_check=context.stage_sequence == ACTIVE_LEARNING_FINALIZATION_STAGES,
+        )
+
+    def sampling_frontier(
+        self, plan: GenerationPlan, *, model_id: str, previous_routes: Mapping[str, Any],
+        final_check: bool = False,
+    ) -> tuple[dict[str, Any], ...]:
+        """Plan the same independent trajectories for preparation and execution."""
         planned: list[dict[str, Any]] = []
         for route_index, route in enumerate(self.routes):
             ladder = self.scenario_ladders[route.route_id]
-            route_history_record = previous_route_histories.get(route.route_id)
+            route_history_record = previous_routes.get(route.route_id)
             route_history = self._route_history(route, route_history_record, ladder)
             structure_ids = sorted(
                 {
@@ -1516,21 +1530,23 @@ class WorkflowIterationAdapter:
                 route_fingerprint=route.fingerprint,
                 template_sha256=route.template_sha256,
                 pressure=float(route.conditions["pressure"]),
-                generation=context.generation,
-                seed=context.plan.seed + route_index,
+                generation=plan.generation,
+                seed=plan.seed + route_index,
                 limit=(
                     len(structure_ids)
                     * len(ladder.temperature_path)
                     * max(ladder.replicas.values())
                 ),
                 model_id=model_id,
-                history=route_history, final_check=context.stage_sequence == ACTIVE_LEARNING_FINALIZATION_STAGES,
+                history=route_history,
+                final_check=final_check,
             )
             planned.extend(
                 {
                     "route_id": route.route_id,
                     "route_fingerprint": route.fingerprint,
                     "attempt_id": attempt.attempt_id,
+                    "structure_id": attempt.structure_id,
                     "temperature": attempt.temperature,
                     "steps": attempt.steps,
                     "target_level": attempt.target_level,
@@ -2265,6 +2281,7 @@ class WorkflowIterationAdapter:
             )
         except CandidatePoolError as error:
             raise WorkflowIterationError(str(error)) from error
+        attempts = []
         if "md_attempts" in context.artifacts:
             attempts = json.loads(
                 context.artifacts["md_attempts"].read_text(encoding="utf-8")
@@ -2329,7 +2346,43 @@ class WorkflowIterationAdapter:
                                    if context.plan.max_extra_selected and not upfront else ())
             return {"coverage_features": cache}
 
+        def trajectory_gaps(coverage):
+            state = TrajectoryCoverage(coverage["coverage_features"], model=pool_manifest.model_sha256)
+            missing = {aid for aid, rows in state.attempts.items() if not state.summary(rows)["covered"]}
+            identified = set(state.attempts)
+            for attempt in attempts:
+                aid = attempt.get("scenario_attempt_id")
+                if aid:
+                    identified.add(aid)
+                    rows = state.attempts.get(aid, ())
+                    if not len(rows) or attempt.get("usable_frames", len(rows)) != len(rows):
+                        missing.add(aid)
+            all_identified = len(identified) == pool_manifest.scheduled_md_runs and all(state.attempt)
+            return missing, all_identified
+
+        def empty_selection(coverage, remaining, completion_threshold, gaps=None):
+            if not dft_backend:
+                return {"batch_kind": "coverage_complete" if remaining <= completion_threshold else "no_novel_candidates"}
+            missing, all_identified = trajectory_gaps(coverage) if gaps is None else gaps
+            complete = all_identified and not missing
+            if not all_identified:
+                reason = "No novel candidates. Trajectory identities are incomplete; DFT coverage could not be verified."
+            elif missing:
+                reason = (
+                    "No candidate exceeded the selection threshold. "
+                    f"Trajectories with insufficient compatible DFT label coverage: {len(missing)}."
+                )
+            else:
+                reason = "No novel candidates. All sampled trajectories have compatible DFT label coverage."
+            return {
+                "batch_kind": "coverage_complete" if complete else "no_novel_candidates",
+                "uncovered_trajectory_count": len(missing) if all_identified else None,
+                "selection_reason": reason,
+            }
+
         if not candidates:
+            coverage = coverage_artifacts(None, None, 0., training_elements)
+            batch = empty_selection(coverage, 0., 0.)
             selected_path = context.work_dir / "selected-input.xyz"
             selected_path.touch()
             result_path = atomic_write_json(
@@ -2352,7 +2405,7 @@ class WorkflowIterationAdapter:
                         pool_manifest.route_fingerprints
                     ),
                     "batch_ready": False,
-                    "batch_kind": "coverage_complete",
+                    **batch,
                     "regular_minimum": regular_batch_minimum(
                         context.plan.max_selected
                     ),
@@ -2380,7 +2433,7 @@ class WorkflowIterationAdapter:
             )
             return StageOutcome(
                 artifacts={
-                    **coverage_artifacts(None, None, 0., training_elements),
+                    **coverage,
                     "selection_pca_report": pca.report,
                     "selected_input": selected_path,
                     "selection_result": result_path,
@@ -2397,7 +2450,7 @@ class WorkflowIterationAdapter:
                         context.plan.max_selected
                     ),
                     "batch_ready": False,
-                    "batch_kind": "coverage_complete",
+                    **batch,
                     "sampling_model_sha256": pool_manifest.model_sha256,
                     "route_fingerprints": dict(pool_manifest.route_fingerprints),
                     "failed_md_attempt_count": failed_count,
@@ -2497,14 +2550,12 @@ class WorkflowIterationAdapter:
             reference_descriptors, completion_threshold, elements,
         ) if dft_backend else {}
         extra_evidence = []
-        if extra_budget:
-            baseline = TrajectoryCoverage(coverage["coverage_features"], model=pool_manifest.model_sha256)
-            missing = {attempt for attempt, rows in baseline.attempts.items()
-                       if not baseline.summary(rows)["covered"]}
+        gaps = trajectory_gaps(coverage) if extra_budget else None
+        if gaps is not None:
+            missing, _ = gaps
             for frame, stratum in zip(candidates, strata, strict=True):
                 attempt = str(frame.info.get("scenario_attempt_id", ""))
                 extra_evidence.append((_condition_stratum(stratum), attempt if attempt in missing else ""))
-            del baseline
         result = hierarchical_farthest_point_sampling(
             candidates,
             candidate_descriptors,
@@ -2533,19 +2584,14 @@ class WorkflowIterationAdapter:
         regular_minimum = regular_batch_minimum(context.plan.max_selected)
         emergency_minimum = min(8, context.plan.max_selected)
         emergency = failed_count > 0
-        batch_kind = (
-            "coverage_complete"
-            if not selected
-            else (
-                "regular"
-                if len(selected) >= regular_minimum
-                else (
-                    "emergency"
-                    if emergency and len(selected) >= emergency_minimum
-                    else "novelty_flush"
-                )
-            )
-        )
+        if not selected:
+            batch = empty_selection(coverage, result.remaining_novelty, completion_threshold, gaps)
+        elif len(selected) >= regular_minimum:
+            batch = {"batch_kind": "regular"}
+        elif emergency and len(selected) >= emergency_minimum:
+            batch = {"batch_kind": "emergency"}
+        else:
+            batch = {"batch_kind": "novelty_flush"}
         remaining_by_condition: dict[str, float] = {}
         for stratum, value in result.remaining_novelty_by_stratum.items():
             condition = _condition_stratum(stratum)
@@ -2597,7 +2643,7 @@ class WorkflowIterationAdapter:
                     pool_manifest.route_fingerprints
                 ),
                 "batch_ready": bool(selected),
-                "batch_kind": batch_kind,
+                **batch,
                 "regular_minimum": regular_minimum,
                 "novelty_mode": "auto" if adaptive else "explicit",
                 "descriptor_reduction": descriptor_reduction,
@@ -2643,7 +2689,7 @@ class WorkflowIterationAdapter:
                 "configured_max_selected": context.plan.max_selected,
                 "regular_batch_minimum": regular_minimum,
                 "batch_ready": bool(selected),
-                "batch_kind": batch_kind,
+                **batch,
                 "sampling_model_sha256": pool_manifest.model_sha256,
                 "route_fingerprints": dict(pool_manifest.route_fingerprints),
                 "failed_md_attempt_count": failed_count,
@@ -3141,10 +3187,12 @@ class WorkflowIterationAdapter:
             f"current_model_{name}": float(value)
             for name, value in raw_metrics.items()
         }
-        r2_policy = dict(convergence_policy.get("acquisition_min_r2", {}))
+        r2_policy = bool(convergence_policy.get("acquisition_min_r2"))
+        group_policy = convergence_policy.get("group_min_force_r2") is not None
+        outlier_policy = convergence_policy.get("max_outlier_fraction") is not None
         quality = (
             _evaluation_quality(evaluation, frames)
-            if r2_policy
+            if r2_policy or group_policy or outlier_policy
             else {"r2": {}, "outlier_fraction": {}, "element_force_r2": {}}
         )
         metrics.update(
@@ -3176,7 +3224,7 @@ class WorkflowIterationAdapter:
                 else None
             )
         condition_force_r2: dict[str, float] = {}
-        if r2_policy:
+        if r2_policy or group_policy:
             condition_groups: dict[str, list[Atoms]] = {}
             for frame in frames:
                 condition = (

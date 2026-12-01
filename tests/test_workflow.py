@@ -386,6 +386,11 @@ def test_prepare_only_cli_does_not_start_controller(tmp_path: Path, capsys):
     assert payload["project"] == str(output)
     assert payload["action"] == "prepare"
     assert "started" not in payload
+    assert payload["initial_sampling"] == {
+        "routes": [{"route": "default", "temperature": 300, "steps": 10, "structures": 1,
+                    "replicas": 1, "trajectories": 1, "target": "cpu"}],
+        "max_selected": 100, "max_extra_selected": 0, "convergence_enabled": False,
+    }
     assert payload["next_action"] == f"neptrain workflow run {output}"
     assert not (output / ".neptrain/controller.pid").exists()
 
@@ -418,12 +423,36 @@ def test_project_run_uses_the_same_control_schema_as_directory_run(
     payload = json.loads(capsys.readouterr().out)
     assert payload == {
         "action": "start",
+        "config_changes": [],
         "controller_pid": 123,
         "manifest": str(output / ".neptrain/manifest.json"),
         "project": str(output),
         "protocol": "neptrain.workflow-control.v1",
         "workflow_id": "controller-smoke",
     }
+
+
+def test_original_project_cannot_start_a_paused_workflow(tmp_path, capsys, monkeypatch):
+    from NepTrain.core.controller import PersistentController
+
+    config, initial = _inputs(tmp_path)
+    output = tmp_path / "paused workflow"
+    prepare_workflow(config, initial, output)
+    controller = PersistentController(output)
+    controller.state["state"] = "stopped"
+    controller._save()
+    monkeypatch.setattr("NepTrain.core.controller.start_controller", lambda *a, **k: pytest.fail("launched"))
+    args = SimpleNamespace(
+        project=str(config), initial_training=str(initial), output=str(output),
+        workflow_id=None, prepare_only=False, foreground=False, poll_interval=None, json=True,
+    )
+    with pytest.raises(WorkflowError, match="paused.*resume"):
+        run_project_command(args)
+    args.prepare_only = True
+    run_project_command(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["action"] == "noop" and payload["state"] == "paused"
+    assert "resume" in payload["next_action"] and "initial_sampling" not in payload
 
 
 def test_status_reports_prepared_controller_without_mutation(tmp_path: Path):
@@ -1091,14 +1120,15 @@ def test_resume_command_uses_existing_workflow_interface(
     assert "job_ids" not in payload
 
 
+@pytest.mark.parametrize("foreground,exit_code", [(False, None), (True, 2)])
 def test_restart_command_exposes_explicit_stage_and_task_scope(
-    tmp_path: Path, monkeypatch, capsys
+    tmp_path: Path, monkeypatch, capsys, foreground, exit_code
 ):
     config, initial = _inputs(tmp_path)
     preparation = prepare_workflow(config, initial, tmp_path / "workflow")
     expected = WorkflowRestart(
         workflow_id=preparation.workflow_id,
-        action="restart_preview",
+        action="restart" if foreground else "restart_preview",
         manifest=preparation.manifest,
         generation=3,
         from_stage="label",
@@ -1107,6 +1137,7 @@ def test_restart_command_exposes_explicit_stage_and_task_scope(
         restarted_stages=("label", "diagnose", "merge"),
         preserved_tasks=70,
         retried_tasks=30,
+        controller_exit_code=exit_code,
     )
 
     def fake_restart(path, **options):
@@ -1115,30 +1146,32 @@ def test_restart_command_exposes_explicit_stage_and_task_scope(
             "generation": 3,
             "from_stage": "label",
             "task_scope": "failed",
-            "dry_run": True,
+            "dry_run": not foreground,
             "force": True,
-            "foreground": False,
+            "foreground": foreground,
             "poll_interval": None,
         }
         return expected
 
     monkeypatch.setattr("NepTrain.core.workflow.restart_workflow", fake_restart)
-    run_restart_command(
+    code = run_restart_command(
         SimpleNamespace(json=True,
             project=str(preparation.output_dir),
             generation=3,
             from_stage="label",
             tasks="failed",
-            dry_run=True,
+            dry_run=not foreground,
             force=True,
-            foreground=False,
+            foreground=foreground,
             poll_interval=None,
         )
     )
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["protocol"] == "neptrain.workflow-restart.v1"
-    assert payload["action"] == "restart_preview"
+    assert code == (exit_code or 0)
+    assert payload.get("controller_exit_code") == exit_code
+    assert payload["action"] == expected.action
     assert payload["project"] == str(preparation.output_dir)
     assert payload["reused_stages"] == [
         "train",

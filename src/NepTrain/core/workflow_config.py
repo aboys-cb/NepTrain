@@ -9,10 +9,13 @@ import hashlib
 import json
 from pathlib import Path
 import shlex
+import shutil
+import tempfile
 from typing import Any
 
-from .config import ConfigError, load_config
+from .config import ConfigError, load_config, save_config
 from .persistence import atomic_write_json
+from .sampling_route import normalized_progression
 
 
 class WorkflowConfigError(ValueError):
@@ -47,14 +50,17 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def snapshot_config(record: Mapping[str, Any]) -> dict[str, Any]:
+def snapshot_config(record: Mapping[str, Any], *, recover_existing: bool = False) -> dict[str, Any]:
     """Keep a hash-verified baseline without changing the editable project file."""
     path = Path(record["path"])
-    data = path.read_bytes()
-    if _sha(data) != record["sha256"]:
-        raise WorkflowConfigError("Project changed while saving its configuration baseline; retry.")
     relative = Path(".neptrain/configurations") / f"{record['sha256']}.yaml"
     snapshot = path.parent / relative
+    source = snapshot if recover_existing and snapshot.is_file() else path
+    data = source.read_bytes()
+    if _sha(data) != record["sha256"]:
+        if source == snapshot:
+            raise WorkflowConfigError(f"Configuration baseline is damaged: {snapshot}")
+        raise WorkflowConfigError("Project changed while saving its configuration baseline; retry.")
     snapshot.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not snapshot.exists():
         # The caller holds the manifest lock, or is preparing a new workflow.
@@ -225,9 +231,9 @@ def _reopened_sampling_boundary(project: Path) -> bool:
         return False
 
 
-def _convergence_policy_boundary(project: Path) -> bool:
+def _convergence_policy_boundary(project: Path, before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
     """A stopped workflow may change criteria before its next accuracy stage."""
-    from .generation_policy import stage_for_role
+    from .generation_policy import generation_disposition, stage_for_role
 
     state = project.parent / ".neptrain"
     try:
@@ -237,7 +243,7 @@ def _convergence_policy_boundary(project: Path) -> bool:
             if controller_file.is_file()
             else {"state": "prepared", "current": None}
         )
-        if controller.get("state") not in {"prepared", "stopped", "idle"}:
+        if controller.get("state") not in {"prepared", "stopped", "idle", "budget_exhausted"}:
             return False
         current = controller.get("current")
         ledger_file = state / "ledger.json"
@@ -248,6 +254,18 @@ def _convergence_policy_boundary(project: Path) -> bool:
             return current is None
         generation = max(map(int, records))
         record = records[str(generation)]
+        if record.get("kind") == "finalization" or generation_disposition(record) == "finalize":
+            if _invalidates_finalization(before, after):
+                manifest = json.loads((state / "manifest.json").read_bytes())
+                if check_finalization_policy(manifest, {"generations": records}, after):
+                    return True
+                raise WorkflowConfigError(
+                    "Final training has already been selected by the accepted acquisition "
+                    "generation. Restore the previous convergence requirements to finish "
+                    "this run, or prepare a new workflow with the merged training set "
+                    "to evaluate the revised requirements."
+                )
+            return True
         if record.get("complete"):
             return current is None
         evaluation_stage = stage_for_role(record, "evaluate")
@@ -269,6 +287,8 @@ def _convergence_policy_boundary(project: Path) -> bool:
             ):
                 return False
         return True
+    except WorkflowConfigError:
+        raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
@@ -294,8 +314,73 @@ def _invalidates_prior_accuracy(change: Mapping[str, Any]) -> bool:
     return False
 
 
+def _invalidates_finalization(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
+    old = before["workflow"].get("convergence", {})
+    new = after["workflow"].get("convergence", {})
+    if not new or any(
+        _invalidates_prior_accuracy({"field": ".".join(parts), "before": previous, "after": current})
+        for parts, previous, current in _differences(old, new, ("workflow", "convergence"))
+    ):
+        return True
+    if any(new.get(field, default) > old.get(field, default) for field, default in (
+        ("consecutive_generations", 1), ("production_min_coverage", 1.0),
+    )):
+        return True
+    # An omitted replica minimum means all production replicas for that route.
+    old_min = old.get("production_min_successful_replicas")
+    new_min = new.get("production_min_successful_replicas")
+    for route in after["sampling"]["routes"]:
+        replicas = normalized_progression(route.get("progression"))["replicas"]["production_ready"]
+        if (new_min or replicas) > (old_min or replicas):
+            return True
+    return False
+
+
+def check_finalization_policy(
+    manifest: Mapping[str, Any], ledger: Mapping[str, Any] | None, config: Mapping[str, Any],
+) -> bool:
+    """Return true for a verified historical policy, raising on a confirmed mismatch."""
+    from .generation_policy import generation_disposition, stage_for_role
+
+    revision = manifest.get("convergence_revision", 0)
+    generations = (ledger or {}).get("generations", {})
+    if not revision or not generations:
+        return False
+    generation = max(map(int, generations))
+    record = generations[str(generation)]
+    if record.get("kind") == "finalization":
+        generation -= 1
+        record = generations.get(str(generation), {})
+    if record.get("kind") != "acquisition" or generation_disposition(record) != "finalize":
+        return False
+    update = record["stages"].get(stage_for_role(record, "update"), {}).get("metrics", {})
+    decided_at = update.get("acquisition_policy_revision")
+    if not isinstance(decided_at, int) or not 0 <= decided_at < revision:
+        return False
+    updates = [
+        entry for entry in manifest.get("config_updates", [])
+        if any(c["field"].startswith("workflow.convergence.") for c in entry.get("changes", []))
+    ]
+    if len(updates) != revision:
+        return False  # Older manifests may lack comparable policy history.
+    baseline = updates[decided_at].get("before", {})
+    if not baseline.get("snapshot"):
+        return False
+    path = Path(manifest["config"]["path"]).parent / baseline["snapshot"]
+    if not path.is_file() or _sha(path.read_bytes()) != baseline.get("sha256"):
+        raise WorkflowConfigError(f"Finalization policy snapshot is missing or damaged: {path}")
+    previous, _ = load_config(path)
+    if _invalidates_finalization(previous, config):
+        raise WorkflowConfigError(
+            f"G{generation} selected final training under convergence policy revision {decided_at}. "
+            f"The revised requirements need new acquisition evidence. Restore workflow.convergence "
+            f"from {path} or prepare a new workflow using the merged training set."
+        )
+    return True
+
+
 def inspect_config(
-    record: Mapping[str, Any], *, sampling_restart: bool = False,
+    record: Mapping[str, Any], *, sampling_restart: bool = False, extension_total: int | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """Read-only classification; never accept changes or rewrite hashes here."""
     path = Path(record["path"])
@@ -335,10 +420,12 @@ def inspect_config(
     )
     differences = tuple(_differences(before, after))
     convergence_boundary = any(
-        parts[:2] == ("workflow", "convergence")
-        for parts, _, _ in differences
-    ) and _convergence_policy_boundary(path)
+        parts[:2] == ("workflow", "convergence") for parts, _, _ in differences
+    ) and _convergence_policy_boundary(path, before, after)
     for parts, old, new in differences:
+        if parts == ("workflow", "max_model_generations") and new == extension_total and extension_total is not None:
+            # A retry can observe the new YAML before its manifest was committed.
+            continue
         scope = _scope(parts, old, new)
         if parts[:2] == ("workflow", "convergence") and convergence_boundary:
             scope = "next accuracy evaluation; prior results retained"
@@ -475,9 +562,9 @@ def snapshot_setup_records(root: Path, records: list[dict[str, Any]]) -> list[di
     return result
 
 
-def accept_config_changes(root: Path) -> tuple[dict[str, Any], ...]:
+def accept_config_changes(root: Path, *, total_generations: int | None = None) -> tuple[dict[str, Any], ...]:
     """Accept only supported edits while no controller can submit work."""
-    from .workflow import _coerce_preparation, _validated_manifest
+    from .workflow import _append_generation_plans, _coerce_preparation, _validated_manifest, _workflow_progress
     from .workflow_workspace import WorkflowWorkspace
 
     workspace = WorkflowWorkspace.locate(root)
@@ -491,18 +578,29 @@ def accept_config_changes(root: Path) -> tuple[dict[str, Any], ...]:
                     "Workflow is running or busy. Stop the controller with "
                     "workflow stop --keep-jobs before applying configuration edits."
                 ) from error
-        manifest = _validated_manifest(_coerce_preparation(root))
+        preparation = _coerce_preparation(root)
+        manifest = _validated_manifest(preparation, extension_total=total_generations)
+        budget = int(manifest.get("sampling_generation_budget", len(preparation.plans)))
+        if total_generations is not None:
+            progress = _workflow_progress(preparation, manifest)
+            if progress.state not in {"prepared", "complete", "incomplete", "budget_exhausted"}:
+                raise WorkflowConfigError("workflow can only be extended from a valid generation prefix")
+            if total_generations <= budget:
+                raise WorkflowConfigError(f"extension target must exceed current total {budget}")
         record = manifest["config"]
         current_hash = _sha(workspace.project_file.read_bytes())
         launch_records = setup_records(manifest)
-        changes = (*inspect_config(record), *inspect_setup_changes(manifest))
+        changes = (*inspect_config(record, extension_total=total_generations), *inspect_setup_changes(manifest))
         if launch_records != setup_records(manifest):
             raise WorkflowConfigError("Launch script changed during configuration review; retry.")
         if _sha(workspace.project_file.read_bytes()) != current_hash:
             raise WorkflowConfigError("Project changed during configuration review; retry.")
         old_launch = [r for r in manifest.get("dependencies", []) if r.get("role", "").startswith("execution_setup_")]
+        portable_config, _ = load_config(workspace.project_file)
+        needs_reserve = bool(portable_config.get("workflow", {}).get("convergence")) and len(preparation.plans) <= budget
         if (
-            current_hash == record["sha256"] and record.get("snapshot") and not changes
+            total_generations is None and not needs_reserve
+            and current_hash == record["sha256"] and record.get("snapshot") and not changes
             and all(r.get("snapshot") for r in old_launch)
         ):
             return ()
@@ -511,8 +609,7 @@ def accept_config_changes(root: Path) -> tuple[dict[str, Any], ...]:
         if any(c["field"].startswith("labeling.hubbard") or c["field"] == "labeling.input_path" for c in changes):
             from .workflow import _dependencies, _resolved_config
             from .dft.vasp.native import validate_vasp_input_file
-            config, _ = load_config(workspace.project_file)
-            config = _resolved_config(config, workspace.project_file.parent)
+            config = _resolved_config(portable_config, workspace.root)
             label = config["labeling"]
             validate_vasp_input_file(label["input_path"], hubbard=label.get("hubbard"))
             new_label_inputs = [r for r in _dependencies(config) if r.get("role") == "labeling_input"]
@@ -523,8 +620,7 @@ def accept_config_changes(root: Path) -> tuple[dict[str, Any], ...]:
         if any(c["field"].startswith("sampling.routes.") for c in changes):
             from .workflow import _dependencies, _resolved_config
             from .sampling_route import load_sampling_routes
-            config, _ = load_config(workspace.project_file)
-            config = _resolved_config(config, workspace.project_file.parent)
+            config = _resolved_config(portable_config, workspace.root)
             new_sampling = [r for r in _dependencies(config)
                             if r.get("role", "").startswith("sampling_route_")]
             new_routes = [{"route_id": route.route_id,
@@ -538,8 +634,7 @@ def accept_config_changes(root: Path) -> tuple[dict[str, Any], ...]:
         new_training = []
         if training_roles:
             from .workflow import _path_record, _resolved_config, _validate_labeled_dataset_for_preparation
-            config, _ = load_config(workspace.project_file)
-            config = _resolved_config(config, workspace.project_file.parent)
+            config = _resolved_config(portable_config, workspace.root)
             for field, role in _TRAINING_INPUT_ROLES.items():
                 if role not in training_roles:
                     continue
@@ -554,8 +649,32 @@ def accept_config_changes(root: Path) -> tuple[dict[str, Any], ...]:
                         source, role=field, expect_spin=bool(config.get("md", {}).get("spin"))
                     )
                 new_training.append(_path_record(role, source))
-        updated = snapshot_config({**record, "sha256": current_hash})
         new_launch = snapshot_setup_records(root, launch_records)
+        if total_generations is not None or needs_reserve:
+            portable_config.setdefault("workflow", {})["max_model_generations"] = total_generations or budget
+            _append_generation_plans(workspace, manifest, portable_config)
+        if total_generations is not None:
+            changes = (*changes, {
+                "field": "workflow.max_model_generations", "before": budget, "after": total_generations,
+                "applies_to": "new generation plans (workflow extend)",
+            })
+            manifest["sampling_generation_budget"] = total_generations
+            manifest.setdefault("extensions", []).append({
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "from_generations": budget, "to_generations": total_generations,
+            })
+            with tempfile.NamedTemporaryFile(dir=workspace.root, suffix=".yaml.tmp", delete=False) as stream:
+                staged_project = Path(stream.name)
+            try:
+                save_config(portable_config, staged_project)
+                shutil.copymode(workspace.project_file, staged_project)
+                if _sha(workspace.project_file.read_bytes()) != current_hash:
+                    raise WorkflowConfigError("Project changed during configuration review; retry.")
+                current_hash = _sha(staged_project.read_bytes())
+                staged_project.replace(workspace.project_file)
+            finally:
+                staged_project.unlink(missing_ok=True)
+        updated = snapshot_config({**record, "sha256": current_hash})
         if current_hash != record["sha256"] or changes:
             manifest.setdefault("config_updates", []).append({
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -598,6 +717,12 @@ def accept_config_changes(root: Path) -> tuple[dict[str, Any], ...]:
         manifest["dependencies"] = [
             r for r in manifest.get("dependencies", []) if not r.get("role", "").startswith("execution_setup_")
         ] + new_launch
+        if total_generations is not None and workspace.controller_file.is_file():
+            state = json.loads(workspace.controller_file.read_bytes())
+            if state.get("state") == "budget_exhausted":
+                state.update(state="idle", current=None)
+                state.pop("reason", None)
+                atomic_write_json(workspace.controller_file, state)
         atomic_write_json(workspace.manifest, manifest)
         return changes
 

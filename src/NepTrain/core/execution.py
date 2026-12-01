@@ -958,7 +958,8 @@ def _task_content_spec(descriptor: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _verify_task_bundle(bundle: Path) -> dict[str, Any]:
+def verified_task_descriptor(bundle: Path) -> dict[str, Any]:
+    """Verify the content-addressed descriptor independently of the worker payload."""
     descriptor_path = bundle / "task.json"
     if not descriptor_path.is_file():
         raise ExecutionError("stage task is missing task.json")
@@ -966,11 +967,21 @@ def _verify_task_bundle(bundle: Path) -> dict[str, Any]:
         descriptor = json.loads(descriptor_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ExecutionError(f"stage task descriptor is unreadable: {descriptor_path}") from error
-    if descriptor.get("protocol") != "neptrain.stage-task.v3":
+    if not isinstance(descriptor, dict) or descriptor.get("protocol") != "neptrain.stage-task.v3":
         raise ExecutionError(
             "unsupported stage task descriptor; retry the stage to create a "
             "content-addressed v3 task"
         )
+    expected = canonical_sha256(_task_content_spec(descriptor))
+    if descriptor.get("spec_sha256") != expected:
+        raise ExecutionError("stage task content identity does not match its manifest")
+    if descriptor.get("task_id") != expected[:24]:
+        raise ExecutionError("stage task id does not match its content identity")
+    return descriptor
+
+
+def _verify_task_bundle(bundle: Path) -> dict[str, Any]:
+    descriptor = verified_task_descriptor(bundle)
     for record in descriptor.get("files", []):
         path = _safe_relative(bundle, record["path"], "task manifest path")
         if (
@@ -979,11 +990,6 @@ def _verify_task_bundle(bundle: Path) -> dict[str, Any]:
             or file_sha256(path) != record["sha256"]
         ):
             raise ExecutionError(f"stage task input drifted: {path}")
-    expected = canonical_sha256(_task_content_spec(descriptor))
-    if descriptor.get("spec_sha256") != expected:
-        raise ExecutionError("stage task content identity does not match its manifest")
-    if descriptor.get("task_id") != expected[:24]:
-        raise ExecutionError("stage task id does not match its content identity")
     return descriptor
 
 
@@ -3602,6 +3608,7 @@ __all__ = [
     "executor_for",
     "load_stage_result",
     "run_stage_worker",
+    "verified_task_descriptor",
     "verify_stage_task",
     "verify_stage_tasks",
 ]

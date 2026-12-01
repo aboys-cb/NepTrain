@@ -2075,7 +2075,8 @@ def test_no_novel_candidates_skip_label_backend_and_retraining(tmp_path: Path, f
         )
     )
     assert selected.metrics["selected_count"] == 0
-    assert selected.metrics["batch_kind"] == "coverage_complete"
+    assert selected.metrics["batch_kind"] == "no_novel_candidates"
+    assert selected.metrics["uncovered_trajectory_count"] is None
     assert selected.metrics["descriptor_reduction"] == "global_mean"
     assert selected.metrics["descriptor_elements"] == ["Fe"]
 

@@ -193,6 +193,10 @@ neptrain workflow run project.yaml --prepare-only
 neptrain workflow run workflow
 ```
 
+The preparation summary lists the first MD wave by route, including temperature,
+structures, replicas, steps and execution target. It also shows the per-generation
+label budget and whether accuracy-based stopping is enabled.
+
 New projects always use the current active-learning flow. Without `workflow.convergence`, automatic accuracy convergence is disabled; add system-specific thresholds using the commented example generated in `project.yaml`.
 
 Each sampling generation starts by training and activating a model on its incoming
@@ -214,7 +218,10 @@ neptrain workflow stop workflow
 neptrain workflow extend workflow 15
 ```
 
-Workflow control commands default to readable summaries; use `--json` for scripts. `extend workflow 15` sets the total sampling budget to 15; it does not add 15 generations. Follow the printed next action to start or resume.
+Use `--json` for machine-readable control output. Stop the controller before
+extending the budget. Use `stop workflow --keep-jobs` to retain submitted jobs.
+`extend workflow 15` sets the total sampling budget to 15. Follow the printed
+next action to start or resume.
 
 Before a stage restart, NepTrain refreshes unconfirmed job states. If a cluster fault leaves a job stuck in cleanup, `workflow restart ... --force` abandons that attempt and uses a new task directory; late results are ignored. Stop the controller first. Old jobs are not cancelled by this flag and may still consume resources. Add `--dry-run` to preview without changes; see the [recovery guide](docs/source/command/workflow.md).
 
@@ -248,8 +255,9 @@ notifications:
 `neptrain doctor --project project.yaml` sends a real connectivity probe.
 Notifications cover successful startup/resume, user pause/stop, stage restarts,
 generation progress, failures, and one final completion report. Normal resume
-is not a stall. Messages identify the workflow and whether existing jobs are
-retained. Sustained monitoring failures trigger one warning after five minutes
+is reported separately from a stall. Compact cards identify the workflow in the
+header, show new-label errors or the failure reason and next action, and put the
+run path and Shanghai time in the footer. Sustained monitoring failures trigger one warning after five minutes
 and one recovery message.
 
 Delivery uses a persistent outbox with bounded background retries. Notification

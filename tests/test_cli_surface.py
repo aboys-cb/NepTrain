@@ -736,7 +736,7 @@ def test_workflow_smoke_exercises_production_v4_decisions(tmp_path, profile):
     workflow = tmp_path / "smoke/workflow"
     assert json.loads((workflow / "workflow-smoke-report.json").read_text()) == report
     assert (
-        "Training set: 4 → 12 (+8)"
+        "8 selected · 8 labeled · 12 in training set (+8)"
         in (workflow / "no_test/notifications.txt").read_text()
     )
 

@@ -442,6 +442,7 @@ class GenerationController:
         plan: GenerationPlan,
         stage: str,
         outcome: StageOutcome,
+        task_ids_sha256: str | None = None,
     ) -> StageSummary:
         expected = self._next_stage(plan)
         if expected is None:
@@ -471,6 +472,8 @@ class GenerationController:
             "artifacts": artifact_records,
             "metrics": dict(outcome.metrics),
         }
+        if task_ids_sha256 is not None:
+            stage_record["task_ids_sha256"] = task_ids_sha256
         generation_record["stages"][stage] = stage_record
         sequence = generation_stage_sequence(generation_record)
         complete = stage == sequence[-1]
@@ -521,13 +524,14 @@ class GenerationController:
         )
 
     def commit_stage(
-        self, plan: GenerationPlan, stage: str, outcome: StageOutcome
+        self, plan: GenerationPlan, stage: str, outcome: StageOutcome,
+        *, task_ids_sha256: str | None = None,
     ) -> StageSummary:
         """Atomically accept one externally executed stage result."""
 
         with self._lock():
             self._ledger = self._load()
-            return self._commit_outcome(plan, stage, outcome)
+            return self._commit_outcome(plan, stage, outcome, task_ids_sha256)
 
     def run_stage(
         self,

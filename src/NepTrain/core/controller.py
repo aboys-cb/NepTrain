@@ -43,12 +43,13 @@ from .execution import (
     build_stage_task,
     executor_for,
     load_stage_result,
+    verified_task_descriptor,
 )
 from .generation_policy import LEGACY_GENERATION_PROTOCOL
 from .generation_policy import (
     generation_disposition,
     generation_stage_sequence,
-    stage_for_role,
+    generation_stop_state,
 )
 from .iteration import GenerationController, GenerationPlan, IterationError, StageOutcome
 
@@ -136,20 +137,31 @@ def _controller_command() -> list[str]:
     return [sys.executable, "-m", "NepTrain.cli.cli"]
 
 
-def _process_matches(pid: int, project: Path) -> bool:
+def _process_field(pid: int, field: str) -> str:
     environment = os.environ.copy()
     environment["COLUMNS"] = "10000"
+    environment["LC_ALL"] = "C"
+    environment["TZ"] = "UTC"
     try:
         completed = subprocess.run(
-            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            ["ps", "-ww", "-p", str(pid), "-o", field],
             capture_output=True,
             text=True,
             check=False,
             env=environment,
         )
     except OSError:
-        return False
-    command = completed.stdout.strip()
+        return ""
+    return completed.stdout.strip() if completed.returncode == 0 else ""
+
+
+def _process_matches(pid: int, project: Path) -> bool:
+    state = _read_json(project / ".neptrain" / "controller.json", {})
+    if state.get("process_birth"):
+        return (state.get("pid") == pid and state.get("host") == os.uname().nodename
+                and state["process_birth"] == _process_field(pid, "lstart="))
+    # Controllers started before process birth times were recorded used this command.
+    command = _process_field(pid, "command=")
     return bool(command and "controller" in command and str(project) in command)
 
 
@@ -195,111 +207,17 @@ class RestartPlan:
     unconfirmed_jobs: tuple[Mapping[str, Any], ...] = ()
 
 
-class PersistentController:
-    """Advance one workflow through portable stage tasks.
-
-    The ledger remains the scientific source of truth.  This module owns only
-    execution intent and remote handles, so restarting it cannot repeat an
-    already committed scientific stage.
-    """
+class _WorkflowExecutions:
+    """Persist execution handles and reconcile scheduler submissions."""
 
     def __init__(
-        self,
-        project: str | Path,
-        *,
-        executor_factory: ExecutorFactory = executor_for,
-        _sampling_restart: bool = False,
+        self, workspace: WorkflowWorkspace, workflow_id: str,
+        executor_factory: ExecutorFactory,
     ):
-        self.workspace = WorkflowWorkspace.locate(project)
-        if self.workspace.version != 4:
-            raise ControllerError(
-                "persistent controllers require workflow layout v4"
-            )
-        from .workflow import WorkflowError, _normalise_manifest
-        from .workflow_config import WorkflowConfigError, inspect_config, inspect_setup_changes
-
-        try:
-            self.manifest = _normalise_manifest(
-                _read_json(self.workspace.manifest, role="workflow manifest"),
-                self.workspace.manifest,
-            )
-        except WorkflowError as error:
-            raise ControllerError(str(error)) from error
-        if self.manifest.get("orchestration") != "controller":
-            raise ControllerError(
-                "workflow was not prepared for the current controller"
-            )
-        try:
-            inspect_config(self.manifest["config"], sampling_restart=_sampling_restart)
-            if inspect_setup_changes(self.manifest) and not _sampling_restart:
-                raise WorkflowConfigError(
-                    "Launch scripts have unapplied edits; use workflow resume to review and apply them."
-                )
-        except WorkflowConfigError as error:
-            raise ControllerError(str(error)) from error
-        if not _sampling_restart and not _record_matches(self.manifest["config"]):
-            raise ControllerError(
-                "Project has unapplied configuration edits; use workflow resume "
-                "(or workflow run for a prepared workflow) to review and apply them."
-            )
-        for record in [
-            self.manifest["initial_training"],
-            *self.manifest.get("plans", []),
-            *self.manifest.get("dependencies", []),
-        ]:
-            # Planning/reopening only; snapshots below still validate old launch inputs.
-            # The public restart adopts edited inputs after discarding sampling evidence.
-            if _sampling_restart and record.get("role", "").startswith("execution_setup_"):
-                continue
-            if record.get("role") in {"training_test", "evaluation_validation"}:
-                issue = optional_dataset_issue(Path(record["path"]), role=record["role"])
-                if issue:
-                    logging.getLogger(__name__).warning(issue)
-                    continue
-            if not _record_matches(record):
-                raise ControllerError(
-                    f"prepared workflow artifact drifted: {record['path']}"
-                )
-        self.workflow_id = str(self.manifest["workflow_id"])
-        try:
-            self.config, _ = load_config(self.workspace.project_file)
-        except ConfigError as error:
-            raise ControllerError(f"invalid project configuration: {error}") from error
-        self.config["_convergence_revision"] = int(
-            self.manifest.get("convergence_evidence_revision", 0)
-        )
-        self.config["_convergence_policy_revision"] = int(
-            self.manifest.get("convergence_revision", 0)
-        )
-        self.plans = tuple(_plan(Path(item["path"])) for item in self.manifest["plans"])
-        self.initial_training = Path(self.manifest["initial_training"]["path"])
-        self.generation_controller = GenerationController(
-            self.workspace.root,
-            self.workflow_id,
-            generation_protocol=str(
-                self.manifest.get(
-                    "generation_protocol", LEGACY_GENERATION_PROTOCOL
-                )
-            ),
-        )
+        self.workspace = workspace
+        self.workflow_id = workflow_id
         self.executor_factory = executor_factory
-        (
-            self.targets,
-            self.stage_targets,
-            self.sampling_route_targets,
-        ) = self._execution_config(
-            self.config, self.workspace.root
-        )
-        # Edits to project scripts are adopted on resume, never midway through
-        # a controller run. New tasks copy this accepted, versioned script.
-        for record in self.manifest.get("dependencies", []):
-            role = record.get("role", "")
-            if role.startswith("execution_setup_") and record.get("snapshot"):
-                name = role.removeprefix("execution_setup_")
-                snapshot = self.workspace.root / record["snapshot"]
-                if not snapshot.is_file() or file_sha256(snapshot) != record["sha256"]:
-                    raise ControllerError(f"Saved launch script is missing or damaged: {snapshot}")
-                self.targets[name] = replace(self.targets[name], setup_script=str(snapshot))
+        self.targets: dict[str, ExecutionTarget] = {}
         self.state = _read_json(
             self.workspace.controller_file,
             {
@@ -310,7 +228,6 @@ class PersistentController:
                 "current": None,
             },
         )
-        self.config["_diagnosis_releases"] = self.state.get("diagnosis_releases", {})
         if self.state.get("workflow_id") != self.workflow_id:
             raise ControllerError("controller state belongs to a different workflow")
 
@@ -375,6 +292,166 @@ class PersistentController:
             environment=saved.get("environment", {}), setup_script=setup,
         )
 
+    def _save(self) -> None:
+        self.state["heartbeat_at"] = _now()
+        atomic_write_json(self.workspace.controller_file, self.state)
+
+    @staticmethod
+    def _pending_submission_key(current: Mapping[str, Any]) -> str:
+        return f"pending_{current.get('stage')}_submission"
+
+    def _resolve_slurm_submission(
+        self,
+        current: dict[str, Any],
+        *,
+        recovering: bool = True,
+        close_unsubmitted: bool = False,
+    ) -> int:
+        from .execution import StageTask
+
+        pending_key = self._pending_submission_key(current)
+        intent = current[pending_key]
+        by_id = {item["task_id"]: item for item in current["tasks"]}
+        items = [by_id[task_id] for task_id in intent["task_ids"]]
+        executor = self.executor_factory(self._task_target(items[0]))
+        launch_batch = getattr(executor, "launch_stage_batch", None)
+        if not callable(launch_batch):
+            raise ExecutionError("the saved submission requires a Slurm batch executor")
+        tasks = [
+            StageTask(
+                item["task_id"],
+                self.workflow_id,
+                int(current["generation"]),
+                str(current["stage"]),
+                item["target"],
+                Path(item["bundle"]),
+            )
+            for item in items
+        ]
+        handles = launch_batch(
+            tasks, intent["id"], recovering=recovering, close_unsubmitted=close_unsubmitted,
+        )
+        if handles or not close_unsubmitted:
+            if len(handles) != len(items):
+                raise ControllerError("Slurm returned an incomplete submission")
+            for item, handle in zip(items, handles, strict=True):
+                item.update(handle=asdict(handle), submitted_at=_now())
+        current.pop(pending_key)
+        self.state.pop("last_submission_error", None)
+        self.state.pop("reason", None)
+        self._save()
+        return len(handles)
+
+
+class PersistentController(_WorkflowExecutions):
+    """Advance one workflow through portable stage tasks.
+
+    The ledger remains the scientific source of truth.  This module owns only
+    execution intent and remote handles, so restarting it cannot repeat an
+    already committed scientific stage.
+    """
+
+    def __init__(
+        self,
+        project: str | Path,
+        *,
+        executor_factory: ExecutorFactory = executor_for,
+        _sampling_restart: bool = False,
+    ):
+        self.workspace = WorkflowWorkspace.locate(project)
+        if self.workspace.version != 4:
+            raise ControllerError(
+                "persistent controllers require workflow layout v4"
+            )
+        from .workflow import WorkflowError, _normalise_manifest
+        from .workflow_config import WorkflowConfigError, check_finalization_policy, inspect_config, inspect_setup_changes
+
+        try:
+            self.manifest = _normalise_manifest(
+                _read_json(self.workspace.manifest, role="workflow manifest"),
+                self.workspace.manifest,
+            )
+        except WorkflowError as error:
+            raise ControllerError(str(error)) from error
+        if self.manifest.get("orchestration") != "controller":
+            raise ControllerError(
+                "workflow was not prepared for the current controller"
+            )
+        try:
+            inspect_config(self.manifest["config"], sampling_restart=_sampling_restart)
+            if inspect_setup_changes(self.manifest) and not _sampling_restart:
+                raise WorkflowConfigError(
+                    "Launch scripts have unapplied edits; use workflow resume to review and apply them."
+                )
+        except WorkflowConfigError as error:
+            raise ControllerError(str(error)) from error
+        if not _sampling_restart and not _record_matches(self.manifest["config"]):
+            raise ControllerError(
+                "Project has unapplied configuration edits; use workflow resume "
+                "(or workflow run for a prepared workflow) to review and apply them."
+            )
+        for record in [
+            self.manifest["initial_training"],
+            *self.manifest.get("plans", []),
+            *self.manifest.get("dependencies", []),
+        ]:
+            # Planning/reopening only; snapshots below still validate old launch inputs.
+            # The public restart adopts edited inputs after discarding sampling evidence.
+            if _sampling_restart and record.get("role", "").startswith("execution_setup_"):
+                continue
+            if record.get("role") in {"training_test", "evaluation_validation"}:
+                issue = optional_dataset_issue(Path(record["path"]), role=record["role"])
+                if issue:
+                    logging.getLogger(__name__).warning(issue)
+                    continue
+            if not _record_matches(record):
+                raise ControllerError(
+                    f"prepared workflow artifact drifted: {record['path']}"
+                )
+        self.workflow_id = str(self.manifest["workflow_id"])
+        try:
+            self.config, _ = load_config(self.workspace.project_file)
+        except ConfigError as error:
+            raise ControllerError(f"invalid project configuration: {error}") from error
+        if self.manifest.get("convergence_revision"):
+            try:
+                check_finalization_policy(self.manifest, self._ledger(), self.config)
+            except WorkflowConfigError as error:
+                raise ControllerError(str(error)) from error
+        self.config["_convergence_revision"] = int(
+            self.manifest.get("convergence_evidence_revision", 0)
+        )
+        self.config["_convergence_policy_revision"] = int(
+            self.manifest.get("convergence_revision", 0)
+        )
+        self.plans = tuple(_plan(Path(item["path"])) for item in self.manifest["plans"])
+        self.initial_training = Path(self.manifest["initial_training"]["path"])
+        self.generation_controller = GenerationController(
+            self.workspace.root,
+            self.workflow_id,
+            generation_protocol=str(
+                self.manifest.get(
+                    "generation_protocol", LEGACY_GENERATION_PROTOCOL
+                )
+            ),
+        )
+        super().__init__(self.workspace, self.workflow_id, executor_factory)
+        self.targets, self.stage_targets, self.sampling_route_targets = self._execution_config(
+            self.config, self.workspace.root
+        )
+        # Edits to project scripts are adopted on resume, never midway through
+        # a controller run. New tasks copy this accepted, versioned script.
+        for record in self.manifest.get("dependencies", []):
+            role = record.get("role", "")
+            if role.startswith("execution_setup_") and record.get("snapshot"):
+                name = role.removeprefix("execution_setup_")
+                snapshot = self.workspace.root / record["snapshot"]
+                if not snapshot.is_file() or file_sha256(snapshot) != record["sha256"]:
+                    raise ControllerError(f"Saved launch script is missing or damaged: {snapshot}")
+                self.targets[name] = replace(self.targets[name], setup_script=str(snapshot))
+        self.config["_diagnosis_releases"] = self.state.get("diagnosis_releases", {})
+        self._check_committed_current = True
+
     def _task_target_key(self, record: Mapping[str, Any]) -> str:
         target = self._task_target(record)
         setup = target.setup_script
@@ -385,10 +462,6 @@ class PersistentController:
             "environment": dict(target.environment), "setup": setup,
             "tasks_per_job": target.tasks_per_job, "mpi_ranks": target.mpi_ranks,
         })
-
-    def _save(self) -> None:
-        self.state["heartbeat_at"] = _now()
-        atomic_write_json(self.workspace.controller_file, self.state)
 
     def _ledger(self) -> dict[str, Any]:
         return _read_json(
@@ -417,6 +490,7 @@ class PersistentController:
         sampling_budget = int(
             self.manifest.get("sampling_generation_budget", len(self.plans))
         )
+        latest_generation = max(map(int, ledger["generations"]), default=0)
         for plan in self.plans:
             record = ledger.get("generations", {}).get(str(plan.generation), {})
             if plan.generation > sampling_budget and not record:
@@ -426,42 +500,23 @@ class PersistentController:
                 if generation_disposition(previous) != "finalize":
                     break
             if record.get("complete"):
-                if record.get("accepted") is False:
-                    self.state["state"] = "rejected"
-                    self.state["reason"] = f"generation {plan.generation} failed evaluation"
-                    self._save()
-                    return None
-                validation_stage = stage_for_role(record, "validate")
-                evaluate = (
-                    record.get("stages", {})
-                    .get(validation_stage or "evaluate", {})
-                    .get("metrics", {})
+                terminal = generation_stop_state(
+                    record, latest=plan.generation == latest_generation,
+                    releases=self.state.get("diagnosis_releases"),
                 )
-                if evaluate.get("workflow_converged") is True:
-                    self.state["state"] = "complete"
-                    self.state["completed_generation"] = plan.generation
-                    self.state["reason"] = (
-                        f"workflow converged after model generation {plan.generation}"
-                    )
-                    self.state["current"] = None
-                    self._save()
-                    return None
-                update = record.get("stages", {}).get("update", {}).get("metrics", {})
-                if update.get("diagnosis_required") and plan.generation == max(map(int, ledger["generations"])):
-                    released = self.state.get("diagnosis_releases", {})
-                    paused = update["paused_scenarios"]
-                    if all(released.get(sid, -1) < item["paused_generation"] for sid, item in paused.items()):
-                        self.state.update(state="diagnosis_required", current=None,
-                            reason="Open production conditions require diagnosis: " + ", ".join(paused))
-                        self._save()
-                        return None
-                if evaluate.get("workflow_stalled") is True:
-                    self.state["state"] = "stalled"
-                    self.state["reason"] = (
-                        "acquisition accuracy is still outside target and repeated "
-                        "production probes found no useful model update"
-                    )
-                    self.state["current"] = None
+                if terminal:
+                    if terminal == "complete":
+                        self.state["completed_generation"] = plan.generation
+                        reason = f"workflow converged after model generation {plan.generation}"
+                    elif terminal == "rejected":
+                        reason = f"generation {plan.generation} failed evaluation"
+                    elif terminal == "diagnosis_required":
+                        paused = record["stages"]["update"]["metrics"]["paused_scenarios"]
+                        reason = "Open production conditions require diagnosis: " + ", ".join(paused)
+                    else:
+                        reason = ("acquisition accuracy is still outside target and repeated "
+                                  "production probes found no useful model update")
+                    self.state.update(state=terminal, reason=reason, current=None)
                     self._save()
                     return None
                 continue
@@ -594,11 +649,56 @@ class PersistentController:
                 shutil.copy2(source, temporary)
                 temporary.replace(destination)
             installed[name] = destination
+        current = self.state.get("current")
+        self._check_committed_current = True
         return self.generation_controller.commit_stage(
             plan,
             stage,
             StageOutcome(artifacts=installed, metrics=outcome.metrics),
+            task_ids_sha256=self._task_ids_hash(current) if current else None,
         )
+
+    @staticmethod
+    def _task_ids_hash(current: Mapping[str, Any]) -> str:
+        return canonical_sha256([task["task_id"] for task in current.get("tasks", [current])])
+
+    def _reconcile_committed(self, current: dict[str, Any]) -> bool:
+        generation, stage = int(current["generation"]), str(current["stage"])
+        record = self._ledger().get("generations", {}).get(str(generation), {})
+        committed = record.get("stages", {}).get(stage)
+        if committed is None:
+            return False
+        task_hash = committed.get("task_ids_sha256")
+        if task_hash is not None and task_hash != self._task_ids_hash(current):
+            raise ControllerError(f"G{generation} {stage} was committed by different tasks")
+        if task_hash is None:
+            if current.get("kind") == "task_group":
+                if not all(t.get("collected_bundle") or t.get("terminal_failure") for t in current["tasks"]):
+                    raise ControllerError(f"G{generation} {stage} still has unconfirmed tasks")
+            else:
+                try:
+                    result, outcome = load_stage_result(current["bundle"])
+                except ExecutionError as error:
+                    raise ControllerError(f"Cannot verify committed G{generation} {stage} result: {error}") from error
+                hashes = {key: item["sha256"] for key, item in result["artifacts"].items()}
+                expected = {key: item["sha256"] for key, item in committed["artifacts"].items()}
+                if (result["task_id"] != current["task_id"] or outcome.metrics != committed["metrics"]
+                        or hashes != expected):
+                    raise ControllerError(f"G{generation} {stage} result disagrees with the committed stage")
+        plan = next(plan for plan in self.plans if plan.generation == generation)
+        # Verify the committed prefix and repair its result links before clearing the handle.
+        self.generation_controller.next_stage(plan)
+        self._archive_completed(current, committed["metrics"])
+        return True
+
+    def _archive_completed(self, current: Mapping[str, Any], metrics: Mapping[str, Any]) -> None:
+        archived = {**current, "completed_at": _now(), "metrics": dict(metrics)}
+        self.state.setdefault("history", []).append(archived)
+        self.state["current"] = None
+        self.state["state"] = "idle"
+        self.state.pop("reason", None)
+        self.state.pop("preserve_current_on_retry", None)
+        self._save()
 
     def _publish_calculation_link(
         self,
@@ -706,52 +806,6 @@ class PersistentController:
         item["failure_kind"] = failure_kind
         item["retryable"] = stage != "label"
         item["failure"] = detail
-
-    @staticmethod
-    def _pending_submission_key(current: Mapping[str, Any]) -> str:
-        return f"pending_{current.get('stage')}_submission"
-
-    def _resolve_slurm_submission(
-        self,
-        current: dict[str, Any],
-        *,
-        recovering: bool = True,
-        close_unsubmitted: bool = False,
-    ) -> int:
-        from .execution import StageTask
-
-        pending_key = self._pending_submission_key(current)
-        intent = current[pending_key]
-        by_id = {item["task_id"]: item for item in current["tasks"]}
-        items = [by_id[task_id] for task_id in intent["task_ids"]]
-        executor = self.executor_factory(self._task_target(items[0]))
-        launch_batch = getattr(executor, "launch_stage_batch", None)
-        if not callable(launch_batch):
-            raise ExecutionError("the saved submission requires a Slurm batch executor")
-        tasks = [
-            StageTask(
-                item["task_id"],
-                self.workflow_id,
-                int(current["generation"]),
-                str(current["stage"]),
-                item["target"],
-                Path(item["bundle"]),
-            )
-            for item in items
-        ]
-        handles = launch_batch(
-            tasks, intent["id"], recovering=recovering, close_unsubmitted=close_unsubmitted,
-        )
-        if handles or not close_unsubmitted:
-            if len(handles) != len(items):
-                raise ControllerError("Slurm returned an incomplete submission")
-            for item, handle in zip(items, handles, strict=True):
-                item.update(handle=asdict(handle), submitted_at=_now())
-        current.pop(pending_key)
-        self.state.pop("last_submission_error", None)
-        self.state.pop("reason", None)
-        self._save()
-        return len(handles)
 
     def _append_label_tasks(self, current, plan, context, frames):
         size = int(
@@ -1490,14 +1544,7 @@ class PersistentController:
             attempt=int(current["attempt"]),
             outcome=merged,
         )
-        archived = dict(current)
-        archived["completed_at"] = _now()
-        archived["metrics"] = dict(summary.metrics)
-        self.state.setdefault("history", []).append(archived)
-        self.state["current"] = None
-        self.state["state"] = "idle"
-        self.state.pop("reason", None)
-        self._save()
+        self._archive_completed(current, summary.metrics)
         return ControllerTick(
             "idle",
             plan.generation,
@@ -1515,6 +1562,10 @@ class PersistentController:
     ) -> ControllerTick:
         self.state = _read_json(self.workspace.controller_file, self.state)
         current = self.state.get("current")
+        if self._check_committed_current:
+            if current and self._reconcile_committed(current):
+                current = None
+            self._check_committed_current = False
         if current is not None:
             if current.get("kind") == "task_group":
                 result = self._tick_task_group(
@@ -1676,15 +1727,7 @@ class PersistentController:
                 attempt=int(current["attempt"]),
                 bundle=collected,
             )
-            archived = dict(current)
-            archived["completed_at"] = _now()
-            archived["metrics"] = dict(summary.metrics)
-            archived["handle"] = dict(handle_value)
-            self.state.setdefault("history", []).append(archived)
-            self.state["current"] = None
-            self.state["state"] = "idle"
-            self.state.pop("reason", None)
-            self._save()
+            self._archive_completed(current, summary.metrics)
             if summary.generation_complete and summary.accepted is False:
                 self.state["state"] = "rejected"
                 self.state["reason"] = f"generation {plan.generation} failed evaluation"
@@ -1879,7 +1922,13 @@ class PersistentController:
         current = self.state.get("current") or {}
         if state == "complete":
             raise ControllerError("workflow is already complete")
-        if state == "failed" and (
+        if state == "rejected" and not recover_rejected:
+            raise ControllerError("workflow is rejected; explicit recovery is required")
+        if current and self._reconcile_committed(current):
+            current = {}
+            if not recover_rejected:
+                return
+        if not recover_rejected and state == "failed" and (
             self.state.pop("preserve_current_on_retry", False)
             or current.get(self._pending_submission_key(current))
         ):
@@ -1887,9 +1936,7 @@ class PersistentController:
             self.state.pop("reason", None)
             self._save()
             return
-        if state == "rejected":
-            if not recover_rejected:
-                raise ControllerError("workflow is rejected; explicit recovery is required")
+        if recover_rejected:
             ledger = self._ledger()
             rejected = [
                 plan
@@ -2275,9 +2322,11 @@ class PersistentController:
     def resume_stopped(self) -> None:
         """Reconcile stop/cancel state before a controller is restarted."""
 
+        current = self.state.get("current")
+        if current and self._reconcile_committed(current):
+            return
         if self.state.get("state") != "stopped":
             return
-        current = self.state.get("current")
         if current is None:
             self.state["state"] = "idle"
             self.state.pop("reason", None)
@@ -2483,6 +2532,8 @@ def run_controller(project: str | Path, *, poll_interval: float | None = None) -
                 except OSError:
                     pass
             controller.state["pid"] = os.getpid()
+            controller.state["host"] = os.uname().nodename
+            controller.state["process_birth"] = _process_field(os.getpid(), "lstart=")
             controller.state["started_at"] = _now()
             controller.state["state"] = "running"
             controller.state.pop("reason", None)
@@ -2822,6 +2873,64 @@ def _append_execution_event(
         atomic_write_json(workspace.ledger, ledger)
 
 
+def _accepted_config(workspace: WorkflowWorkspace, manifest: Mapping[str, Any]) -> dict[str, Any]:
+    record = manifest["config"]
+    path = workspace.root / record.get("snapshot", record["path"])
+    if not record.get("snapshot"):
+        saved = workspace.internal_dir / "configurations" / f"{record['sha256']}.yaml"
+        if saved.is_file() and file_sha256(saved) == record["sha256"]:
+            path = saved
+    if not path.is_file() or file_sha256(path) != record["sha256"]:
+        raise ControllerError(f"Cannot verify accepted workflow configuration: {path}")
+    try:
+        config, _ = load_config(path)
+    except ConfigError as error:
+        raise ControllerError(f"Cannot read accepted workflow configuration: {error}") from error
+    return config
+
+
+def _saved_cancellation_targets(
+    workspace: WorkflowWorkspace, manifest: Mapping[str, Any], current: Mapping[str, Any],
+) -> dict[str, ExecutionTarget]:
+    from .workflow import _manifest_instance_id
+
+    instance_id = _manifest_instance_id(manifest, workspace.manifest)
+    pending = set(current.get(_WorkflowExecutions._pending_submission_key(current), {}).get("task_ids", []))
+    targets: dict[str, ExecutionTarget] = {}
+    for task in current.get("tasks", [current]):
+        handle = task.get("handle")
+        if task.get("collected_bundle") or (not handle and task.get("task_id") not in pending):
+            continue
+        bundle_path = task.get("bundle") or (handle or {}).get("local_bundle")
+        try:
+            if not bundle_path:
+                raise ValueError("task bundle location is missing")
+            bundle = Path(bundle_path).resolve()
+            bundle.relative_to(workspace.tasks_dir)
+            descriptor = verified_task_descriptor(bundle)
+            name = task["target"]
+            target = ExecutionTarget.from_mapping(name, descriptor["target"])
+            expected = {"workflow_id": manifest["workflow_id"], "workflow_instance_id": instance_id,
+                        "target": name, "generation": current["generation"], "stage": current["stage"]}
+            if (descriptor["task_id"] != task["task_id"] or descriptor["target"]["name"] != name or
+                    any(descriptor["identity"].get(key) != value for key, value in expected.items())):
+                raise ValueError("task identity disagrees with this workflow execution")
+            if handle and (handle["task_id"] != task["task_id"] or handle["target"] != name
+                           or handle["executor"] != target.executor or Path(handle["local_bundle"]).resolve() != bundle):
+                raise ValueError("saved handle disagrees with the task descriptor")
+            prior = targets.get(name)
+            if prior and (prior.executor, prior.host, prior.work_root) != (target.executor, target.host, target.work_root):
+                raise ValueError("tasks on the same target have conflicting execution locations")
+            targets[name] = target
+        except (ExecutionError, OSError, KeyError, ValueError, TypeError) as error:
+            raise ControllerError(
+                f"Cannot verify the original execution target for {bundle_path or task.get('task_id')}: {error}. "
+                f"Restore its task.json from backup or restore {workspace.project_file} to SHA-256 "
+                f"{manifest['config']['sha256']}, then run neptrain workflow stop again. Recorded job handles were retained."
+            ) from error
+    return targets
+
+
 def stop_workflow(
     project: str | Path,
     *,
@@ -2896,7 +3005,7 @@ def stop_workflow(
             }
             return result
 
-    def finish() -> dict[str, Any]:
+    def finish(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
         _append_execution_event(
             workspace,
             {
@@ -2909,7 +3018,8 @@ def stop_workflow(
         notifier = None
         try:
             from .notifications import build_workflow_notifier, _lifecycle_event
-            config, _ = load_config(workspace.project_file)
+            if config is None:
+                config = _accepted_config(workspace, _read_json(workspace.manifest, role="workflow manifest"))
             notifier = build_workflow_notifier(config, workspace)
             if notifier is not None:
                 state = _read_json(workspace.controller_file, {})
@@ -2947,9 +3057,8 @@ def stop_workflow(
             raise ControllerError(
                 "workflow controller restarted before jobs could be cancelled"
             ) from error
-        controller = PersistentController(
-            workspace.root, executor_factory=executor_factory
-        )
+        manifest = _read_json(workspace.manifest, role="workflow manifest")
+        controller = _WorkflowExecutions(workspace, manifest["workflow_id"], executor_factory)
         current = controller.state.get("current")
         if current is None:
             controller.state["state"] = "stopped"
@@ -2959,6 +3068,15 @@ def stop_workflow(
             controller._save()
             result["current_execution"] = {"action": "none"}
             return finish()
+        try:
+            accepted_config = _accepted_config(workspace, manifest)
+        except ControllerError:
+            if manifest["config"].get("snapshot"):
+                raise
+            controller.targets = _saved_cancellation_targets(workspace, manifest, current)
+            accepted_config = {}  # Worker bundles deliberately omit notification credentials.
+        else:
+            controller.targets, _, _ = controller._execution_config(accepted_config, workspace.root)
         if current.get("kind") == "task_group":
             if current.get(controller._pending_submission_key(current)):
                 try:
@@ -3075,7 +3193,7 @@ def stop_workflow(
                 "action": "group_cancellation_requested",
                 "tasks": records,
             }
-            return finish()
+            return finish(accepted_config)
         handle_value = current.get("handle")
         if handle_value is None:
             raise ControllerError(
@@ -3110,7 +3228,7 @@ def stop_workflow(
                 "before cancellation and remains available for collection"
             )
             controller._save()
-            return finish()
+            return finish(accepted_config)
         if status.state == "cancelling":
             current["cancellation_requested_at"] = _now()
             current["cancellation"] = record
@@ -3120,7 +3238,7 @@ def stop_workflow(
                 "accepted but is not terminal yet"
             )
             controller._save()
-            return finish()
+            return finish(accepted_config)
         if status.state not in {"cancelled", "failed"}:
             raise ControllerError(
                 f"execution cancellation returned unsafe state {status.state}"
@@ -3137,7 +3255,7 @@ def stop_workflow(
             else "controller stopped; current execution had already failed"
         )
         controller._save()
-        return finish()
+        return finish(accepted_config)
 
 
 __all__ = [

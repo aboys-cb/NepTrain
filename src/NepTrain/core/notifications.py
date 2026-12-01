@@ -14,6 +14,7 @@ from pathlib import Path
 import shlex
 import uuid
 import sys
+from textwrap import shorten
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -21,7 +22,7 @@ from typing import Any, Mapping, Sequence
 import urllib3
 
 from .persistence import atomic_write_json
-from .workflow import _convergence_summary_lines, _generation_science, _sampling_health_lines
+from .workflow import _convergence_summary_lines, _generation_science
 from .workflow_workspace import WorkflowWorkspace
 
 
@@ -77,12 +78,49 @@ def send_feishu_text(
 ) -> DeliveryResult:
     """Send one signed text message and normalize the Feishu response."""
 
+    return _send_feishu(settings, {"msg_type": "text", "content": {"text": text}}, pool=pool)
+
+
+def _notification_card(text: str) -> dict[str, Any]:
+    """Render both newly queued and previously persisted notifications."""
+    lines = text.splitlines() or ["NepTrain"]
+    title = lines[0]
+    colors = {"❌": "red", "⚠": "orange", "✅": "green", "🎉": "green", "🎯": "green"}
+    header = {
+        "title": {"tag": "plain_text", "content": title[:180]},
+        "template": colors.get(title[:1], "blue"),
+    }
+    body, footer = [], []
+    for line in lines[1:]:
+        if line.startswith("Workflow: ") and "subtitle" not in header:
+            header["subtitle"] = {"tag": "plain_text", "content": line.removeprefix("Workflow: ")[:180]}
+        elif line.startswith(("Path: ", "Event time: ")):
+            footer.append(line)
+        elif line.startswith("Reason: ") and len(line) > 248:
+            body.append(line[:160] + "…" + line[-80:])
+        elif line:
+            body.append(line)
+    elements = []
+    for rows, size in ((body, "normal"), (footer, "notation")):
+        if rows:
+            # Plain text keeps external errors and paths literal, including Feishu markup.
+            content = "\n".join(rows)
+            # Fit the 20 KiB webhook limit even when JSON escapes each character.
+            limit = 2100 if size == "normal" else 600
+            if len(content) > limit:
+                content = content[:limit - 1] + "…"
+            elements.append({"tag": "div", "text": {
+                "tag": "plain_text", "content": content, "text_size": size,
+            }})
+    return {"msg_type": "interactive", "card": {
+        "schema": "2.0", "header": header, "body": {"elements": elements},
+    }}
+
+
+def _send_feishu(settings, message, *, pool=None) -> DeliveryResult:
     timestamp = str(int(time.time()))
     payload = {
-        "timestamp": timestamp,
-        "sign": _sign(timestamp, str(settings["secret"])),
-        "msg_type": "text",
-        "content": {"text": text},
+        **message, "timestamp": timestamp, "sign": _sign(timestamp, str(settings["secret"])),
     }
     timeout = float(settings.get("timeout_seconds", 5))
     client = pool if pool is not None else urllib3.PoolManager()
@@ -131,16 +169,15 @@ def doctor_probe(
     pool: Any | None = None,
 ) -> DeliveryResult:
     identity = _workflow_identity(workflow_id, project_path)
-    return send_feishu_text(
+    return _send_feishu(
         settings,
-        "\n".join(
+        _notification_card("\n".join(
             (
                 "🩺 [NepTrain] Notification check",
                 *identity,
-                "Result: Notification delivered successfully.",
-                "This is a connectivity check from doctor, not a workflow update.",
+                "Workflow notifications are connected.",
             )
-        ),
+        )),
         pool=pool,
     )
 
@@ -153,14 +190,6 @@ def _workflow_identity(
     if workflow_path is not None:
         lines.append(f"Path: {Path(workflow_path).resolve()}")
     return tuple(lines)
-
-
-def _number(value: Any) -> str:
-    if value is None:
-        return "-"
-    if isinstance(value, float):
-        return f"{value:.4g}"
-    return str(value)
 
 
 def _metric(value: Any, *, scale: float, unit: str) -> str:
@@ -211,10 +240,10 @@ def _sampling_range(record: Mapping[str, Any]) -> str | None:
                 f"{temperatures[0]:g}–{temperatures[-1]:g}"
                 f" ({len(temperatures)} temperatures)"
             )
-        parts.append(f"Temperature: {values} K")
+        parts.append(f"{values} K")
     if steps:
-        parts.append(f"Longest run: {max(steps):,} steps")
-    return "; ".join(parts) or None
+        parts.append(f"up to {max(steps):,} steps")
+    return " · ".join(parts) or None
 
 
 def _plan_mapping(plan: Any) -> Mapping[str, Any]:
@@ -223,6 +252,19 @@ def _plan_mapping(plan: Any) -> Mapping[str, Any]:
     if is_dataclass(plan) and not isinstance(plan, type):
         return asdict(plan)
     raise TypeError("workflow generation plan is not a mapping or dataclass")
+
+
+def _final_model_lines(science: Mapping[str, Any]) -> list[str]:
+    training = science["training"]
+    lines = []
+    if training.get("after_count") is not None:
+        lines.append(f"Final training set: {training['after_count']} structures")
+    if checks := science["quality"]["final_model_checks"]:
+        passed = sum(check.get("completed") is True for check in checks)
+        lines.append(f"Short MD checks passed: {passed}/{len(checks)}")
+    if model := training.get("active_model_sha256"):
+        lines.append(f"Model: {model[:12]}")
+    return lines
 
 
 def _generation_event(
@@ -242,119 +284,74 @@ def _generation_event(
     acquisition_quality = science["quality"]["acquisition_rmse"]
     has_acquisition = any(value is not None for value in acquisition_quality.values())
     quality = acquisition_quality if has_acquisition else validation_quality
-    quality_label = (
-        "Prediction RMSE on new structures (before training on them)"
-        if has_acquisition
-        else "Optional test RMSE (diagnostic only)"
-    )
-    quality_text = (
-        f"{quality_label}: "
-        f"E={_metric(quality.get('energy_rmse'), scale=1000, unit='meV/atom')}, "
-        f"F={_metric(quality.get('force_rmse'), scale=1000, unit='meV/Å')}, "
-        f"V={_metric(quality.get('virial_rmse'), scale=1000, unit='meV/atom')}"
-    )
-    if quality.get("mforce_rmse") is not None:
-        quality_text += (
-            f", M={_metric(quality['mforce_rmse'], scale=1000, unit='meV/μB')}"
-        )
-    decision_lines = [
-        *(
-            f"Note: {warning}"
-            for warning in science["quality"].get("validation_warnings", [])
-        ),
-        *_convergence_summary_lines(science["quality"]),
+    metric_parts = [
+        f"{symbol}={_metric(quality[key], scale=1000, unit=unit)}"
+        for key, symbol, unit in (
+            ("energy_rmse", "E", "meV/atom"), ("force_rmse", "F", "meV/Å"),
+            ("virial_rmse", "V", "meV/atom"), ("mforce_rmse", "M", "meV/μB"),
+        ) if quality.get(key) is not None
     ]
-    if science["quality"].get("finalization_pending"):
-        decision_lines.append(
-            "Next: Accuracy and production coverage requirements met; proceeding to final training."
-        )
-
-    stages = record.get("stages", {})
-    label_metrics = (
-        stages.get("label", {}).get("metrics", {})
-        if isinstance(stages, Mapping)
-        else {}
-    )
-    failed_labels = int(label_metrics.get("failed_batch_count", 0) or 0)
-    failed_sources = int(sampling.get("failed_source_count", 0) or 0)
-    partial = failed_labels > 0 or failed_sources > 0
-    icon = "⚠️" if partial else "✅"
-    outcome = (
-        "Generation completed with partial results; review sampling stability and labeling diagnostics."
-        if partial
-        else "Generation completed. Convergence is assessed separately."
-    )
-    if generation_kind == "finalization":
-        final_quality = any(value is not None for value in quality.values())
-        lines = [
-            "🎯 [NepTrain] Final model ready",
-            *_workflow_identity(workflow_id, workflow_path),
-            f"Final generation: G{generation} (planned limit: G{total_generations})",
-            (
-                "Final training set: "
-                f"{_number(training.get('after_count'))} structures"
-            ),
-            "Result: Sampling criteria met and final training complete.",
-            (f"Short MD checks passed for {len(science['quality']['final_model_checks'])} production conditions."
-             if "explore" in record.get("stage_sequence", ()) else
-             "This generation ran final training and model checks only, with no MD, selection, or labeling."),
+    label_metrics = record.get("stages", {}).get("label", {}).get("metrics", {})
+    failed_labels = label_metrics.get("failed_batch_count") or 0
+    failed_sources = sampling.get("failed_source_count") or 0
+    partial = bool(failed_labels or failed_sources)
+    coverage_gap = sampling.get("batch_kind") == "no_novel_candidates" and sampling.get("selection_reason")
+    final = generation_kind == "finalization"
+    if final:
+        title = "🎯 [NepTrain] Final model ready"
+    elif partial or coverage_gap:
+        title = f"⚠️ [NepTrain] G{generation}/{total_generations} partial results"
+    else:
+        title = f"📊 [NepTrain] G{generation}/{total_generations} complete"
+    lines = [title, *_workflow_identity(workflow_id, workflow_path)]
+    if final:
+        lines.append(f"Final generation: G{generation} (planned limit: G{total_generations})")
+        lines.extend(_final_model_lines(science))
+    else:
+        if partial:
+            issues = []
+            if failed_sources:
+                issues.append(f"MD without stable completion: {failed_sources}")
+            if failed_labels:
+                issues.append(f"failed label batches: {failed_labels}")
+            lines.append("Review: " + " · ".join(issues))
+        if coverage_gap:
+            missing = sampling.get("uncovered_trajectory_count")
+            coverage = "unverified" if missing is None else f"insufficient for {missing} trajectories"
+            lines.append(f"DFT coverage: {coverage}")
+        sampling_range = _sampling_range(record)
+        if sampling_range:
+            lines.append(f"MD: {sampling_range}")
+        counts = [
+            f"{sampling[key]} {label}" for key, label in
+            (("selected_count", "selected"), ("labeled_count", "labeled"))
+            if sampling.get(key) is not None
         ]
-        model = training.get("active_model_sha256")
-        if model:
-            lines.insert(-2, f"Model: {str(model)[:12]}")
-        if final_quality:
-            lines.insert(-2, quality_text)
-        return NotificationEvent(
-            f"generation:{generation}:accepted",
-            "\n".join([*lines, *decision_lines]),
-        )
-    lines = [
-        f"{icon} [NepTrain] G{generation}/{total_generations} complete",
-        *_workflow_identity(workflow_id, workflow_path),
-        (
-            "Sampling: "
-            f"{_number(sampling.get('candidate_count'))} candidates → "
-            f"{_number(sampling.get('candidate_count_after_deduplication'))} after deduplication → "
-            f"{_number(sampling.get('selected_count'))} selected"
-        ),
-        (
-            f"Labeling: {_number(sampling.get('labeled_count'))} structures labeled"
-            + (f"; failed batches: {failed_labels}" if failed_labels else "")
-        ),
-        *([quality_text] if any(value is not None for value in quality.values()) else []),
-        *_sampling_health_lines(sampling),
-        f"Outcome: {outcome}",
-    ]
-    training_line = (
-        "Training set: "
-        f"{_number(training.get('before_count'))} → "
-        f"{_number(training.get('after_count'))}"
-    )
-    if training.get("added_count") is not None:
-        training_line += f" (+{_number(training.get('added_count'))})"
-    lines.insert(3, training_line)
-    if (
-        generation_kind == "acquisition"
-        and (training.get("added_count") or 0) > 0
-        and not science["quality"].get("finalization_pending")
-    ):
-        decision_lines.append("Next: Train with the new labeled structures before further sampling.")
-    if workflow_path is not None and decision_lines:
-        decision_lines.append(
-            f"Details: neptrain workflow status {shlex.quote(str(workflow_path))} --details"
-        )
-    if failed_sources and not sampling.get("trajectory_health"):
-        lines.insert(2, f"Sampling sources without stable completion: {failed_sources}")
-    sampling_range = _sampling_range(record)
-    if sampling_range:
-        lines.insert(2, f"Sampling range: {sampling_range}")
-    model = training.get("active_model_sha256")
-    if model:
-        lines.insert(-1, f"Model: {str(model)[:12]}")
-    return NotificationEvent(
-        f"generation:{generation}:accepted",
-        "\n".join([*lines, *decision_lines]),
-    )
+        if training.get("after_count") is not None:
+            total = f"{training['after_count']} in training set"
+            if training.get("added_count") is not None:
+                total += f" (+{training['added_count']})"
+            counts.append(total)
+        if counts:
+            lines.append("Data: " + " · ".join(counts))
+    if metric_parts:
+        label = "New-label RMSE (pre-training)" if has_acquisition else "Optional test RMSE (diagnostic)"
+        lines.append(f"{label}: " + ", ".join(metric_parts))
+        if not has_acquisition and (warnings := science["quality"]["validation_warnings"]):
+            lines.append("Note: " + shorten(warnings[0], width=140, placeholder="…"))
+    if not final:
+        decisions = _convergence_summary_lines(science["quality"])
+        # One accuracy result and one coverage result; the CLI carries the full breakdown.
+        accuracy = [line for line in decisions if not line.startswith("Production validation")]
+        coverage = [line for line in decisions if line.startswith("Production validation")]
+        decision = next((line for line in accuracy if line.startswith(("Convergence:", "Accuracy:"))), None)
+        if decision or accuracy:
+            lines.append(shorten(decision or accuracy[0], width=140, placeholder="…"))
+        if coverage:
+            lines.append(coverage[0])
+        if science["quality"].get("finalization_pending"):
+            lines.append("Next: Final training")
+    return NotificationEvent(f"generation:{generation}:accepted", "\n".join(lines))
 
 
 def _terminal_event(
@@ -412,43 +409,29 @@ def _terminal_event(
         *_workflow_identity(workflow_id, workflow_path),
     ]
     if state == "complete":
-        if generation is None:
-            lines.append(f"Planned limit: G{total_generations}")
-        else:
-            lines.append(
-                f"Finished at: G{generation} (planned limit: G{total_generations})"
-            )
-        lines.append("Status: Final results saved; workflow finished successfully.")
+        if generation is not None:
+            lines.append(f"Finished at: G{generation} (planned limit: G{total_generations})")
     else:
-        lines.append(
-            f"Generation: {generation}/{total_generations}" if generation is not None
-            else f"Generation: unknown (planned limit: G{total_generations})"
-        )
-    if stage and state != "complete":
-        lines.append(f"Stopped at: G{generation or '-'} / {stage}")
-    if state != "complete":
-        lines.append(f"Reason: {detail}")
-    if state != "complete":
-        advice = {
-            "budget_exhausted": "Review the remaining accuracy and coverage requirements, then use neptrain workflow extend to increase the sampling budget.",
-            "diagnosis_required": (
-                "Review train/model-evaluation.json, adjust training settings, then use workflow resume."
-                if controller_state.get("activation_diagnosis_generation") else
-                "Review the paused conditions in results/summary.md, then use workflow resume --release-scenario ID."
-            ),
-            "coverage_exhausted": "No sampling tasks remain, but convergence is not established. Review the sampling conditions and workflow.convergence.",
-            "stalled": (
-                f"Next: neptrain workflow restart {shlex.quote(str(workflow_path))} --generation {generation} --from {stage} --tasks failed --dry-run"
-                if workflow_path and generation and stage else
-                "Review the sampling accuracy and coverage reports before choosing a restart stage or preparing a revised workflow."
-            ),
-        }.get(
-            state,
-            "Completed results and failure diagnostics are retained. Resolve the error in the logs, then use neptrain workflow resume to continue.",
-        )
+        location = f"{generation}/{total_generations}" if generation is not None else "unknown"
+        lines.append(f"Generation: {location}" + (f" · {stage}" if stage else ""))
+        lines.append("Reason: " + " ".join(str(detail).split()))
         if controller_state.get("preserve_current_on_retry"):
-            lines.append("Submitted job handles are retained. A controller failure does not mean those jobs failed.")
-        lines.append(advice)
+            lines.append("Submitted jobs retained; their status will be checked on resume.")
+        advice = {
+            "budget_exhausted": "Check coverage and accuracy, then extend the sampling budget.",
+            "diagnosis_required": (
+                "Review train/model-evaluation.json and revise training settings before resume."
+                if controller_state.get("activation_diagnosis_generation") else
+                "Review paused conditions, then resume with --release-scenario ID."
+            ),
+            "coverage_exhausted": "Review sampling conditions and convergence criteria.",
+            "stalled": (
+                f"Preview restart: neptrain workflow restart {shlex.quote(str(workflow_path))} --generation {generation} --from {stage} --tasks failed --dry-run"
+                if workflow_path and generation and stage else
+                "Review the latest stage before choosing a restart point."
+            ),
+        }.get(state, "Check the stage log, fix the cause, then run workflow resume.")
+        lines.append(f"Next: {advice}")
     event_id = (
         "workflow:complete"
         if state == "complete"
@@ -626,11 +609,9 @@ class WorkflowNotificationWorker:
                                            if int(_plan_mapping(p)["generation"]) == int(final_generation)),
                                           {"generation": final_generation, "max_selected": 0})
                         science = _generation_science(final_plan, record)
-                        training = science["training"]
-                        details = [f"Final training set: {_number(training.get('after_count'))} structures"]
-                        if training.get("active_model_sha256"):
-                            details.append(f"Model: {training['active_model_sha256'][:12]}")
-                        event = NotificationEvent(event.event_id, event.text + "\n" + "\n".join(details), event.priority)
+                        event = NotificationEvent(
+                            event.event_id, "\n".join([event.text, *_final_model_lines(science)]), event.priority,
+                        )
                     except Exception as error:
                         self._warn(f"cannot add final model details: {error}")
                 self.enqueue(event)
@@ -681,7 +662,7 @@ class WorkflowNotificationWorker:
                 key, record = min(pending, key=lambda pair: (pair[1].get("priority", 10), pair[1].get("created_at", "")))
                 record.update(state="sending", last_attempt_at=_now())
                 text = record["text"]
-            result = send_feishu_text(self.settings, text, pool=self.pool)
+            result = _send_feishu(self.settings, _notification_card(text), pool=self.pool)
             with self._transaction() as state:
                 record = state["events"][key]
                 attempt = int(record.get("delivery_attempts", 0)) + 1
@@ -761,18 +742,18 @@ def _lifecycle_event(workflow_id, workflow_path, kind, state, occurrence, *, det
     tasks = current.get("tasks", [current])
     handles = [t["handle"] for t in tasks if t.get("handle") and not t.get("collected_bundle")]
     if kind in {"resumed", "recovered", "paused", "interrupted"}:
-        lines.append(f"Retained job handles: {len(handles)}. Their scheduler state is checked separately.")
+        lines.append(f"Retained job handles: {len(handles)}")
     if kind == "paused":
-        lines.append("The controller is paused. Existing compute jobs were not cancelled.")
+        lines.append("Existing compute jobs are retained.")
     elif kind == "interrupted":
-        lines.append("The controller stopped unexpectedly. Submitted jobs may still be running.")
+        lines.append("Submitted jobs may still be running.")
         lines.append(f"Next: neptrain workflow resume {shlex.quote(str(workflow_path))}")
     elif kind == "monitoring_unavailable":
-        lines.append("Job status queries have failed for at least 5 minutes. The controller will keep retrying; jobs are not marked failed.")
+        lines.append("Job status unavailable for 5 minutes. The controller is retrying.")
     elif kind == "monitoring_restored":
         lines.append("Job status queries are working again.")
     if detail:
-        lines.append(detail)
+        lines.append(shorten(detail, width=240, placeholder="…"))
     return NotificationEvent(f"controller:{kind}:{occurrence}", "\n".join(lines), 5)
 
 

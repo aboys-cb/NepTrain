@@ -570,6 +570,8 @@ def _print_current_progress(status, generation):
             parts.append(f"{label} {sampling[key]}")
     if parts:
         print(" → ".join(parts))
+    if sampling.get("selection_reason"):
+        print(f"Selection: {sampling['selection_reason']}")
     training = record.get("training", {})
     before, after = training.get("before_count"), training.get("merged_count")
     if before is not None:
@@ -981,6 +983,18 @@ def _print_workflow_control(payload, *, json_output=False):
     ):
         if key in payload:
             print(f"{label}: {', '.join(payload[key]) or 'none'}")
+    if "state" in payload:
+        print(f"Workflow state: {payload['state']}")
+    if preview := payload.get("initial_sampling"):
+        print("First MD wave:")
+        for route in preview["routes"]:
+            print(
+                f"  {route['route']} @ {route['temperature']:g} K: "
+                f"{route['structures']} structures × {route['replicas']} replicas = "
+                f"{route['trajectories']} trajectories, {route['steps']:,} steps each on {route['target']}"
+            )
+        print(f"Label limit per generation: {preview['max_selected']} regular + {preview['max_extra_selected']} extra")
+        print("Accuracy-based stopping: " + ("enabled" if preview["convergence_enabled"] else "disabled"))
     if payload.get("unconfirmed_jobs"):
         print("Warning: old job exits are unconfirmed. Their results will not be used; old jobs may still consume resources.")
         for job in payload["unconfirmed_jobs"]:
@@ -1008,100 +1022,88 @@ def run_project_command(args):
 
     from NepTrain.core.workflow import (
         WorkflowError,
+        initial_sampling_summary,
         prepare_workflow,
         start_workflow,
+        workflow_status,
     )
-    from NepTrain.core.controller import start_controller
 
     project = Path(args.project).expanduser()
-    try:
-        if project.is_dir():
-            invalid = [
-                option
-                for option, value in (
-                    ("--initial-training", args.initial_training),
-                    ("--output", args.output),
-                    ("--workflow-id", args.workflow_id),
-                    ("--prepare-only", args.prepare_only),
-                )
-                if value
-            ]
-            if invalid:
-                raise WorkflowError(
-                    f"{', '.join(invalid)} can only be used with a project "
-                    "YAML file"
-                )
-            result = start_workflow(
-                project,
-                foreground=getattr(args, "foreground", False),
-                poll_interval=getattr(args, "poll_interval", None),
+    if project.is_dir():
+        invalid = [
+            option
+            for option, value in (
+                ("--initial-training", args.initial_training),
+                ("--output", args.output),
+                ("--workflow-id", args.workflow_id),
+                ("--prepare-only", args.prepare_only),
             )
-            payload = _workflow_resume_payload(result)
-        else:
-            initial_training = args.initial_training
-            output = args.output
-            if not initial_training or not output:
-                from NepTrain.core.config import ConfigError, load_config
+            if value
+        ]
+        if invalid:
+            raise WorkflowError(
+                f"{', '.join(invalid)} can only be used with a project "
+                "YAML file"
+            )
+    else:
+        initial_training = args.initial_training
+        output = args.output
+        if not initial_training or not output:
+            from NepTrain.core.config import ConfigError, load_config
 
-                try:
-                    config, _ = load_config(project)
-                except ConfigError as error:
-                    raise WorkflowError(
-                        f"invalid project configuration: {error}"
-                    ) from error
-                value = config.get("training", {}).get("initial_path")
-                if value and not initial_training:
-                    path = Path(value).expanduser()
-                    initial_training = str(
-                        (project.parent / path).resolve()
-                        if not path.is_absolute()
-                        else path.resolve()
-                    )
-                if not output:
-                    workflow_id = str(
-                        config.get("workflow", {}).get("id", "")
-                    ).strip()
-                    if workflow_id:
-                        output = str((project.parent / workflow_id).resolve())
-            if not initial_training or not output:
+            try:
+                config, _ = load_config(project)
+            except ConfigError as error:
                 raise WorkflowError(
-                    "starting from a project file requires "
-                    "training.initial_path (or --initial-training) and "
-                    "workflow.id (or --output)"
+                    f"invalid project configuration: {error}"
+                ) from error
+            value = config.get("training", {}).get("initial_path")
+            if value and not initial_training:
+                path = Path(value).expanduser()
+                initial_training = str(
+                    (project.parent / path).resolve()
+                    if not path.is_absolute()
+                    else path.resolve()
                 )
-            preparation = prepare_workflow(
-                project,
-                initial_training,
-                output,
-                workflow_id=args.workflow_id,
+            if not output:
+                workflow_id = str(
+                    config.get("workflow", {}).get("id", "")
+                ).strip()
+                if workflow_id:
+                    output = str((project.parent / workflow_id).resolve())
+        if not initial_training or not output:
+            raise WorkflowError(
+                "starting from a project file requires "
+                "training.initial_path (or --initial-training) and "
+                "workflow.id (or --output)"
             )
+        preparation = prepare_workflow(
+            project,
+            initial_training,
+            output,
+            workflow_id=args.workflow_id,
+        )
+        project = preparation.output_dir
+        if args.prepare_only:
+            status = workflow_status(project)
             payload = {
                 "protocol": "neptrain.workflow-control.v1",
                 "workflow_id": preparation.workflow_id,
-                "action": "prepare" if args.prepare_only else "start",
-                "project": str(preparation.output_dir),
+                "project": str(project),
                 "manifest": str(preparation.manifest),
+                "action": "prepare" if status.state == "prepared" else "noop",
+                "state": status.state,
+                "next_action": status.next_action,
             }
-            if args.prepare_only:
-                payload["next_action"] = (
-                    f"neptrain workflow run "
-                    f"{shlex.quote(str(preparation.output_dir))}"
-                )
-            else:
-                try:
-                    controller_result = start_controller(
-                        preparation.output_dir,
-                        foreground=getattr(args, "foreground", False),
-                        poll_interval=getattr(args, "poll_interval", None),
-                    )
-                except Exception as error:
-                    raise WorkflowError(str(error)) from error
-                if getattr(args, "foreground", False):
-                    payload["controller_exit_code"] = controller_result
-                else:
-                    payload["controller_pid"] = controller_result
-    except WorkflowError:
-        raise
+            if status.state == "prepared":
+                payload["initial_sampling"] = initial_sampling_summary(preparation)
+            _print_workflow_control(payload, json_output=getattr(args, "json", False))
+            return 0
+    result = start_workflow(
+        project, foreground=getattr(args, "foreground", False),
+        poll_interval=getattr(args, "poll_interval", None),
+    )
+    payload = _workflow_resume_payload(result)
     _print_workflow_control(payload, json_output=getattr(args, "json", False))
     return payload.get("controller_exit_code", 0)
 
@@ -1167,6 +1169,7 @@ def run_restart_command(args):
     if result.controller_exit_code is None:
         payload.pop("controller_exit_code")
     _print_workflow_control(payload, json_output=getattr(args, "json", False))
+    return result.controller_exit_code or 0
 
 
 def _workflow_resume_payload(result):

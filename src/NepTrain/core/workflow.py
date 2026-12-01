@@ -26,7 +26,7 @@ from .generation_policy import (
     ADAPTIVE_GENERATION_PROTOCOL,
     LEGACY_GENERATION_PROTOCOL,
 )
-from .generation_policy import generation_stage_sequence, stage_for_role
+from .generation_policy import generation_disposition, generation_stage_sequence, generation_stop_state, stage_for_role
 from .persistence import atomic_write_json
 from .workflow_workspace import WorkflowWorkspace
 from .sampling_route import load_sampling_routes
@@ -34,10 +34,9 @@ from .scientific_data import STRUCTURE_ID_VERSION
 from .workflow_config import (
     WorkflowConfigError,
     accept_config_changes,
-    _invalidates_prior_accuracy,
+    check_finalization_policy,
     inspect_config,
     inspect_setup_changes,
-    setup_records,
     snapshot_config,
     snapshot_setup_records,
 )
@@ -821,129 +820,73 @@ def prepare_workflow(
     return _preparation_from_manifest(manifest_path)
 
 
+def initial_sampling_summary(preparation: WorkflowPreparation) -> dict[str, Any]:
+    """Describe the first MD wave before training creates its model and seeds."""
+    from .config import load_config
+    from .iteration import GenerationPlan
+    from .workflow_iteration import WorkflowIterationAdapter
+
+    config, _ = load_config(preparation.config_file)
+    plan = GenerationPlan(**_read_json(preparation.plans[0], role="generation plan"))
+    adapter = WorkflowIterationAdapter(
+        config, base_dir=preparation.output_dir, initial_training=None, active_stage="explore",
+    )
+    # The model hash determines attempt IDs and seeds, not first-wave counts.
+    frontier = adapter.sampling_frontier(plan, model_id="preview", previous_routes={})
+    targets = config["execution"]
+    groups = {}
+    for attempt in frontier:
+        key = (attempt["route_id"], attempt["temperature"], attempt["steps"])
+        groups.setdefault(key, []).append(attempt)
+    routes = []
+    for (route, temperature, steps), attempts in sorted(groups.items()):
+        structures = len({item["structure_id"] for item in attempts})
+        routes.append({
+            "route": route, "temperature": temperature, "steps": steps,
+            "structures": structures, "replicas": len(attempts) // structures,
+            "trajectories": len(attempts),
+            "target": targets.get("sampling_route_targets", {}).get(route, targets["stage_targets"]["sampling"]),
+        })
+    return {
+        "routes": routes, "max_selected": plan.max_selected,
+        "max_extra_selected": plan.max_extra_selected,
+        "convergence_enabled": bool(config["workflow"].get("convergence")),
+    }
+
+
 def extend_workflow(
     preparation: WorkflowPreparation | str | Path,
     total_generations: int,
 ) -> WorkflowPreparation:
     """Append immutable generations to a valid workflow generation prefix."""
 
-    from .config import load_config, save_config
-
     preparation = _coerce_preparation(preparation)
-    with _workflow_lock(preparation.output_dir):
-        manifest = _validated_manifest(preparation)
-        prior_config_record = dict(manifest["config"])
-        pending_changes = (*inspect_config(prior_config_record), *inspect_setup_changes(manifest))
-        old_launch_inputs = [r for r in manifest.get("dependencies", []) if r.get("role", "").startswith("execution_setup_")]
-        new_launch_inputs = snapshot_setup_records(preparation.output_dir, setup_records(manifest))
-        if not prior_config_record.get("snapshot"):
-            prior_config_record = snapshot_config(prior_config_record)
-        if pending_changes:
-            from .controller import controller_running
+    try:
+        accept_config_changes(preparation.output_dir, total_generations=total_generations)
+    except WorkflowConfigError as error:
+        raise WorkflowError(str(error)) from error
+    return _preparation_from_manifest(preparation.manifest)
 
-            if controller_running(preparation.output_dir):
-                raise WorkflowError(
-                    "Stop the controller with --keep-jobs before accepting "
-                    "configuration edits together with a budget extension."
-                )
-        progress = _workflow_progress(preparation, manifest)
-        if progress.state not in {"prepared", "complete", "incomplete"}:
-            raise WorkflowError(
-                "workflow can only be extended from a valid prepared, "
-                "complete, or incomplete generation prefix"
-            )
-        current_total = int(
-            manifest.get("sampling_generation_budget", len(preparation.plans))
-        )
-        if total_generations <= current_total:
-            raise WorkflowError(
-                f"extension target must exceed current total {current_total}"
-            )
 
-        portable_config, _ = load_config(preparation.config_file)
-        portable_config.setdefault("workflow", {})[
-            "max_model_generations"
-        ] = int(total_generations)
-        config = _resolved_config(
-            portable_config, preparation.config_file.parent
-        )
-        settings = dict(config.get("workflow", {}))
-        all_plans = _plans(settings, config["sampling"])
-        existing_values = [
-            _read_json(path, role="generation plan")
-            for path in preparation.plans
-        ]
-        existing_count = len(preparation.plans)
-        if [
-            canonical_sha256(plan.to_dict()) for plan in all_plans[:existing_count]
-        ] != [canonical_sha256(value) for value in existing_values]:
+def _append_generation_plans(
+    workspace: WorkflowWorkspace, manifest: dict[str, Any], config: Mapping[str, Any]
+) -> None:
+    """Keep the committed prefix, including a reserve for final training when enabled."""
+    plans = _plans(config["workflow"], config["sampling"])
+    existing = manifest["plans"]
+    for plan, record in zip(plans, existing):
+        value = _read_json(Path(record["path"]), role="generation plan")
+        if canonical_sha256(plan.to_dict()) != canonical_sha256(value):
             raise WorkflowError("workflow extension changed an existing generation plan")
-
-        new_plans = all_plans[existing_count:]
-        new_plan_paths: list[Path] = []
-        workspace = WorkflowWorkspace.locate(preparation.output_dir)
-        for plan in new_plans:
-            path = workspace.plans_dir / f"generation-{plan.generation}.json"
-            atomic_write_json(path, plan.to_dict())
-            new_plan_paths.append(path)
-
-        manifest["plans"].extend(
-            {"path": str(path), "sha256": file_sha256(path)} for path in new_plan_paths
-        )
-        manifest["sampling_generation_budget"] = int(total_generations)
-        extension = {
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "from_generations": current_total,
-            "to_generations": total_generations,
-        }
-        manifest.setdefault("extensions", []).append(extension)
-        save_config(portable_config, preparation.config_file)
-        manifest["config"]["sha256"] = file_sha256(preparation.config_file)
-        manifest["config"] = snapshot_config(manifest["config"])
-        manifest["dependencies"] = [
-            r for r in manifest.get("dependencies", []) if not r.get("role", "").startswith("execution_setup_")
-        ] + new_launch_inputs
-        manifest.setdefault("config_updates", []).append({
-            "created_at": extension["created_at"],
-            "before": prior_config_record,
-            "after": dict(manifest["config"]),
-            "changes": [*pending_changes, {
-                "field": "workflow.max_model_generations",
-                "before": current_total,
-                "after": total_generations,
-                "applies_to": "new generation plans (workflow extend)",
-            }],
-            "format_only": False,
-            "launch_inputs_before": old_launch_inputs,
-            "launch_inputs_after": new_launch_inputs,
-        })
-        convergence_changes = [
-            change for change in pending_changes
-            if change["field"].startswith("workflow.convergence.")
-        ]
-        if convergence_changes:
-            manifest["convergence_revision"] = int(
-                manifest.get("convergence_revision", 0)
-            ) + 1
-            if any(_invalidates_prior_accuracy(change) for change in convergence_changes):
-                manifest["convergence_evidence_revision"] = int(
-                    manifest.get("convergence_evidence_revision", 0)
-                ) + 1
-        atomic_write_json(preparation.manifest, manifest)
-        if workspace.controller_file.is_file():
-            controller_state = _read_json(
-                workspace.controller_file,
-                role="controller state",
-            )
-            if controller_state.get("state") == "budget_exhausted":
-                controller_state["state"] = "idle"
-                controller_state["current"] = None
-                controller_state.pop("reason", None)
-                atomic_write_json(workspace.controller_file, controller_state)
-        return _preparation_from_manifest(preparation.manifest)
+    for plan in plans[len(existing):]:
+        path = workspace.plans_dir / f"generation-{plan.generation}.json"
+        atomic_write_json(path, plan.to_dict())
+        existing.append({"path": str(path), "sha256": file_sha256(path)})
 
 
-def _validated_manifest(preparation: WorkflowPreparation) -> dict[str, Any]:
+def _validated_manifest(
+    preparation: WorkflowPreparation, *, extension_total: int | None = None
+) -> dict[str, Any]:
     manifest = _normalise_manifest(
         _read_json(preparation.manifest, role="workflow manifest"),
         preparation.manifest,
@@ -953,7 +896,10 @@ def _validated_manifest(preparation: WorkflowPreparation) -> dict[str, Any]:
             "unsupported workflow manifest; create a new workflow with the current NepTrain"
         )
     try:
-        inspect_config(manifest["config"])
+        if extension_total is not None and not manifest["config"].get("snapshot"):
+            # An interrupted extension of an older run can leave only its hash-named snapshot.
+            manifest["config"] = snapshot_config(manifest["config"], recover_existing=True)
+        inspect_config(manifest["config"], extension_total=extension_total)
         inspect_setup_changes(manifest)
     except WorkflowConfigError as error:
         raise WorkflowError(str(error)) from error
@@ -1057,6 +1003,12 @@ def _workflow_progress(
         generation = int(plan["generation"])
         record = generations.get(str(generation))
         if record is None:
+            issue = projection_damage()
+            if issue is not None:
+                return issue
+            budget = int(manifest.get("sampling_generation_budget", len(plans)))
+            if generation > budget and generation_disposition(generations.get(str(generation - 1))) != "finalize":
+                break
             return _WorkflowProgress(
                 "incomplete",
                 generation - 1,
@@ -1167,9 +1119,7 @@ def _workflow_progress(
             if issues:
                 return damaged(generation, None, "; ".join(issues))
         latest_accepted = (generation, record)
-        final_stage = generation_stage_sequence(record)[-1]
-        final_metrics = stages.get(final_stage, {}).get("metrics", {})
-        if final_metrics.get("workflow_converged") is True:
+        if generation_stop_state(record, latest=False) == "complete":
             issue = projection_damage()
             if issue is not None:
                 return issue
@@ -1184,11 +1134,11 @@ def _workflow_progress(
     if issue is not None:
         return issue
     return _WorkflowProgress(
-        "complete",
-        len(plans),
+        "budget_exhausted",
+        latest_accepted[0] if latest_accepted else 0,
         None,
         None,
-        "all generations completed and passed evaluation",
+        "sampling budget exhausted without confirmed workflow convergence",
     )
 
 
@@ -1304,6 +1254,8 @@ def _generation_science(
             "selected_count": select.get("selected_count"),
             "regular_batch_minimum": select.get("regular_batch_minimum"),
             "batch_kind": select.get("batch_kind"),
+            "uncovered_trajectory_count": select.get("uncovered_trajectory_count"),
+            "selection_reason": select.get("selection_reason"),
             "sampling_model_sha256": explore.get("sampling_model_sha256"),
             "counts_by_stratum": dict(select.get("counts_by_stratum", {})),
             "labeled_count": label.get("labeled_count"),
@@ -1979,6 +1931,11 @@ def workflow_status(output_dir: str | Path) -> WorkflowStatus:
         config, _ = load_config(workspace.project_file)
     except Exception:
         pass
+    if config:
+        try:
+            check_finalization_policy(manifest, ledger, config)
+        except WorkflowConfigError as error:
+            raise WorkflowError(str(error)) from error
     if ledger is None:
         generation_evidence = any(
             item.is_file() or item.is_symlink()
@@ -2093,6 +2050,11 @@ def workflow_status(output_dir: str | Path) -> WorkflowStatus:
     state = progress.state
     reason = progress.reason
     workflow_path = shlex.quote(str(preparation.output_dir))
+    if not active and not current and controller_state in {"idle", "prepared"} and ledger:
+        records = ledger.get("generations", {})
+        if records:
+            latest = records[str(max(map(int, records)))]
+            controller_state = generation_stop_state(latest, releases=controller.get("diagnosis_releases")) or controller_state
     if progress.state == "damaged":
         state = "damaged"
         reason = progress.reason
@@ -2110,15 +2072,26 @@ def workflow_status(output_dir: str | Path) -> WorkflowStatus:
             reason = str(
                 controller.get("reason", "workflow trust envelope converged")
             )
-    elif controller_state == "budget_exhausted":
-        state = "budget_exhausted"
-        reason = str(
-            controller.get("reason", "model-generation budget exhausted")
-        )
-        next_action = (
-            f"neptrain workflow extend {workflow_path} "
-            f"{int(manifest.get('sampling_generation_budget', len(preparation.plans))) + 1}"
-        )
+    elif controller_state == "budget_exhausted" or (
+        progress.state == "budget_exhausted" and controller_state in {"idle", "prepared"}
+        and not current and not active
+    ):
+        budget = int(manifest.get("sampling_generation_budget", len(preparation.plans)))
+        records = (ledger or {}).get("generations", {})
+        last_sample = records.get(str(budget), {})
+        if (
+            last_sample.get("complete") and last_sample.get("accepted") is True
+            and not active and not current and not records.get(str(budget + 1))
+            and config.get("workflow", {}).get("convergence")
+            and generation_disposition(last_sample) == "finalize"
+        ):
+            state = "paused"
+            reason = "The last sampling generation requested final training. Resume to run its reserved generation."
+            next_action = f"neptrain workflow resume {workflow_path}"
+        else:
+            state = "budget_exhausted"
+            reason = str(controller.get("reason") or progress.reason)
+            next_action = f"neptrain workflow extend {workflow_path} {budget + 1}"
     elif controller_state == "diagnosis_required":
         state = "diagnosis_required"
         reason = str(controller.get("reason", "A production condition requires diagnosis"))
@@ -2179,6 +2152,12 @@ def workflow_status(output_dir: str | Path) -> WorkflowStatus:
     elif progress.state == "complete":
         state = "complete"
         reason = progress.reason
+    elif progress.state == "incomplete" and (
+        history or current or (ledger and any(r.get("stages") for r in ledger["generations"].values()))
+    ):
+        state = "paused"
+        reason = "controller stopped between stages; committed results are retained"
+        next_action = f"neptrain workflow resume {workflow_path}"
     else:
         state = "prepared"
         reason = "workflow is prepared and controller has not started"

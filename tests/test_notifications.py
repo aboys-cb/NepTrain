@@ -12,6 +12,7 @@ from NepTrain.core.notifications import (
     NotificationEvent,
     WorkflowNotificationWorker,
     _generation_event,
+    _notification_card,
     _terminal_event,
     doctor_probe,
     send_feishu_text,
@@ -32,6 +33,21 @@ class FakePool:
         )
 
 
+def _card_text(request):
+    message = json.loads(request[2]["body"])
+    assert message["msg_type"] == "interactive" and message["sign"]
+    card = message["card"]
+    assert card["schema"] == "2.0"
+    header = card["header"]
+    parts = [header["title"]["content"]]
+    if "subtitle" in header:
+        parts.append(header["subtitle"]["content"])
+    for element in card["body"]["elements"]:
+        assert element["tag"] == "div" and element["text"]["tag"] == "plain_text"
+        parts.append(element["text"]["content"])
+    return "\n".join(parts)
+
+
 def _settings():
     return {
         "webhook": (
@@ -40,6 +56,34 @@ def _settings():
         "secret": "test-secret",
         "timeout_seconds": 1,
     }
+
+
+@pytest.mark.parametrize(("title", "color"), [
+    ("📊 G1/3 complete", "blue"), ("⚠️ G2/3 partial results", "orange"),
+    ("❌ Labeling failed", "red"), ("🎉 Workflow completed", "green"),
+])
+def test_mobile_card_header_body_and_footer(title, color):
+    lines = [title, "Workflow: Fe<at id=all>", "Path: /work/Fe",
+             "Generation: 2/3 · label", "Reason: SCF failed", "Next: Review the log",
+             "Event time: 2026-12-01 08:00:00"]
+    card = _notification_card("\n".join(lines))["card"]
+    assert card["header"]["template"] == color
+    assert card["header"]["subtitle"] == {"tag": "plain_text", "content": "Fe<at id=all>"}
+    body, footer = (element["text"] for element in card["body"]["elements"])
+    assert body["content"].splitlines() == lines[3:6]
+    assert footer == {"tag": "plain_text", "text_size": "notation",
+                      "content": "\n".join([lines[2], lines[-1]])}
+
+
+def test_long_failure_preserves_action_and_fits_signed_webhook_limit():
+    text = "\n".join(["❌" + "\x01" * 900, "Workflow: " + "\x02" * 400,
+                      "Path: " + "\x03" * 900, "Reason: Slurm-" + "X" * 600 + "-OOM",
+                      "Next: inspect job", "\x04" * 3000])
+    message = _notification_card(text)
+    body = message["card"]["body"]["elements"][0]["text"]["content"]
+    assert "Reason: Slurm-" in body and "-OOM\nNext: inspect job" in body
+    signed = {**message, "timestamp": "1" * 10, "sign": "x" * 44}
+    assert len(json.dumps(signed, ensure_ascii=False).encode()) < 20_000
 
 
 def test_signed_feishu_text_uses_the_v2_payload_without_leaking_secret():
@@ -81,8 +125,8 @@ def test_doctor_probe_identifies_the_project(tmp_path: Path):
     )
 
     assert result.ok
-    text = json.loads(pool.requests[0][2]["body"])["content"]["text"]
-    assert "Workflow: Fe-spin" in text
+    text = _card_text(pool.requests[0])
+    assert "Fe-spin" in text
     assert f"Path: {project.resolve()}" in text
 
 
@@ -155,19 +199,16 @@ def test_generation_report_contains_scientific_progress():
     assert "G2/4" in event.text
     assert "Workflow: Fe" in event.text
     assert "Path: /work/Fe-run" in event.text
-    assert "MD runs: 2 completed, 0 interrupted" in event.text
-    assert "Trajectory stability: 1 passed, 1 not established" in event.text
-    assert "40 usable, 3 spin outliers excluded, 0 in quarantined tails" in event.text
-    assert "Failed sampling sources" not in event.text
-    assert "40 candidates" in event.text
-    assert "failed batches: 1" in event.text
-    assert "Generation completed with partial results" in event.text
+    assert "partial results" in event.text.splitlines()[0]
+    assert "MD without stable completion: 1" in event.text
+    assert "failed label batches: 1" in event.text
+    assert "10 selected · 9 labeled · 109 in training set (+9)" in event.text
+    assert len(event.text.splitlines()) <= 8
     assert "E=10 meV/atom" in event.text
     assert "F=200 meV/Å" in event.text
     assert "M=150 meV/μB" in event.text
     assert "meV/spin unit" not in event.text
-    assert "Temperature: 300/500 K" in event.text
-    assert "Longest run: 400 steps" in event.text
+    assert "MD: 300/500 K · up to 400 steps" in event.text
 
 
 def test_finalization_notification_does_not_claim_sampling_or_labeling():
@@ -199,9 +240,23 @@ def test_finalization_notification_does_not_claim_sampling_or_labeling():
     assert "Final model ready" in event.text
     assert "Final generation: G3 (planned limit: G4)" in event.text
     assert "Final training set: 120 structures" in event.text
-    assert "no MD, selection, or labeling" in event.text
+    assert "Short MD checks passed" not in event.text
     assert "Sampling: " not in event.text
     assert "Labeling: " not in event.text
+
+
+@pytest.mark.parametrize(("missing", "description"), [(2, "insufficient for 2 trajectories"), (None, "unverified")])
+def test_zero_selection_with_unverified_dft_coverage_is_highlighted(missing, description):
+    record = {"stages": {"select": {"metrics": {
+        "selected_count": 0, "batch_kind": "no_novel_candidates",
+        "selection_reason": "No novel candidates.", "uncovered_trajectory_count": missing,
+    }}}}
+    event = _generation_event("Fe", 3, {"generation": 1, "max_selected": 8}, record)
+    card = _notification_card(event.text)["card"]
+    assert card["header"]["template"] == "orange"
+    assert card["body"]["elements"][0]["text"]["content"].splitlines() == [
+        f"DFT coverage: {description}", "Data: 0 selected",
+    ]
 
 
 def test_finalization_notification_omits_empty_quality_placeholders():
@@ -296,7 +351,7 @@ def test_notification_displays_shanghai_event_time(
     assert record["created_at"] == created
     expected = f"Labeling blocked\nEvent time: {display_time}"
     assert record["text"] == expected
-    assert json.loads(pool.requests[0][2]["body"])["content"]["text"] == expected
+    assert _card_text(pool.requests[0]) == expected
 
 
 def test_worker_does_not_block_controller_and_deduplicates(tmp_path: Path):
@@ -333,7 +388,7 @@ def test_worker_does_not_block_controller_and_deduplicates(tmp_path: Path):
     assert state["events"][event.event_id]["state"] == "delivered"
 
 
-def test_notification_prioritizes_acquisition_and_explains_test_warning():
+def test_notification_prioritizes_new_labels_over_optional_test():
     event = _generation_event(
         "Fe",
         5,
@@ -377,12 +432,10 @@ def test_notification_prioritizes_acquisition_and_explains_test_warning():
             },
         },
     )
-    assert "Prediction RMSE on new structures (before training on them)" in event.text
+    assert "New-label RMSE (pre-training)" in event.text
     assert "F=80 meV/Å" in event.text
     assert "F=500 meV/Å" not in event.text
-    assert (
-        "Note: Optional test overlaps the training set; diagnostic only" in event.text
-    )
+    assert "Optional test" not in event.text
     assert "Convergence: Consecutive passing generations: 1/2" in event.text
 
 
@@ -432,7 +485,7 @@ def test_notification_summarizes_nine_temperature_points_without_changing_decisi
     ).text
 
     assert record == before
-    assert "Temperature: 100 K; Longest run: 10,000 steps" in text
+    assert "MD: 100 K · up to 10,000 steps" in text
     assert "Accuracy evidence: 3/10 required new labels" in text
     assert "0/1" not in text  # insufficient evidence is not a failed accuracy test
     assert "production coverage for the current model is" not in text
@@ -443,8 +496,8 @@ def test_notification_summarizes_nine_temperature_points_without_changing_decisi
     else:
         assert "9 route-temperature points below required coverage" in text
         assert "0/9" not in text  # old reasons cannot establish a denominator
-    assert "Next: Train with the new labeled structures" in text
-    assert "Details: neptrain workflow status '/tmp/workflow with spaces' --details" in text
+    assert text.count("/tmp/workflow with spaces") == 1
+    assert len(text.splitlines()) <= 8
 
 
 def test_finalization_pending_notification_has_one_next_action():
@@ -460,7 +513,7 @@ def test_finalization_pending_notification_has_one_next_action():
         },
     )
     assert event.text.count("Next:") == 1
-    assert "proceeding to final training" in event.text
+    assert "Next: Final training" in event.text
     assert "before further sampling" not in event.text
 
 
@@ -488,7 +541,7 @@ def test_v3_notification_reports_merged_training_count():
             },
         },
     )
-    assert "Training set: 4 → 12 (+8)" in event.text
+    assert "12 in training set (+8)" in event.text
 
 
 @pytest.mark.parametrize("kind", ["acquisition", "finalization"])
@@ -643,7 +696,7 @@ def test_first_enable_or_corruption_does_not_replay_history(tmp_path, corrupt):
     worker.observe(workflow_id='test', plans=plans, controller_state={}, tick=tick)
     _finish(worker)
     assert len(pool.requests) == 1
-    assert 'G2/2 complete' in json.loads(pool.requests[0][2]['body'])['content']['text']
+    assert 'G2/2 complete' in _card_text(pool.requests[0])
     if corrupt:
         assert list(workspace.internal_dir.glob('notifications.corrupt-*.json'))
 
@@ -660,21 +713,24 @@ def test_bad_generation_report_does_not_suppress_current_failure(tmp_path):
                    tick=SimpleNamespace(state='failed', generation=2, stage='label', detail='DFT failed'))
     _finish(worker)
     assert len(pool.requests) == 1
-    assert 'Labeling failed' in json.loads(pool.requests[0][2]['body'])['content']['text']
+    assert 'Labeling failed' in _card_text(pool.requests[0])
 
 
 def test_final_completion_is_one_message_with_final_model(tmp_path):
     workspace = WorkflowWorkspace.create(tmp_path / 'run')
     pool = FakePool()
     worker = WorkflowNotificationWorker(_settings(), workspace, pool=pool)
-    _ledger(workspace, {'1': _complete_generation('finalization')})
+    record = _complete_generation('finalization')
+    record['stages']['evaluate']['metrics']['final_model_checks'] = [{'completed': True}]
+    _ledger(workspace, {'1': record})
     worker.observe(workflow_id='test', plans=[{'generation': 1, 'max_selected': 10}],
                    controller_state={'completed_generation': 1}, tick=SimpleNamespace(state='complete'))
     _finish(worker)
     assert len(pool.requests) == 1
-    text = json.loads(pool.requests[0][2]['body'])['content']['text']
+    text = _card_text(pool.requests[0])
     assert 'Workflow completed' in text
     assert 'Final training set: 12 structures' in text
+    assert 'Short MD checks passed: 1/1' in text
     assert 'Model: aaaaaaaaaaaa' in text
 
 
@@ -685,7 +741,7 @@ def test_new_controller_failure_is_not_deduplicated_as_old_failure():
     second = _terminal_event('test', 8, {**base, 'notification_session': 'second'}, tick)
     assert first.event_id != second.event_id
     assert 'Controller failed' in first.text
-    assert 'does not mean those jobs failed' in first.text
+    assert 'Submitted jobs retained' in first.text
 
 
 def test_terminal_generation_is_never_guessed_from_budget():
