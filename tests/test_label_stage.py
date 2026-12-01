@@ -15,6 +15,33 @@ from NepTrain.core.scientific_data import bind_labeled_frames_to_inputs
 from NepTrain.core.xyz import read_atoms, write_extxyz
 
 
+@pytest.mark.parametrize("frame_id,receipt_id,accepted", [
+    (None, None, False), (None, "expected", True), ("expected", None, True),
+    ("wrong", "expected", False), ("expected", "wrong", False),
+])
+def test_coverage_requires_positive_evidence_of_protocol(tmp_path, frame_id, receipt_id, accepted):
+    frame = Atoms("Fe", cell=[4, 4, 4], pbc=True)
+    labeled = ToyTeacher("ordinary").label(frame)
+    ids = bind_labeled_frames_to_inputs([frame], [labeled])
+    if frame_id:
+        labeled.info["neptrain_dft_protocol_sha256"] = frame_id
+    path = tmp_path / "labels.xyz"
+    write_extxyz(path, [labeled])
+    receipt = {"origin": "dft", "backend": "vasp", "input_structure_ids": ids, "labels_sha256": file_sha256(path)}
+    if receipt_id:
+        receipt["dft_protocol_sha256"] = receipt_id
+    artifacts = {"labeled": path, "label_provenance": atomic_write_json(tmp_path / "receipt.json", receipt)}
+    if accepted:
+        assert list(dft_receipt(artifacts, backend="vasp", protocol="expected")) == ids
+        if receipt_id == "expected":
+            receipt["project_dft_protocol_sha256"] = "frozen-project"
+            atomic_write_json(artifacts["label_provenance"], receipt)
+            assert list(dft_receipt(artifacts, backend="vasp", protocol="frozen-project")) == ids
+    else:
+        with pytest.raises(WorkflowIterationError):
+            dft_receipt(artifacts, backend="vasp", protocol="expected")
+
+
 def test_inconsistent_batch_provenance_preserves_previous_labels(tmp_path):
     frames = [Atoms("Fe", positions=[[x, 0, 0]], cell=[4, 4, 4], pbc=True) for x in (0, 1)]
     source = tmp_path / "selected-input.xyz"
@@ -80,7 +107,9 @@ def test_cached_label_damage_keeps_valid_siblings(tmp_path, monkeypatch, damage)
         bind_labeled_frames_to_inputs(inputs, labels)
         write_extxyz(request.output_file, labels)
         calls.extend(frame.info["scenario_attempt_id"] for frame in inputs)
-        return LabelResult(backend, request.output_file, tuple(labels), {"backend": backend, "origin": "dft"})
+        return LabelResult(backend, request.output_file, tuple(labels), {
+            "backend": backend, "origin": "dft", "dft_protocol_sha256": request.settings["dft_protocol_sha256"],
+        })
 
     stage = LabelStage({"backend": "vasp", "structures_per_job": 1}, tmp_path, False, label)
     assert stage.run(context).metrics["labeled_count"] == 2

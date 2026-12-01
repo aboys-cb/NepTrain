@@ -5,10 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 
 _READ_BLOCK_SIZE = 1024 * 1024
+
+
+def is_regular_file(path: Path) -> bool:
+    """Check for a regular file, propagating storage errors during verification."""
+    try:
+        return S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def file_sha256(path: str | Path) -> str:
@@ -33,4 +42,4 @@ def canonical_sha256(value: Any) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-__all__ = ["canonical_sha256", "file_sha256"]
+__all__ = ["canonical_sha256", "file_sha256", "is_regular_file"]

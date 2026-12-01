@@ -1971,6 +1971,24 @@ def test_training_status_reads_latest_complete_finite_loss_row(tmp_path):
     assert progress["updated_at"]
 
 
+def test_live_gpumd_progress_uses_current_attempt_only(tmp_path):
+    from NepTrain.core.workflow import _training_progress
+
+    bundle = tmp_path / "task"
+    output = bundle / ".output-building-1"
+    _write(output / "loss.out", "100 0.01\n")
+    previous = output / "gpumd-attempt-0002"
+    _write(previous / "loss.out", "80 0.1\n")
+    active = output / "gpumd-attempt-0003"
+    active.mkdir()
+    previous.touch()
+    state = {"current": {"stage": "train", "bundle": str(bundle)}}
+    config = {"training": {"backend": "gpumd"}}
+    assert _training_progress(state, config) is None
+    _write(active / "loss.out", "20 0.2\n")
+    assert _training_progress(state, config)["step"] == 20
+
+
 def test_status_shows_plot_paths_and_explains_missing_plot_without_json(
     capsys, tmp_path
 ):

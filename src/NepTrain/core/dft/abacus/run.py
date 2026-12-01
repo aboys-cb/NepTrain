@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from ase import Atoms
+from .. import DEFAULT_INPUTS
 from ...xyz import write_extxyz
 from rich.progress import track
 
@@ -30,7 +31,7 @@ def calculate_abacus(atoms: Atoms, args, *, case_index: int = 1):
     if args.incar is not None and os.path.exists(args.incar):
         input_dict = read_input_file(args.incar)
     else:
-        input_dict = read_input_file(Path(__file__).with_name("INPUT"))
+        input_dict = read_input_file(DEFAULT_INPUTS["abacus"])
     command = os.environ.get(
         "NEPTRAIN_ABACUS_COMMAND",
         f"mpirun -n {args.n_cpu} abacus",

@@ -13,8 +13,8 @@ import tempfile
 from typing import Any, TYPE_CHECKING
 
 from .config import ConfigError, load_config, save_config
-from .content_addressing import file_sha256
-from .persistence import atomic_write_json
+from .content_addressing import file_sha256, is_regular_file
+from .persistence import atomic_write_json, staged_output
 from .sampling_route import normalized_progression
 from .workflow_transaction import stopped_workflow_lock as stopped_workflow_lock, workflow_lock
 from .workflow_workspace import WorkflowConfigError, WorkflowError, WorkflowWorkspace
@@ -58,6 +58,20 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _save_snapshot(path: Path, data: bytes, expected: str, *, preview: bool, damaged: str) -> None:
+    """Verify an existing baseline or publish a complete, private copy."""
+    if is_regular_file(path):
+        if _sha(path.read_bytes()) != expected:
+            raise WorkflowConfigError(f"{damaged}: {path}")
+    elif not preview:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with staged_output(path) as pending:
+            pending.write_bytes(data)
+            pending.chmod(0o600)
+            if file_sha256(pending) != expected:
+                raise WorkflowConfigError(f"{damaged}: {path}")
+
+
 def snapshot_config(record: Mapping[str, Any], *, recover_existing: bool = False, preview: bool = False) -> dict[str, Any]:
     """Keep a hash-verified baseline without changing the editable project file."""
     path = Path(record["path"])
@@ -69,14 +83,7 @@ def snapshot_config(record: Mapping[str, Any], *, recover_existing: bool = False
         if source == snapshot:
             raise WorkflowConfigError(f"Configuration baseline is damaged: {snapshot}")
         raise WorkflowConfigError("Project changed while saving its configuration baseline; retry.")
-    if not snapshot.exists() and not preview:
-        snapshot.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # The caller holds the manifest lock, or is preparing a new workflow.
-        with snapshot.open("xb") as stream:
-            snapshot.chmod(0o600)
-            stream.write(data)
-    if snapshot.exists() and _sha(snapshot.read_bytes()) != record["sha256"]:
-        raise WorkflowConfigError(f"Configuration baseline is damaged: {snapshot}")
+    _save_snapshot(snapshot, data, record["sha256"], preview=preview, damaged="Configuration baseline is damaged")
     return {**record, "snapshot": str(relative)}
 
 
@@ -565,13 +572,7 @@ def snapshot_setup_records(root: Path, records: list[dict[str, Any]], *, preview
             raise WorkflowConfigError("Launch script changed while saving its version; retry.")
         relative = Path(".neptrain/launch-inputs") / f"{record['sha256']}.sh"
         snapshot = root / relative
-        if not snapshot.exists() and not preview:
-            snapshot.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with snapshot.open("xb") as stream:
-                snapshot.chmod(0o600)
-                stream.write(data)
-        if snapshot.exists() and _sha(snapshot.read_bytes()) != record["sha256"]:
-            raise WorkflowConfigError(f"Saved launch script is damaged: {snapshot}")
+        _save_snapshot(snapshot, data, record["sha256"], preview=preview, damaged="Saved launch script is damaged")
         result.append({**record, "snapshot": str(relative)})
     return result
 

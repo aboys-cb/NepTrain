@@ -10,10 +10,12 @@ from NepTrain.core.candidate_pool import write_candidate_pool
 from NepTrain.core.content_addressing import canonical_sha256
 from NepTrain.core.iteration import GenerationPlan, StageContext
 from NepTrain.core.labeling import LabelResult
-from NepTrain.core.scientific_data import structure_id
+from NepTrain.core.scientific_data import dft_protocol_ids, structure_id
 from NepTrain.core.trajectory_coverage import TrajectoryCoverage, build_coverage
 from NepTrain.core.workflow_iteration import WorkflowIterationAdapter, WorkflowRuntime
 from NepTrain.core.xyz import read_atoms, write_extxyz
+
+VASP_PROTOCOL = dft_protocol_ids({"backend": "vasp"}, ".")[1]
 
 
 def frame(x, owner, step=0, phase="bcc"):
@@ -37,6 +39,7 @@ def labeled(a):
         virial=np.zeros((3, 3)),
         neptrain_label_origin="dft",
         neptrain_label_backend="vasp",
+        neptrain_dft_protocol_sha256=VASP_PROTOCOL,
         neptrain_input_structure_id=structure_id(a),
     )
     return a
@@ -59,7 +62,7 @@ def baseline(path, atoms, references):
         model="m",
         threshold=1.0,
         backend="vasp",
-        protocol="settings",
+        protocol=VASP_PROTOCOL,
     )
     return TrajectoryCoverage(path, model="m")
 
@@ -84,12 +87,13 @@ def test_condition_max_failure_partial_and_aliases(tmp_path):
 
 def test_teacher_wrong_protocol_and_physical_branches(tmp_path):
     a = frame(0, "A")
-    teacher, old, unconverged = labeled(a), labeled(a), labeled(a)
+    teacher, old, unknown, unconverged = labeled(a), labeled(a), labeled(a), labeled(a)
     unconverged.info.update(deltaspin_tolerance=1e-6, deltaspin_max_error=1e-3)
     teacher.info["neptrain_label_origin"] = "model"
     old.info["neptrain_dft_protocol_sha256"] = "other"
+    del unknown.info["neptrain_dft_protocol_sha256"]
     state = baseline(
-        tmp_path / "features.npz", [a, frame(0.1, "B", phase="fcc")], [teacher, old, unconverged]
+        tmp_path / "features.npz", [a, frame(0.1, "B", phase="fcc")], [teacher, old, unknown, unconverged]
     )
     assert np.isinf(state.distance).all()
     state.credit({structure_id(a): "A"})
@@ -159,6 +163,8 @@ def test_direct_selection_plans_extras_before_dft(tmp_path, regular_fails):
 
     def fake_label(request, backend):
         frames = tuple(labeled(a) for a in read_atoms(request.source, index=":"))
+        for f in frames:
+            f.info["neptrain_dft_protocol_sha256"] = request.settings["dft_protocol_sha256"]
         if regular_fails and structure_id(frames[0]) == regular_id:
             raise RuntimeError("DFT electronic convergence failed")
         write_extxyz(request.output_file, frames)
@@ -262,7 +268,7 @@ def test_directed_strain_and_reversals_do_not_share_nearby_labels(tmp_path):
         model="m",
         threshold=1.0,
         backend="vasp",
-        protocol="p",
+        protocol=VASP_PROTOCOL,
     )
     state = TrajectoryCoverage(tmp_path / "path.npz", model="m")
     assert state.exact.tolist() == [
@@ -288,7 +294,7 @@ def test_exact_only_cache_needs_no_descriptor_and_spends_nothing(tmp_path):
         model="m",
         threshold=0.0,
         backend="vasp",
-        protocol="p",
+        protocol=VASP_PROTOCOL,
     )
     state = TrajectoryCoverage(path, model="m")
     assert state.summary(state.attempts["A"])["covered"]

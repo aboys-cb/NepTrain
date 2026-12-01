@@ -9,6 +9,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from ase import Atoms
+from ase.stress import voigt_6_to_full_3x3_stress
 
 from .iteration import WorkflowIterationError
 from .scientific_data import reference_forces
@@ -224,6 +225,27 @@ def _force_components(
     return np.concatenate(rows)
 
 
+def _virial_tensors(blocks, count: int, name: str) -> np.ndarray:
+    """Return one row-major tensor per frame, expanding ASE Voigt vectors."""
+    if count == 1 and np.shape(blocks) in ((6,), (9,), (3, 3)):
+        blocks = (blocks,)
+    if np.isscalar(blocks) or getattr(blocks, "ndim", None) == 0:
+        raise WorkflowIterationError(f"{name} has shape (); expected a tensor per frame")
+    if len(blocks) != count:
+        raise WorkflowIterationError(f"{name} has shape with {len(blocks)} frames; expected {count}")
+    rows = []
+    for index, block in enumerate(blocks):
+        values = np.asarray(block, dtype=float)
+        if values.shape == (6,):
+            values = voigt_6_to_full_3x3_stress(values)
+        elif values.shape not in ((9,), (3, 3)):
+            raise WorkflowIterationError(
+                f"{name} has shape {values.shape} in frame {index}; expected six or nine components"
+            )
+        rows.append(values.reshape(9))
+    return np.asarray(rows)
+
+
 def compare_predictions(
     frames: Sequence[Atoms],
     energy: np.ndarray,
@@ -244,8 +266,9 @@ def compare_predictions(
         One (n_atoms, 3) force array in eV/Å per frame. A flat vector of
         three consecutive components per atom is also accepted per frame.
     virial_per_atom : array_like
-        One mean virial per frame in eV/atom, with six components or nine
-        row-major components (flat or 3 by 3), in reference order.
+        One mean virial per frame in eV/atom. Six components use ASE Voigt
+        order (xx, yy, zz, yz, xz, xy). Nine use row-major order, flat or
+        3 by 3. RMSE compares all nine tensor entries in either case.
     magnetic_forces : sequence of ndarray, optional
         One (n_atoms, 3) array in eV/μB per frame for a spin model.
 
@@ -277,23 +300,12 @@ def compare_predictions(
         frames, [reference_forces(frame) for frame in frames], "reference force"
     )
     predicted_force = _force_components(frames, forces, "predicted force")
-    reference_virial = np.asarray(
-        [frame.info["virial"] for frame in frames]
+    reference_virial = _virial_tensors(
+        [frame.info["virial"] for frame in frames], len(frames), "reference virial"
+    ) / atom_counts[:, None]
+    predicted_virial = _virial_tensors(
+        virial_per_atom, len(frames), "predicted virial"
     )
-    reference_virial = reference_virial / atom_counts.reshape(
-        (-1,) + (1,) * (reference_virial.ndim - 1)
-    )
-    predicted_virial = np.asarray(virial_per_atom)
-    if len(frames) == 1 and predicted_virial.shape in ((6,), (9,), (3, 3)):
-        predicted_virial = predicted_virial[np.newaxis]
-    if (
-        predicted_virial.shape[:1] != (len(frames),)
-        or predicted_virial.shape[1:] not in ((6,), (9,), (3, 3))
-    ):
-        raise WorkflowIterationError(
-            f"predicted virial has shape {predicted_virial.shape}; "
-            "expected a six-component or full tensor virial per frame"
-        )
     values = {
         "energy": (reference_energy, predicted_energy, "eV/atom"),
         "force": (reference_force, predicted_force, "eV/Å"),

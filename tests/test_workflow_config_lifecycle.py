@@ -1,6 +1,7 @@
 import fcntl
 import hashlib
 import json
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -20,6 +21,40 @@ POLICY = {
     "production_min_coverage": 0.5,
     "production_min_successful_replicas": 1,
 }
+
+
+@pytest.mark.parametrize("kind", ["config", "setup"])
+def test_interrupted_snapshot_can_retry_without_publishing_partial_content(tmp_path, monkeypatch, kind):
+    from NepTrain.core.workflow_config import WorkflowConfigError, snapshot_config, snapshot_setup_records
+
+    data = b"private launch configuration\n"
+    source = tmp_path / ("project.yaml" if kind == "config" else "setup.sh")
+    source.write_bytes(data)
+    record = {"path": str(source), "sha256": hashlib.sha256(data).hexdigest(), "role": "execution_setup_label"}
+
+    def snapshot(preview=False):
+        if kind == "config":
+            return snapshot_config(record, preview=preview)
+        return snapshot_setup_records(tmp_path, [record], preview=preview)[0]
+
+    destination = tmp_path / snapshot(preview=True)["snapshot"]
+    write = Path.write_bytes
+
+    def interrupt(path, content):
+        write(path, content[:3])
+        raise OSError("interrupted snapshot")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(Path, "write_bytes", interrupt)
+        with pytest.raises(OSError, match="interrupted snapshot"):
+            snapshot()
+    assert not destination.exists()
+    snapshot()
+    assert destination.read_bytes() == data
+    assert destination.stat().st_mode & 0o777 == 0o600
+    destination.write_bytes(b"corrupt")
+    with pytest.raises(WorkflowConfigError, match="damaged"):
+        snapshot()
 
 
 def prepared(tmp_path, *, convergence=False):

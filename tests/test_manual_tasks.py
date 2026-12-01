@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import hashlib
@@ -304,11 +305,11 @@ def test_slurm_manual_dft_uses_one_throttled_job_array(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(args, 0, stdout="701234\n", stderr="")
 
     monkeypatch.setattr("NepTrain.core.manual.subprocess.run", fake_run)
+    monkeypatch.setattr(ExecutionTransport, "slurm_submission_receipt", lambda *args: "JOB 701234")
     status = submit_operation(operation)
 
     assert status["state"] == "submitted"
     assert status["job_id"] == "701234"
-    assert calls[0][0] == ["sbatch", "--parsable", "job.sbatch"]
     script = (operation.root / "job.sbatch").read_text(encoding="utf-8")
     assert "#SBATCH --array=0,1,2%2" in script
     assert "#SBATCH --cpus-per-task=4" in script
@@ -348,6 +349,7 @@ def test_slurm_manual_dft_materializes_one_hundred_ordered_shards_with_limit(
         raise AssertionError(args)
 
     monkeypatch.setattr("NepTrain.core.manual.subprocess.run", fake_run)
+    monkeypatch.setattr(ExecutionTransport, "slurm_submission_receipt", lambda *args: "JOB 701234")
     status = submit_operation(operation)
 
     descriptor = json.loads(operation.descriptor.read_text(encoding="utf-8"))
@@ -730,13 +732,16 @@ def test_remote_manual_dft_uses_shared_execution_transport(
     copies = []
 
     class FakeTransport:
+        slurm_submission_receipt = ExecutionTransport.slurm_submission_receipt
+
         def __init__(self, selected_target):
             assert selected_target == target
+            self.target = selected_target
 
         def run_script(self, script, *arguments, **kwargs):
             scripts.append((script, arguments, kwargs))
             if "sbatch --parsable" in script:
-                stdout = "701234\n"
+                stdout = "JOB 701234\n"
             elif arguments and arguments[0] == "squeue":
                 stdout = "PENDING\n"
             else:
@@ -767,10 +772,7 @@ def test_remote_manual_dft_uses_shared_execution_transport(
         ":/remote/work/manual/.incoming/" in destination
         for _, destination, _ in copies
     )
-    assert any(
-        destination.endswith("/job.sbatch")
-        for _, destination, _ in copies
-    )
+    assert any("manual-worker" in script and "sbatch --parsable" in script for script, _, _ in scripts)
     progress = capsys.readouterr().err
     assert "uploading" in progress
     assert "submitted Slurm job 701234" in progress
@@ -1028,6 +1030,7 @@ def test_slurm_manual_md_expands_structure_temperature_matrix(
 
     monkeypatch.setattr("NepTrain.core.manual.subprocess.run", fake_run)
 
+    monkeypatch.setattr(ExecutionTransport, "slurm_submission_receipt", lambda *args: "JOB 701234")
     status = submit_operation(operation)
 
     assert status["total"] == 6
@@ -1259,6 +1262,93 @@ def test_manual_dft_rejects_a_hash_consistent_but_duplicated_result(
     assert status["errors"][0]["index"] == 0
     assert "missing, duplicate, or reordered" in status["errors"][0]["error"]
     assert not (tmp_path / "labeled.xyz").exists()
+
+
+@pytest.mark.parametrize("action", ["retry", "worker", "status"])
+@pytest.mark.parametrize("unavailable", ["execution.json", "labeled.xyz"])
+def test_unreadable_completed_shard_is_preserved(tmp_path, monkeypatch, action, unavailable):
+    operation = prepare_labeling(
+        _structures(tmp_path / "input.xyz", count=2), backend="toy",
+        output=tmp_path / "out.xyz", workdir=tmp_path / "run",
+        target=ExecutionTarget("dft", "slurm", partition="cpu"), structures_per_job=1,
+    )
+    assert run_manual_worker(operation.root, 0) == 0
+    job = operation.jobs_root / "000000"
+    original = (job / "execution.json").read_bytes()
+    descriptor = json.loads(operation.descriptor.read_text())
+    descriptor.update(state="submitted", job_id="101")
+    operation.descriptor.write_text(json.dumps(descriptor))
+    monkeypatch.setattr(manual_module, "_slurm_job_state", lambda *_: ("FAILED", None))
+    target = job / unavailable
+    read = Path.open
+    fail_reads = action != "retry"
+
+    def unavailable_file(path, *args, **kwargs):
+        if path == target and fail_reads:
+            raise OSError(errno.EIO, "fixture I/O failure")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "open", unavailable_file)
+        if action == "retry":
+            refresh = manual_module._refresh_operation
+
+            def refresh_before_fault(operation):
+                nonlocal fail_reads
+                status = refresh(operation)
+                fail_reads = True
+                return status
+
+            failure.setattr(manual_module, "_refresh_operation", refresh_before_fault)
+        with pytest.raises(OSError, match="fixture I/O failure"):
+            if action == "worker":
+                run_manual_worker(operation.root, 0)
+            elif action == "retry":
+                retry_failed(operation)
+            else:
+                refresh_operation(operation)
+    assert (job / "execution.json").read_bytes() == original
+    assert (job / "labeled.xyz").is_file()
+    assert not list(operation.jobs_root.glob("*/attempts"))
+    assert not (operation.root / "retry.sbatch").exists()
+    assert refresh_operation(operation)["completed"] == 1
+
+
+@pytest.mark.parametrize("parent", ["calculation", "logs"])
+def test_parent_directory_name_cannot_hide_manual_inputs(tmp_path, parent):
+    operation = prepare_labeling(
+        _structures(tmp_path / "input.xyz"), backend="toy", output=tmp_path / "out.xyz",
+        workdir=tmp_path / parent / "run", target=ExecutionTarget("local", "process"),
+    )
+    descriptor = json.loads(operation.descriptor.read_text())
+    covered = {file["path"] for file in descriptor["files"]}
+    for job in descriptor["jobs"]:
+        assert job["request"] in covered
+        request = json.loads((operation.root / job["request"]).read_text())
+        assert request["source"] in covered
+    assert load_operation(operation.root) == operation
+    (operation.root / request["source"]).write_text("changed")
+    with pytest.raises(ManualTaskError, match="input drifted"):
+        load_operation(operation.root)
+
+
+@pytest.mark.parametrize("omit", ["all", "input.xyz", "checksum_only"])
+def test_old_incomplete_manual_manifest_cannot_verify_itself(tmp_path, omit):
+    operation = prepare_labeling(
+        _structures(tmp_path / "input.xyz"), backend="toy", output=tmp_path / "out.xyz",
+        workdir=tmp_path / "run", target=ExecutionTarget("local", "process"),
+    )
+    descriptor = json.loads(operation.descriptor.read_text())
+    remaining = [row for row in descriptor["files"] if omit != "all" and not row["path"].endswith("input.xyz")]
+    if omit != "checksum_only":
+        descriptor["files"] = remaining
+    manifest = operation.root / descriptor["input_manifest"]["path"]
+    manifest.write_text("".join(f"{row['sha256']}  {row['path']}\n" for row in remaining))
+    descriptor["input_manifest"]["sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    descriptor["spec_sha256"] = canonical_sha256(_manual_spec(descriptor))
+    operation.descriptor.write_text(json.dumps(descriptor))
+    with pytest.raises(ManualTaskError, match="manifest omits|checksum manifest drifted"):
+        load_operation(operation.root)
 
 
 def test_manual_complete_result_is_audited_and_rebuilt_from_valid_jobs(
@@ -1505,6 +1595,63 @@ def test_local_manual_operation_keeps_a_verified_setup_copy(tmp_path):
         load_operation(saved.root)
 
 
+def test_local_target_runs_configured_command_with_frozen_setup_and_environment(tmp_path, monkeypatch):
+    setup = tmp_path / "setup file.sh"
+    setup.write_text("export NEPTRAIN_TEST_SETUP=ready NEPTRAIN_TEST_TARGET=from_setup\n")
+    wrapper = tmp_path / "check worker.sh"
+    value = "value with a quote ' and $dollar"
+    wrapper.write_text(
+        "set -eu\n"
+        'test "$NEPTRAIN_TEST_SETUP" = ready\n'
+        f'test "$NEPTRAIN_TEST_TARGET" = {shlex.quote(value)}\n'
+        'test "$1" = manual-worker\n'
+        f'exec {shlex.quote(sys.executable)} -m NepTrain.cli.cli "$@"\n'
+    )
+    monkeypatch.delenv("NEPTRAIN_TEST_SETUP", raising=False)
+    monkeypatch.delenv("NEPTRAIN_TEST_TARGET", raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
+    operation = prepare_labeling(
+        _structures(tmp_path / "input.xyz", count=1), backend="toy",
+        output=tmp_path / "labeled.xyz", workdir=tmp_path / "run space",
+        target=ExecutionTarget(
+            "local", "process", setup_script=str(setup),
+            command=shlex.join(["bash", str(wrapper)]), environment={"NEPTRAIN_TEST_TARGET": value},
+        ),
+    )
+    setup.write_text("exit 99\n")
+    assert submit_operation(operation)["state"] == "complete"
+    assert "NEPTRAIN_TEST_SETUP" not in os.environ and "NEPTRAIN_TEST_TARGET" not in os.environ
+
+
+def test_local_target_reports_setup_failure_before_worker_starts(tmp_path):
+    setup = tmp_path / "setup.sh"
+    setup.write_text("exit 39\n")
+    operation = prepare_labeling(
+        _structures(tmp_path / "input.xyz", count=1), backend="toy",
+        output=tmp_path / "labels.xyz", workdir=tmp_path / "run",
+        target=ExecutionTarget("local", "process", setup_script=str(setup)),
+    )
+    with pytest.raises(ManualTaskError, match="local worker 0 exited with code 39"):
+        submit_operation(operation)
+    status = refresh_operation(operation)
+    assert status["state"] == "failed"
+    assert "code 39" in status["errors"][0]["error"]
+
+
+def test_default_local_command_uses_neptrain_on_target_path(tmp_path, monkeypatch):
+    executable = tmp_path / "neptrain"
+    executable.write_text("#!/bin/sh\nexit 43\n")
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    operation = prepare_labeling(
+        _structures(tmp_path / "input.xyz", count=1), backend="toy",
+        output=tmp_path / "labels.xyz", workdir=tmp_path / "run",
+        target=ExecutionTarget("local", "process"),
+    )
+    with pytest.raises(ManualTaskError, match="local worker 0 exited with code 43"):
+        submit_operation(operation)
+
+
 @pytest.mark.parametrize("replacement_size", [1, 2])
 def test_old_status_preserves_replacement_and_only_latest_run_repairs(tmp_path, replacement_size):
     output = tmp_path / "labels.xyz"
@@ -1589,7 +1736,7 @@ def test_manual_retry_leaves_live_or_unknown_shards_intact(tmp_path, monkeypatch
     calculation = op.jobs_root / "000001" / "calculation"
     calculation.mkdir()
     monkeypatch.setattr(manual_module, "_slurm_job_state", lambda *args: (state, None))
-    monkeypatch.setattr(manual_module, "_submit_slurm_script", lambda *args: pytest.fail("resubmission"))
+    monkeypatch.setattr(ExecutionTransport, "slurm_submission_receipt", lambda *args: pytest.fail("resubmission"))
     with pytest.raises(ManualTaskError, match="confirmed terminal"):
         retry_failed(op)
     assert calculation.is_dir()
@@ -1671,3 +1818,64 @@ def test_manual_retry_recovers_lost_reply_without_resubmitting(tmp_path, monkeyp
     with pytest.raises(ManualTaskError, match="confirmed terminal"):
         retry_failed(op)
     assert calls.read_text().splitlines() == ["submit"]
+
+
+@pytest.mark.parametrize("interruption", ["lost_reply", "before_submission", "rejected"])
+def test_manual_first_submission_recovers_its_receipt(tmp_path, monkeypatch, interruption):
+    op = prepare_labeling(
+        _structures(tmp_path / "input.xyz"), backend="toy", output=tmp_path / "out.xyz",
+        workdir=tmp_path / "run", target=ExecutionTarget("dft", "slurm", partition="cpu"),
+    )
+    calls = tmp_path / "sbatch-calls"
+    sbatch = tmp_path / "sbatch"
+    shell = f'#!/bin/sh\necho submit >> "{calls}"\n'
+    sbatch.write_text(shell + ('echo "invalid partition" >&2; exit 1\n' if interruption == "rejected" else "echo 900\n"))
+    sbatch.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    monkeypatch.setattr(manual_module, "_slurm_job_state", lambda *args: ("PENDING", None))
+    transact = ExecutionTransport.slurm_submission_receipt
+    def interrupt(transport, journal, name, mode, script):
+        if mode == "submit" and interruption == "before_submission":
+            raise ExecutionError("lost connection")
+        receipt = transact(transport, journal, name, mode, script)
+        if mode == "submit" and interruption == "lost_reply":
+            raise ExecutionError("lost reply")
+        return receipt
+    from NepTrain.core.execution import ExecutionError
+    monkeypatch.setattr(ExecutionTransport, "slurm_submission_receipt", interrupt)
+    with pytest.raises((ExecutionError, ManualTaskError)):
+        submit_operation(op)
+    monkeypatch.setattr(ExecutionTransport, "slurm_submission_receipt", transact)
+    status = refresh_operation(op)
+    if interruption == "before_submission":
+        assert status["state"] == "submitting"
+        assert cancel_operation(op)["state"] == "cancelled"
+        assert not calls.exists()
+        status = retry_failed(op)
+    elif interruption == "rejected":
+        assert status["state"] == "failed" and "invalid partition" in status["reason"]
+        sbatch.write_text(shell + "echo 900\n")
+        status = retry_failed(op)
+    assert status["job_id"] == submit_operation(op)["job_id"] == "900"
+    assert calls.read_text().splitlines() == ["submit"] * (2 if interruption == "rejected" else 1)
+
+
+def test_cancel_pending_retry_does_not_cancel_the_previous_job(tmp_path, monkeypatch):
+    op = prepare_labeling(
+        _structures(tmp_path / "input.xyz"), backend="toy", output=tmp_path / "out.xyz",
+        workdir=tmp_path / "run", target=ExecutionTarget("dft", "slurm", partition="cpu"),
+    )
+    old = json.loads(op.descriptor.read_text())
+    old.update(state="failed", job_id="701", terminal_scheduler_state="FAILED",
+               pending_retry={"name": "nt-pending", "indices": [0], "script_sha256": "unused"})
+    op.descriptor.write_text(json.dumps(old))
+    modes = []
+    def receipt(transport, journal, name, mode, script):
+        modes.append(mode)
+        return "CLOSED" if mode == "close" else "UNSTARTED"
+    monkeypatch.setattr(ExecutionTransport, "slurm_submission_receipt", receipt)
+    monkeypatch.setattr(manual_module, "_run_on_target", lambda *_: pytest.fail("called previous job"))
+    assert refresh_operation(op)["job_id"] is None
+    assert cancel_operation(op)["state"] == "cancelled"
+    assert modes == ["recover", "recover", "close"]

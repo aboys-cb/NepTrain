@@ -8,6 +8,7 @@ from pathlib import Path
 from ase import Atoms
 from rich.progress import track
 
+from .. import DEFAULT_INPUTS
 from ...structures import read_structures
 from ...spin import apply_constraint_elements, write_spin_extxyz
 from .native import NativeVaspRequest, run_native_vasp
@@ -30,7 +31,7 @@ def calculate_vasp(atoms: Atoms, args, *, case_index: int = 1):
     input_file = (
         Path(args.incar)
         if args.incar is not None
-        else Path(__file__).with_name("INCAR")
+        else DEFAULT_INPUTS["vasp"]
     )
     command = os.environ.get("NEPTRAIN_VASP_COMMAND")
     if command is None:

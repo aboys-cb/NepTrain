@@ -15,6 +15,7 @@ import numpy as np
 from ase import Atoms
 
 from .content_addressing import canonical_sha256, file_sha256
+from .dft import DEFAULT_INPUTS
 from .spin import MFORCE_KEY, SPIN_KEY, SpinDataError, validate_spin_structure
 
 
@@ -102,7 +103,30 @@ def structure_id(atoms: Atoms) -> str:
 
 
 def dft_protocol_id(options, base_dir):
-    """Bind labelled references to the project's DFT inputs, potentials and constraints."""
+    """Return the historical project fingerprint used by existing selections."""
+    return dft_protocol_ids(options, base_dir)[0]
+
+
+def dft_protocol_ids(options, base_dir):
+    """Return the persisted workflow identity and the equivalent adapter identity.
+
+    Existing workflows bind receipts to the exact project settings. Independent
+    label requests only see resolved defaults and the expanded k-point triplet.
+    Both bind explicit input and manifest contents. The adapter fingerprint
+    also binds the packaged template when the project omits an input path.
+
+    Parameters
+    ----------
+    options : mapping
+        Backend, k-point settings, constraints and input/manifest paths.
+    base_dir : path-like
+        Directory against which project input paths are resolved.
+
+    Returns
+    -------
+    tuple of str
+        Project and resolved adapter SHA-256 digests, respectively.
+    """
     identity = {
         k: options.get(k)
         for k in (
@@ -120,16 +144,45 @@ def dft_protocol_id(options, base_dir):
         if value := options.get(key):
             path = Path(base_dir) / value
             identity[key] = file_sha256(path)
-    return canonical_sha256(identity)
+    project_id = canonical_sha256(identity)
+    if "input_path" not in identity and options.get("backend") in DEFAULT_INPUTS:
+        identity["input_path"] = file_sha256(DEFAULT_INPUTS[options["backend"]])
+    mode = options.get("kpoint_mode", "auto")
+    grid = options.get("ka")
+    if grid is None and mode == "kpoints":
+        grid = options.get("kpoints")
+    if grid is None:
+        grid = (1, 1, 1)
+    if isinstance(grid, (int, float, str)):
+        grid = [grid]
+    grid = [int(value) for value in grid]
+    if len(grid) == 1:
+        grid *= 3
+    spacing = options.get("kspacing")
+    identity.update(
+        kpoint_mode=mode, kpoints=None, ka=grid,
+        kspacing=float(spacing) if spacing is not None else None,
+        gamma_centered=bool(options.get("gamma_centered", False)),
+    )
+    return project_id, canonical_sha256(identity)
 
 
 def compatible_dft_reference(frame, backend, protocol, *, receipt=None):
+    """Check a frame against an expected protocol or equivalent fingerprints.
+
+    A receipt bound to the same label bytes may supply missing provenance.
+    Missing fingerprints alone do not establish compatibility.
+    """
     info = frame.info
     receipt = receipt or {}
+    receipt_protocol = receipt.get("dft_protocol_sha256")
+    label_protocol = info.get("neptrain_dft_protocol_sha256", receipt_protocol)
+    protocols = (protocol,) if isinstance(protocol, str) else (protocol or ())
     if (
         info.get("neptrain_label_origin", receipt.get("origin")) != "dft"
         or info.get("neptrain_label_backend", receipt.get("backend")) != backend
-        or info.get("neptrain_dft_protocol_sha256", protocol) != protocol
+        or not label_protocol or label_protocol not in protocols
+        or (receipt_protocol is not None and receipt_protocol != label_protocol)
     ):
         return False
     if "deltaspin_max_error" in info and "deltaspin_tolerance" in info:

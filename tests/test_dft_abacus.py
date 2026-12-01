@@ -284,6 +284,13 @@ def test_native_abacus_spin_roundtrip_writes_deltaspin_and_replaces_mforce(
     assert frame.info["spin_constraint_rms_uB"] == pytest.approx(0.0)
     assert frame.info["dft_electronic_mode"] == "constrained_vector_spin_force"
     reread = read_atoms(result.output_file)
+    from NepTrain.core.scientific_data import dft_protocol_ids
+
+    _, protocol = dft_protocol_ids({
+        "backend": "abacus", "input_path": input_path, "gamma_centered": True,
+        "kpoint_mode": "kpoints", "kpoints": 1, "resource_manifest_path": resources / "abacus-resources.json",
+    }, tmp_path)
+    assert reread.info["neptrain_dft_protocol_sha256"] == result.provenance["dft_protocol_sha256"] == protocol
     np.testing.assert_allclose(reread.arrays["spin"], spin)
     np.testing.assert_allclose(reread.arrays["mforce"], frame.arrays["mforce"])
     expected_virial = np.array([

@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -16,7 +17,7 @@ from typing import Any, Mapping, Sequence
 from NepTrain import NepTrainError
 from .xyz import write_extxyz
 from .structures import StructureReadError, read_structures
-from .content_addressing import canonical_sha256, file_sha256
+from .content_addressing import canonical_sha256, file_sha256, is_regular_file
 from .execution_protocol import ExecutionTarget
 from .persistence import atomic_write_json
 from .config import DEFAULT_MAX_CONCURRENT, DEFAULT_STRUCTURES_PER_LABEL_JOB
@@ -56,7 +57,7 @@ def _progress(message: str) -> None:
 def _read_json(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError, ValueError) as error:
         raise ManualTaskError(
             f"cannot read task metadata {path}: {error}"
         ) from error
@@ -94,6 +95,10 @@ def _locked_file(path: Path):
         yield handle
 
 
+def _checksum_manifest(records: Sequence[Mapping[str, Any]]) -> bytes:
+    return "".join(f"{record['sha256']}  {record['path']}\n" for record in records).encode("utf-8")
+
+
 def _verify_operation_bundle(root: Path) -> dict[str, Any]:
     descriptor = _read_json(root / "operation.json")
     protocol = descriptor.get("protocol")
@@ -113,22 +118,47 @@ def _verify_operation_bundle(root: Path) -> dict[str, Any]:
         raise ManualTaskError(
             "manual run uses an unsupported structure identity version"
         )
-    for record in descriptor.get("files", []):
+    records = descriptor.get("files", [])
+    covered = set()
+    for record in records:
         relative = Path(str(record.get("path", "")))
         if relative.is_absolute() or ".." in relative.parts:
             raise ManualTaskError("manual input manifest escapes the run directory")
         path = root / relative
         if (
-            not path.is_file()
+            not is_regular_file(path)
             or path.stat().st_size != int(record.get("size", -1))
             or file_sha256(path) != record.get("sha256")
         ):
             raise ManualTaskError(f"manual task input drifted: {path}")
+        covered.add(relative)
+    input_keys = {
+        "train": ("train_file", "config_file", "test_file", "restart_file"),
+        "label": ("source", "input_file", "resource_manifest", "model_file"),
+        "md": ("source", "model_file", "template_path"),
+    }
+    if descriptor.get("kind") not in input_keys or not descriptor.get("jobs"):
+        raise ManualTaskError("manual task requires a supported operation and at least one job")
+    required = set()
+    setup = descriptor.get("target", {}).get("setup_script")
+    if setup and Path(setup) in {Path("inputs/setup.sh"), root / "inputs/setup.sh"}:
+        required.add(Path("inputs/setup.sh"))
+    for job in descriptor["jobs"]:
+        request_path = Path(job["request"])
+        if request_path not in covered:
+            raise ManualTaskError(f"manual input manifest omits {request_path}; prepare a new run")
+        request = _read_json(root / request_path)
+        required.update(Path(request[key]) for key in input_keys[descriptor["kind"]] if request.get(key))
+    if missing := required - covered:
+        raise ManualTaskError(f"manual input manifest omits {min(missing)}; prepare a new run")
     input_manifest = descriptor.get("input_manifest", {})
-    manifest_path = root / str(input_manifest.get("path", ""))
+    manifest_path = root / "input-manifest.sha256"
+    manifest = _checksum_manifest(records)
     if (
-        not manifest_path.is_file()
-        or file_sha256(manifest_path) != input_manifest.get("sha256")
+        input_manifest.get("path") != manifest_path.name
+        or hashlib.sha256(manifest).hexdigest() != input_manifest.get("sha256")
+        or not is_regular_file(manifest_path)
+        or manifest_path.read_bytes() != manifest
     ):
         raise ManualTaskError("manual input checksum manifest drifted or is missing")
     expected = canonical_sha256(_manual_spec(descriptor))
@@ -236,20 +266,12 @@ def _write_operation(
             "sha256": file_sha256(path),
             "size": path.stat().st_size,
         }
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-        and path.name != "operation.json"
-        and "calculation" not in path.parts
-        and "logs" not in path.parts
+        for directory in (root / "inputs", root / "jobs")
+        for path in sorted(directory.rglob("*"))
+        if is_regular_file(path)
     ]
     checksum_manifest = root / "input-manifest.sha256"
-    checksum_manifest.write_text(
-        "".join(
-            f"{record['sha256']}  {record['path']}\n"
-            for record in value["files"]
-        ),
-        encoding="utf-8",
-    )
+    checksum_manifest.write_bytes(_checksum_manifest(value["files"]))
     value["input_manifest"] = {
         "path": checksum_manifest.name,
         "sha256": file_sha256(checksum_manifest),

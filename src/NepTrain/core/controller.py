@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -25,7 +26,7 @@ from NepTrain import NepTrainError
 from .task_observation import BatchResponseError, TaskObservation, collect_completed, inspect_tasks
 from .xyz import read_atoms
 
-from .content_addressing import canonical_sha256, file_sha256
+from .content_addressing import canonical_sha256, file_sha256, is_regular_file
 from .scientific_data import optional_dataset_issue
 from .persistence import atomic_write_json
 from .workflow_workspace import WorkflowWorkspace
@@ -329,6 +330,25 @@ class _WorkflowExecutions:
             str(item["task_id"]), self.workflow_id, int(current["generation"]),
             str(current["stage"]), str(item["target"]), Path(item["bundle"]),
         )
+
+    def _close_task_submission(self, current: dict, item: dict) -> ExecutionHandle | None:
+        target = self.targets.get(item["target"])
+        executor = self.executor_factory(target) if target is not None else None
+        close = getattr(executor, "close_submission", None)
+        if not callable(close):
+            raise ControllerError(
+                "current task has no execution handle; cancellation cannot "
+                "safely determine whether submission completed"
+            )
+        try:
+            handle = close(self._saved_task(current, item))
+        except ExecutionError as error:
+            raise ControllerError(f"cannot confirm Slurm submission before cancellation: {error}") from error
+        item.pop("submission_pending", None)
+        if handle is not None:
+            item.update(handle=asdict(handle), submitted_at=_now())
+            self._save()
+        return handle
 
     def _save(self) -> None:
         self.state["heartbeat_at"] = _now()
@@ -1254,7 +1274,7 @@ class PersistentController(_WorkflowExecutions):
                             outcome.artifacts, backend=self.config["labeling"]["backend"], protocol=protocol)
                         if list(received) != [requested_ids[i] for i in item["frame_indices"]]:
                             raise WorkflowIterationError("label receipt belongs to a different requested input")
-                    except (WorkflowIterationError, ScientificDataError, ValueError, KeyError, OSError) as error:
+                    except (WorkflowIterationError, ScientificDataError, ValueError, KeyError, FileNotFoundError) as error:
                         raise ExecutionError(str(error)) from error
             except ExecutionError as error:
                 invalid_bundle = item.pop("collected_bundle")
@@ -1412,10 +1432,10 @@ class PersistentController(_WorkflowExecutions):
             self._check_committed_current = False
         if current is not None:
             if current.get("kind") == "task_group":
-                result = self._tick_task_group(
-                    current,
-                    should_stop=should_stop,
-                )
+                try:
+                    result = self._tick_task_group(current, should_stop=should_stop)
+                except OSError as error:
+                    raise ExecutionError(f"Cannot access {current['stage']} task group: {error}") from error
                 if self.state.get("current") is not None:
                     return result
                 current = None
@@ -1425,9 +1445,13 @@ class PersistentController(_WorkflowExecutions):
             handle_value = current.get("handle")
             if handle_value is None:
                 task = self._saved_task(current, current)
+                if target.executor == "slurm" and not current.get("submission_pending"):
+                    current["submission_pending"] = True
+                    self._save()
                 try:
                     handle = executor.launch(task)
                 except SubmissionDeferred as error:
+                    current.pop("submission_pending", None)
                     self.state["state"] = "waiting"
                     self.state["reason"] = (
                         "Slurm submission capacity is temporarily exhausted; "
@@ -1443,6 +1467,7 @@ class PersistentController(_WorkflowExecutions):
                         detail=self.state["reason"],
                     )
                 except PermanentExecutionError as error:
+                    current.pop("submission_pending", None)
                     current["terminal_failure"] = True
                     current["failure_kind"] = "submission_failure"
                     current["failure"] = str(error)
@@ -1456,6 +1481,7 @@ class PersistentController(_WorkflowExecutions):
                         task.target,
                         detail=str(error),
                     )
+                current.pop("submission_pending", None)
                 current["handle"] = asdict(handle)
                 current["submitted_at"] = _now()
                 self.state["state"] = "running"
@@ -1767,6 +1793,7 @@ class PersistentController(_WorkflowExecutions):
         if not recover_rejected and state == "failed" and (
             self.state.pop("preserve_current_on_retry", False)
             or current.get(self._pending_submission_key(current))
+            or current.get("submission_pending")
         ):
             self.state["state"] = "launching"
             self.state.pop("reason", None)
@@ -1917,7 +1944,7 @@ class PersistentController(_WorkflowExecutions):
                 for item in current.get("tasks", [])
             )
         if current.get("handle") is None:
-            return True
+            return not current.get("submission_pending")
         return current.get("observed_state") in {
             "completed",
             "failed",
@@ -1929,6 +1956,12 @@ class PersistentController(_WorkflowExecutions):
         current = deepcopy(self.state.get("current"))
         if current is None:
             return None
+        if (current.get("kind") != "task_group" and not current.get("handle")
+                and not current.get("terminal_failure") and current.get("target") in self.targets
+                and self.targets[current["target"]].executor == "slurm" and current.get("bundle")
+                and is_regular_file(Path(current["bundle"]) / "submit.sh")
+                and not is_regular_file(Path(current["bundle"]) / ".slurm-submission.json")):
+            current["submission_pending"] = True
         tasks = current.get("tasks", []) if current.get("kind") == "task_group" else [current]
         pending: dict[str, list[dict[str, Any]]] = {}
         for item in tasks:
@@ -2042,11 +2075,18 @@ class PersistentController(_WorkflowExecutions):
                     if (item.get("collected_bundle") or item.get("terminal_failure")
                             or item.get("observed_state") in {"completed", "failed", "cancelled"}):
                         continue
+                    detail = item.get("detail", "execution has no confirmed terminal state")
+                    if not item.get("handle") and item.get("submission_pending"):
+                        detail = (
+                            "Slurm submission receipt is unconfirmed; run "
+                            f"neptrain workflow resume {shlex.quote(str(self.workspace.root))} "
+                            "to reconcile the original submission"
+                        )
                     unconfirmed.append({
                         "execution_id": (item.get("handle") or {}).get("execution_id"),
                         "target": item.get("target"),
                         "state": item.get("observed_state", "unknown"),
-                        "detail": item.get("detail", "execution has no confirmed terminal state"),
+                        "detail": detail,
                     })
                 if not force:
                     details = "; ".join(
@@ -2773,7 +2813,11 @@ def _saved_cancellation_targets(
     targets: dict[str, ExecutionTarget] = {}
     for task in current.get("tasks", [current]):
         handle = task.get("handle")
-        if task.get("collected_bundle") or (not handle and task.get("task_id") not in pending):
+        if task.get("collected_bundle") or (
+            not handle and task.get("task_id") not in pending and not task.get("submission_pending")
+            and not is_regular_file(Path(task.get("bundle", "")) / "submit.sh")
+            and not is_regular_file(Path(task.get("bundle", "")) / ".slurm-submission.json")
+        ):
             continue
         bundle_path = task.get("bundle") or (handle or {}).get("local_bundle")
         try:
@@ -2976,6 +3020,14 @@ def stop_workflow(
                         "detail": "result was already collected and preserved",
                     }
                     continue
+                if handle_value is None and item.get("bundle"):
+                    bundle = Path(item["bundle"])
+                    target = controller.targets.get(item["target"])
+                    if target is not None and target.executor == "slurm" and (
+                        is_regular_file(bundle / ".slurm-submission.json") or is_regular_file(bundle / "submit.sh")
+                    ):
+                        controller._close_task_submission(current, item)
+                        handle_value = item.get("handle")
                 if handle_value is None:
                     record = {
                         "target": item["target"],
@@ -3069,15 +3121,19 @@ def stop_workflow(
             }
             return finish(accepted_config)
         handle_value = current.get("handle")
-        if handle_value is None:
-            raise ControllerError(
-                "current task has no execution handle; cancellation cannot "
-                "safely determine whether submission completed"
-            )
         target_name = str(current["target"])
-        target = controller.targets[target_name]
-        handle = ExecutionHandle.from_mapping(handle_value)
-        executor = controller.executor_factory(target)
+        if handle_value is None:
+            handle = controller._close_task_submission(current, current)
+            if handle is None:
+                current["cancelled_at"] = _now()
+                controller.state.setdefault("history", []).append(current)
+                controller.state.update(current=None, state="stopped", reason="submission closed before launch")
+                controller._save()
+                result["current_execution"] = {"action": "cancelled_before_launch", "execution_id": None}
+                return finish(accepted_config)
+        else:
+            handle = ExecutionHandle.from_mapping(handle_value)
+        executor = controller.executor_factory(controller.targets[target_name])
         try:
             status = executor.cancel(handle)
         except ExecutionError as error:

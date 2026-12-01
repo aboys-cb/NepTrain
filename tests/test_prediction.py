@@ -92,3 +92,18 @@ def test_single_frame_prediction_accepts_unbatched_arrays():
         [frame], np.array(4.0), force, frame.info["virial"] / 2
     )
     assert evaluation.metrics == {"energy_rmse": 0.0, "force_rmse": 0.0, "virial_rmse": 0.0}
+
+
+def test_six_component_virial_preserves_shear_order_and_tensor_weight():
+    frames = [Atoms("Fe2"), Atoms("Fe")]
+    tensor = np.array([[1., 6., 5.], [6., 2., 4.], [5., 4., 3.]])
+    for frame in frames:
+        frame.info["virial"] = len(frame) * tensor
+        frame.calc = SinglePointCalculator(frame, energy=0.0, forces=np.zeros((len(frame), 3)))
+    # Only yz differs on frame zero. Both off-diagonal entries contribute.
+    predictions = [np.array([1., 2., 3., 7., 5., 6.]), tensor.ravel()]
+    result = compare_predictions(frames, np.zeros(2), [f.get_forces() for f in frames], predictions)
+    assert result.metrics["virial_rmse"] == pytest.approx(np.sqrt(2 * 3.0**2 / 18))
+    np.testing.assert_array_equal(
+        result.comparisons["virial"].predicted[:9], [1., 6., 5., 6., 2., 7., 5., 7., 3.]
+    )

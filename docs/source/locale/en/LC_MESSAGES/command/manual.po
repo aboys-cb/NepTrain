@@ -316,12 +316,12 @@ msgstr ""
 
 #: ../../source/command/manual.md:217 0dc70e7b753448eb8fe0e5d1ea29a297
 msgid ""
-"作业从 `prepared/submitted/running/cancelling` 进入 `complete/failed/"
+"作业从 `prepared/submitting/submitted/running/cancelling` 进入 `complete/failed/"
 "cancelled/damaged`。作业已从 `squeue` 消失时会继续查询 `sacct`；在有界 "
 "accounting grace 之后仍不可见才标记 `LOST` 并允许 retry， 不会无限显示 "
 "RUNNING。"
 msgstr ""
-"A job moves from `prepared/submitted/running/cancelling` to `complete/failed/"
+"A job moves from `prepared/submitting/submitted/running/cancelling` to `complete/failed/"
 "cancelled/damaged`. When a job disappears from `squeue`, NepTrain continues "
 "with `sacct`; only after a bounded accounting grace period does it mark an "
 "unseen job as `LOST` and allow retry instead of displaying RUNNING forever."
@@ -470,12 +470,12 @@ msgid "断点继续和跨代微调沿用原有 checkpoint 及模型输入。所�
 msgstr "Checkpoint continuation and cross-generation fine-tuning retain the existing checkpoint and model inputs. Only after all ranks exit successfully does the main worker validate and publish the model, collect checkpoints, and generate reports. A failure on any rank fails the training stage without publishing partial results. Use the existing NepTrain commands to stop or cancel tasks."
 
 
-msgid "本地和远程手动任务都会保存 setup 脚本副本。任务准备完成后修改原脚本不会改变已有任务； 使用修改后的启动环境时，请准备一个新任务。"
-msgstr "Both local and remote manual tasks save a copy of the setup script. Editing the original after preparation does not change an existing task. Prepare a new task to use the updated launch environment."
+msgid "本地和远程任务都会将准备时可读取的本地 setup 脚本打包。要使用更新后的脚本，请准备新任务。本地 process 目标与 workflow 使用相同的启动顺序。worker 先加载 setup 脚本，再应用 target 的 `environment`，最后执行配置的 `command`。"
+msgstr "Local and remote operations package setup scripts available on the preparation host. Prepare a new operation to use an updated script. Local process targets use the same launch order as the workflow. The worker loads the setup script, applies the target `environment`, then starts the configured `command`."
 
 #: ../../source/command/manual.md:286
-msgid "`retry` 只重提需要重算、且旧执行已确认终止的 shard。仍在排队、运行或调度器暂时无法查询时保留原作业，稍后再检查状态。若提交重试后连接中断，可对同一运行目录再执行 `task retry`；命令先核对原提交回执，确认已有作业号后继续跟踪该作业。"
-msgstr "`retry` resubmits a shard that needs recomputation only after its previous execution is confirmed terminal. A queued or running job, or one whose scheduler cannot currently be reached, is retained. Check its status again later. If the connection drops after a retry submission, repeat `task retry` on the same run directory. It checks the original submission receipt and resumes tracking the job once its ID is confirmed."
+msgid "首次提交或重试时连接中断，可对同一运行目录执行 `task status` 核对回执。状态为 `submitting` 时，按提示运行 `task retry` 继续原提交。已经取得作业号的分片会继续跟踪。重算仅针对旧执行已终止且结果确认无效或缺失的分片。遇到存储读取错误时，待文件系统恢复后再试。"
+msgstr "If the connection drops during initial submission or a retry, run `task status` on the same directory to check the receipt. When the state is `submitting`, follow the prompt to run `task retry` and reconcile the original submission. Shards with a known job ID remain tracked. Only terminal shards with confirmed invalid or missing results are recomputed. Retry a storage read error after the filesystem recovers."
 
 #: ../../source/command/manual.md:331
 msgid "全部 shard 校验通过后才发布最终输出。输出路径已存在时，创建新任务须显式指定 `--force` 才可替换。新任务发布到同一路径后，旧任务的 `task status` 和 `task wait` 将保留新结果。当前归属任务的输出若缺失，可用已验证的 shard 重建；若路径已有内容且与已发布哈希不符，会报告冲突。同一共享文件系统上的 array 可自动发布；跨平台任务用 `task status` 或 `task wait` 归档同步缺失的 shard 结果并发布。`task logs` 批量取回当前调度器日志。"

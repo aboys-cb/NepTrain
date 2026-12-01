@@ -85,7 +85,7 @@ from .scientific_data import (
     ScientificDataError,
     compatible_dft_reference,
     deduplicate_labeled_frames,
-    dft_protocol_id,
+    dft_protocol_ids,
     known_labeled_structure_ids,
     structure_id,
     validate_labeled_frames,
@@ -1548,10 +1548,12 @@ class WorkflowIterationAdapter:
         labeling = self.config.get("labeling", {})
         backend = labeling.get("backend")
         dft = backend in {"vasp", "abacus"}
-        protocol = dft_protocol_id(labeling, self.base_dir) if dft else None
+        project_protocol, protocol = dft_protocol_ids(labeling, self.base_dir) if dft else (None, None)
+        # Legacy hashes only prove which template ran when its path was explicit.
+        reference_protocols = (project_protocol, protocol) if labeling.get("input_path") else (protocol,)
         compatible = [
             i for i, frame in enumerate(training)
-            if not dft or compatible_dft_reference(frame, backend, protocol)
+            if not dft or compatible_dft_reference(frame, backend, reference_protocols)
         ]
         known_ids = known_labeled_structure_ids(training[i] for i in compatible)
         all_ids = [structure_id(frame) for frame in all_candidates]
@@ -1587,6 +1589,7 @@ class WorkflowIterationAdapter:
                 context.work_dir / "trajectory-coverage.npz", all_candidates, all_ids, basis,
                 training, metric.references, seeds, model=manifest.model_sha256,
                 threshold=metric.completion_threshold, backend=backend, protocol=protocol,
+                reference_protocols=reference_protocols,
                 offsets=extxyz_offsets(context.artifacts["candidates"])
                 if context.plan.max_extra_selected and not upfront else (),
             )

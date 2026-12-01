@@ -145,6 +145,56 @@ def test_vasp_nonmagnetic_single_point_is_normalized_and_provenanced(
     }
 
 
+@pytest.mark.parametrize("project_grid,request_grid", [
+    ({}, {}),
+    ({"kpoint_mode": "kpoints", "kpoints": 4}, {"kpoint_mode": "kpoints", "ka": (4, 4, 4)}),
+    ({"kpoint_mode": "kspacing", "kspacing": 1}, {"kpoint_mode": "kspacing", "kspacing": 1.0}),
+])
+def test_independent_label_counts_only_for_matching_workflow(tmp_path, monkeypatch, project_grid, request_grid):
+    from NepTrain.core.label_stage import LabelStage
+    from NepTrain.core.scientific_data import compatible_dft_reference, dft_protocol_ids, structure_id
+    from NepTrain.core.trajectory_coverage import build_coverage, TrajectoryCoverage
+
+    monkeypatch.setattr("NepTrain.core.dft.vasp.native.VaspInput", _FakeVaspInput)
+    request = _request(tmp_path)
+    settings = {key: value for key, value in request.settings.items() if key not in {"ka", "use_gamma"}}
+    result = label(replace(request, settings={**settings, **request_grid}), "vasp")
+    stored = read(result.output_file)
+    assert result.provenance["dft_protocol_sha256"] == stored.info["neptrain_dft_protocol_sha256"]
+    project = {"backend": "vasp", "input_path": settings["input_file"].name,
+               "potcar_manifest_path": settings["resource_manifest"].name, **project_grid}
+    for changed in (False, True):
+        options = {**project, "gamma_centered": changed}
+        protocols = dft_protocol_ids(options, tmp_path)
+        assert compatible_dft_reference(stored, "vasp", protocols) is (not changed)
+        # Legacy workflow receipts can still be reconciled by their frozen project identity.
+        stage = LabelStage(options, tmp_path, False, label)
+        settings = stage._request_settings("vasp", False)
+        assert settings["project_dft_protocol_sha256"] == protocols[0]
+        assert settings["dft_protocol_sha256"] == protocols[1]
+        key = structure_id(stored)
+        path = tmp_path / "coverage.npz"
+        build_coverage(path, [stored], [key], {key: [0.]}, [stored], np.zeros((1, 1)), {},
+                       model="m", threshold=1, backend="vasp", protocol=protocols[1], reference_protocols=protocols)
+        assert TrajectoryCoverage(path, model="m").exact.tolist() == [not changed]
+
+
+@pytest.mark.parametrize("backend", ["vasp", "abacus"])
+def test_default_dft_template_is_bound_by_content(tmp_path, monkeypatch, backend):
+    from NepTrain.core.dft import DEFAULT_INPUTS
+    from NepTrain.core.scientific_data import dft_protocol_ids
+
+    template = tmp_path / "default"
+    template.write_bytes(DEFAULT_INPUTS[backend].read_bytes())
+    monkeypatch.setitem(DEFAULT_INPUTS, backend, template)
+    project = {"backend": backend}
+    old, effective = dft_protocol_ids(project, tmp_path)
+    assert dft_protocol_ids({**project, "input_path": template}, tmp_path)[1] == effective
+    template.write_bytes(template.read_bytes() + b"\n")
+    new_old, new_effective = dft_protocol_ids(project, tmp_path)
+    assert new_old == old and new_effective != effective
+
+
 def test_vasp_manifest_path_drives_the_exact_ase_potcar_selection(tmp_path):
     resources = tmp_path / "potpaw"
     pinned = resources / "Fe_pv" / "POTCAR"

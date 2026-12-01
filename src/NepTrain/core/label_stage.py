@@ -19,7 +19,7 @@ from .persistence import atomic_write_json, staged_output
 from .scientific_data import (
     ScientificDataError,
     compatible_dft_reference,
-    dft_protocol_id,
+    dft_protocol_ids,
     labeled_input_structure_ids,
     structure_id,
     validate_labeled_frames,
@@ -54,10 +54,15 @@ def dft_receipt(
         raise WorkflowIterationError("DFT coverage receipt must contain a JSON object")
     if receipt.get("origin") == "no_novel_structures" and not path.stat().st_size:
         return {}
+    received_protocol = receipt.get("dft_protocol_sha256")
+    expected_protocol = protocol or received_protocol
+    if protocol and protocol == receipt.get("project_dft_protocol_sha256") and received_protocol:
+        # Selections frozen before adapter fingerprints used the exact project identity.
+        expected_protocol = received_protocol
     if (
         receipt.get("origin") != "dft"
         or receipt.get("backend") != backend
-        or (protocol and receipt.get("dft_protocol_sha256", protocol) != protocol)
+        or (received_protocol is not None and received_protocol != expected_protocol)
         or file_sha256(path) != receipt.get("labels_sha256")
     ):
         raise WorkflowIterationError(
@@ -71,11 +76,13 @@ def dft_receipt(
             raise
         raise WorkflowIterationError(f"invalid DFT labels at {path}: {error}") from error
     validate_labeled_frames(frames)
+    if not expected_protocol and frames:
+        expected_protocol = frames[0].info.get("neptrain_dft_protocol_sha256")
     if any(
         not compatible_dft_reference(
             f,
             backend,
-            protocol or receipt.get("dft_protocol_sha256"),
+            expected_protocol,
             receipt=receipt,
         )
         for f in frames
@@ -292,7 +299,7 @@ class LabelStage:
         outcomes, successes, failures = [], [], []
         options = self.settings
         size = options.get("structures_per_job", DEFAULT_STRUCTURES_PER_LABEL_JOB)
-        protocol = dft_protocol_id(options, self.base_dir)
+        protocol = selection.get("dft_protocol_sha256") or dft_protocol_ids(options, self.base_dir)[1]
         for offset in range(0, len(requested), size):
             indices = list(range(offset, min(offset + size, len(requested))))
             frames = [requested[i] for i in indices]
@@ -449,6 +456,10 @@ class LabelStage:
         def input_path(value):
             return resolve_optional_input(value, self.base_dir)
 
+        fingerprints = {}
+        if backend in {"vasp", "abacus"}:
+            project, effective = dft_protocol_ids(options, self.base_dir)
+            fingerprints = {"project_dft_protocol_sha256": project, "dft_protocol_sha256": effective}
         return {
             "input_file": input_path(options.get("input_path")),
             "resource_dir": input_path(options.get("resource_path")),
@@ -474,6 +485,5 @@ class LabelStage:
             "precision": options.get("precision", "float32"),
             "profile": "spin" if self.spin else "ordinary",
             "flat_single_case": flat_single_case,
-            **({"dft_protocol_sha256": dft_protocol_id(options, self.base_dir)}
-               if backend in {"vasp", "abacus"} else {}),
+            **fingerprints,
         }

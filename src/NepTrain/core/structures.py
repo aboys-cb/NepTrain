@@ -6,8 +6,10 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from ase import Atoms
+from ase.io.extxyz import XYZError
 
 from NepTrain import NepTrainError
+from .content_addressing import is_regular_file
 from .xyz import read_atoms
 
 
@@ -31,14 +33,14 @@ def read_structures(
                 candidate
                 for pattern in patterns
                 for candidate in path.glob(pattern)
-                if candidate.is_file()
+                if is_regular_file(candidate)
             }
         )
     else:
         files = (path,)
     frames: list[Atoms] = []
     for file_path in files:
-        if not file_path.is_file():
+        if not is_regular_file(file_path):
             raise StructureReadError(
                 f"structure input does not exist: {file_path}"
             )
@@ -47,6 +49,9 @@ def read_structures(
         try:
             loaded = read_atoms(file_path, index=":")
         except Exception as error:
+            # ASE uses an OSError subclass for malformed EXTXYZ content.
+            if isinstance(error, OSError) and not isinstance(error, (XYZError, FileNotFoundError)):
+                raise
             raise StructureReadError(
                 f"failed to read structure input {file_path}: {error}"
             ) from error

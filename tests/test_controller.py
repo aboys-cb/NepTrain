@@ -254,6 +254,23 @@ def test_portable_stage_worker_verifies_and_collects_results(tmp_path, monkeypat
     assert not (task.bundle / "work").exists()
     assert not (task.bundle / "result").exists()
 
+    execution = task.bundle / "execution.json"
+    completed = execution.read_bytes()
+    read = Path.read_text
+
+    def unavailable(path, *args, **kwargs):
+        if path == task.descriptor:
+            raise OSError("temporarily unavailable task descriptor")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "read_text", unavailable)
+        with pytest.raises(OSError, match="temporarily unavailable task descriptor"):
+            run_stage_worker(task.bundle)
+    assert execution.read_bytes() == completed
+    assert run_stage_worker(task.bundle) == 0
+    assert json.loads(execution.read_text())["recovered"]
+
 
 def test_merge_stage_bundle_retains_sampling_route_identity(tmp_path):
     initial = _write(tmp_path / "initial.xyz")
@@ -4280,6 +4297,17 @@ class SlurmRunner:
 
     def __call__(self, args, **_kwargs):
         args = list(args)
+        if args[0] == "bash":
+            journal = Path(args[-3])
+            receipt = journal / "receipt"
+            if not receipt.exists() and args[-1] == "recover":
+                return subprocess.CompletedProcess(args, 0, "UNSTARTED", "")
+            if not receipt.exists():
+                journal.mkdir(parents=True)
+                completed = self(["sbatch", "--parsable", "submit.sh"])
+                kind, value = ("ERROR", completed.stderr) if completed.returncode else ("JOB", completed.stdout)
+                receipt.write_text(f"{kind} {value.strip()}")
+            return subprocess.CompletedProcess(args, 0, receipt.read_text(), "")
         if args[0] == "sbatch":
             self.submissions += 1
             self.known = True
@@ -4356,7 +4384,7 @@ def test_slurm_executor_selects_memory_tier_from_task_attempt(tmp_path):
 
 
 def test_remote_slurm_executor_submits_a_group_through_one_remote_script(
-    tmp_path,
+    tmp_path, monkeypatch,
 ):
     target = ExecutionTarget(
         "slurm",
@@ -4382,29 +4410,24 @@ def test_remote_slurm_executor_submits_a_group_through_one_remote_script(
     executor = SlurmExecutor(target)
     calls = []
 
-    executor.transport.resolve_remote_path = lambda _path: "/remote/work"
+    remote = tmp_path / "remote"
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    counter = tmp_path / "calls"
+    _write(tmp_path / "sbatch", f'#!/bin/sh\necho yes >> "{counter}"\necho $((100 + $(wc -l < "{counter}")))\n').chmod(0o755)
+    executor.transport.resolve_remote_path = lambda _path: str(remote)
 
     def fake_deploy_many(received, *, resolved_root=None):
         assert list(received) == tasks
-        assert resolved_root == "/remote/work"
-        assert all((task.bundle / "submit.sh").is_file() for task in tasks)
-        return tuple(
-            f"/remote/work/demo/jobs/{task.bundle.name}"
-            for task in tasks
-        )
+        bundles = [remote / "demo" / "jobs" / task.bundle.name for task in tasks]
+        for task, destination in zip(tasks, bundles):
+            assert (task.bundle / "submit.sh").is_file()
+            shutil.copytree(task.bundle, destination, dirs_exist_ok=True)
+        return tuple(map(str, bundles))
 
     def fake_run_script(script, *arguments, **_kwargs):
-        calls.append((script, arguments))
-        assert len(arguments) == 4
-        return subprocess.CompletedProcess(
-            ["ssh"],
-            0,
-            (
-                "JOB\tnt-task-0\t101\n"
-                "JOB\tnt-task-1\t102\n"
-            ),
-            "",
-        )
+        calls.append(arguments)
+        return subprocess.run(["bash", "-s", "--", *arguments], input=script, text=True, capture_output=True)
 
     executor.transport.deploy_many = fake_deploy_many
     executor.transport.run_script = fake_run_script
@@ -4412,6 +4435,8 @@ def test_remote_slurm_executor_submits_a_group_through_one_remote_script(
     handles = executor.launch_many(tasks)
 
     assert len(calls) == 1
+    assert executor.launch_many(tasks) == handles
+    assert counter.read_text().splitlines() == ["yes", "yes"]
     assert [handle.execution_id for handle in handles] == ["101", "102"]
     assert all(
         isinstance(handle, ExecutionHandle)
@@ -6380,7 +6405,8 @@ def test_diagnosis_terminal_and_targeted_resume_persist_across_controller_restar
     assert PersistentController(prepared.output_dir).config["_diagnosis_releases"] == {"a": 1, "b": 1}
 
 
-def test_repeated_activation_rollback_stops_before_md_and_reopens_train_only_after_edit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interruption", ["checkpoint", "older_controller"])
+def test_repeated_activation_rollback_stops_before_md_and_reopens_train_only_after_edit(tmp_path, monkeypatch, interruption):
     from NepTrain.core import workflow
     from NepTrain.core.config import load_config, save_config
     from NepTrain.core.workflow_iteration import WorkflowIterationAdapter
@@ -6409,16 +6435,34 @@ def test_repeated_activation_rollback_stops_before_md_and_reopens_train_only_aft
     edited, _ = load_config(prepared.config_file)
     edited["training"]["restart_steps"] = 7100
     save_config(edited, prepared.config_file)
+    if interruption == "checkpoint":
+        save = PersistentController._save
+
+        def fail_between_ledger_and_controller(controller):
+            if controller.workspace.restart_checkpoint.exists() and controller.state["state"] == "idle":
+                assert "train" not in controller._ledger()["generations"]["1"]["stages"]
+                raise OSError("interrupted after reopening train")
+            return save(controller)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(PersistentController, "_save", fail_between_ledger_and_controller)
+            with pytest.raises(OSError, match="interrupted after reopening train"):
+                workflow.resume_workflow(prepared.output_dir)
+        assert "train" in ctrl._ledger()["generations"]["1"]["stages"]
+    else:
+        ctrl.generation_controller.reopen_from(plan, from_stage="train")
     assert workflow.resume_workflow(prepared.output_dir).action == "resume"
     reopened = PersistentController(prepared.output_dir)
     assert len(starts) == 1 and reopened._next()[1] == "train"
     assert not reopened.state.get("activation_diagnosis_generation")
+    assert len(reopened._ledger()["generations"]["1"]["recovery_attempts"]) == 1
 
 
 @pytest.mark.usefixtures("legacy_workflow_protocol")
-def test_preselected_dft_group_resumes_without_replacement(tmp_path):
+def test_preselected_dft_group_resumes_without_replacement(tmp_path, monkeypatch):
     from NepTrain.core.trajectory_coverage import build_coverage
 
+    protocol = "f" * 64
     config, initial = _controller_inputs(tmp_path)
     _write(tmp_path / "INCAR", "IBRION = -1\nNSW = 0\nISPIN = 1\n")
     _write_vasp_resources(tmp_path)
@@ -6477,7 +6521,7 @@ def test_preselected_dft_group_resumes_without_replacement(tmp_path):
                     model="fixture",
                     threshold=0.1,
                     backend="vasp",
-                    protocol="p",
+                    protocol=protocol,
                 )
                 artifacts["coverage_features"] = {
                     "path": str(cache.relative_to(task.bundle))
@@ -6485,7 +6529,8 @@ def test_preselected_dft_group_resumes_without_replacement(tmp_path):
                 selection = outdir / "selection.json"
                 selection.write_text(
                     json.dumps(
-                        {"sampling_model_sha256": "fixture", "selected_ids": ids[:3], "base_count": 1}
+                        {"sampling_model_sha256": "fixture", "selected_ids": ids[:3],
+                         "base_count": 1, "dft_protocol_sha256": protocol}
                     )
                 )
                 artifacts["selection_result"] = {
@@ -6501,6 +6546,7 @@ def test_preselected_dft_group_resumes_without_replacement(tmp_path):
                         dict(
                             origin="dft",
                             backend="vasp",
+                            dft_protocol_sha256=protocol,
                             labels_sha256=_sha256(path),
                             input_structure_ids=ids,
                         )
@@ -6536,6 +6582,19 @@ def test_preselected_dft_group_resumes_without_replacement(tmp_path):
             assert all(t["handle"] and not t.get("collected_bundle") for t in current["tasks"])
             restarted = True
             ctrl = controller()
+
+            def unreadable(*args, **kwargs):
+                raise OSError("temporarily unavailable label receipt")
+
+            with monkeypatch.context() as failure:
+                failure.setattr(
+                    workflow_iteration_module.WorkflowIterationAdapter, "dft_receipt", staticmethod(unreadable),
+                )
+                with pytest.raises(ExecutionError, match="temporarily unavailable label receipt"):
+                    ctrl.tick()
+            saved = controller().state["current"]["tasks"]
+            assert sum(bool(item.get("collected_bundle")) for item in saved) == 2
+            assert not any(item.get("invalid_bundle") for item in saved)
         ledger = json.loads((root / ".neptrain/ledger.json").read_text())
         label = (
             ledger.get("generations", {}).get("1", {}).get("stages", {}).get("label")
@@ -6658,3 +6717,73 @@ def test_remote_collect_distinguishes_missing_result_from_lost_connection(tmp_pa
         transport.collect(handle)
     assert isinstance(captured.value, PermanentExecutionError) == permanent
     assert not list(controller.workspace.tasks_dir.glob(".*.collecting-*"))
+
+
+def test_single_slurm_ambiguous_submission_survives_resume_and_blocks_restart(tmp_path, monkeypatch):
+    config, initial = _controller_inputs(tmp_path)
+    config.write_text(config.read_text().replace("gpu: {executor: process}", "gpu: {executor: slurm, partition: gpu}"))
+    root = prepare_workflow(config, initial, tmp_path / "workflow").output_dir
+    bin_dir = tmp_path / "bin"
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    _write(bin_dir / "sbatch", f'#!/bin/bash\necho "${{2#--job-name=}}" >> "{tmp_path}/accepted"\necho lost\n').chmod(0o755)
+    _write(bin_dir / "squeue", "#!/bin/sh\nexit 124\n").chmod(0o755)
+    _write(bin_dir / "sacct", "#!/bin/sh\nexit 124\n").chmod(0o755)
+    with pytest.raises(ExecutionError, match="unconfirmed"):
+        PersistentController(root).tick()
+    controller = PersistentController(root)
+    with pytest.raises(ControllerError, match="--force"):
+        controller.plan_restart(from_stage="train")
+    with pytest.raises(ExecutionError, match="unconfirmed"):
+        controller.tick()
+    [name] = (tmp_path / "accepted").read_text().splitlines()
+    _write(bin_dir / "sacct", f'#!/bin/sh\necho "900|{name}"\n')
+    tick = PersistentController(root).tick()
+    assert tick.execution_id == "900"
+    assert (tmp_path / "accepted").read_text().splitlines() == [name]
+
+
+def test_legacy_single_slurm_accepts_only_active_matching_workdir(tmp_path, monkeypatch):
+    bundle = tmp_path / "task"
+    bundle.mkdir()
+    (bundle / "submit.sh").touch()
+    task = StageTask("old", "demo", 1, "train", "gpu", bundle)
+    executor = SlurmExecutor(ExecutionTarget("gpu", "slurm", partition="gpu"))
+    bin_dir = tmp_path / "bin"
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    _write(bin_dir / "sbatch", f'#!/bin/sh\ntouch "{tmp_path}/duplicate"\n').chmod(0o755)
+    _write(bin_dir / "sacct", '#!/bin/sh\necho "700|nt-old"\n').chmod(0o755)
+    _write(bin_dir / "squeue", '#!/bin/sh\necho "701|nt-old|/other"\n').chmod(0o755)
+    with pytest.raises(ExecutionError, match="unconfirmed"):
+        executor.launch(task)
+    _write(bin_dir / "squeue", f'#!/bin/sh\necho "702|nt-old|{bundle}"\n')
+    assert executor.launch(task).execution_id == "702"
+    assert not (tmp_path / "duplicate").exists()
+
+
+def test_single_submission_stat_eio_preserves_accepted_identity(tmp_path, monkeypatch):
+    import errno
+
+    bundle = tmp_path / "task"
+    bundle.mkdir()
+    task = StageTask("abc", "demo", 1, "train", "gpu", bundle)
+    runner = SlurmRunner()
+    executor = SlurmExecutor(ExecutionTarget("gpu", "slurm", partition="gpu"), runner=runner)
+    handle = executor.launch(task)
+    intent = bundle / ".slurm-submission.json"
+    original = intent.read_bytes()
+    stat = Path.stat
+
+    def fail_intent(path, *args, **kwargs):
+        if path == intent:
+            raise OSError(errno.EIO, "temporary storage error", str(intent))
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fail_intent)
+        with pytest.raises(OSError, match="temporary storage error"):
+            executor.launch(task)
+    assert intent.read_bytes() == original
+    assert executor.launch(task) == handle
+    assert runner.submissions == 1

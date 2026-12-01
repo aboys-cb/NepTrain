@@ -126,18 +126,20 @@ def test_perturb_cli_adapter_writes_the_flat_result(tmp_path):
     assert all("seed 11" in frame.info["Config_type"] for frame in frames)
 
 
-def test_structure_reader_does_not_swallow_keyboard_interrupt(
+@pytest.mark.parametrize("failure", [KeyboardInterrupt(), OSError("unavailable structure file")])
+def test_structure_reader_preserves_interrupts_and_storage_errors(
     tmp_path,
     monkeypatch,
+    failure,
 ):
     source = tmp_path / "structure.xyz"
     source.write_text("unused\n", encoding="utf-8")
 
     def interrupted(*_args, **_kwargs):
-        raise KeyboardInterrupt
+        raise failure
 
     monkeypatch.setattr("NepTrain.core.structures.read_atoms", interrupted)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(type(failure)):
         read_structures(source)
 
 

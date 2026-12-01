@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import inspect
+from itertools import count
 import json
 import os
 import logging
@@ -191,6 +192,37 @@ def _validate_adapter_model(path: Path, *, expects_spin: bool) -> None:
         )
 
 
+def latest_gpumd_attempt(root: Path) -> tuple[int, Path]:
+    """Find the most recently reserved GPUMD run by its attempt number."""
+    latest = (1, root)
+    for entry in root.glob("gpumd-attempt-*"):
+        number = entry.name.removeprefix("gpumd-attempt-")
+        if number.isdecimal() and entry.is_dir() and int(number) > latest[0]:
+            latest = (int(number), entry)
+    return latest
+
+
+def _gpumd_run_directory(root: Path) -> Path:
+    """Keep the first run flat and isolate later attempts from previous files."""
+    root.mkdir(parents=True, exist_ok=True)
+    if not any(root.iterdir()):
+        try:
+            # Claim an empty directory even if another trainer starts concurrently.
+            (root / "nep.out").touch(exist_ok=False)
+        except FileExistsError:
+            pass
+        else:
+            return root
+    latest, _ = latest_gpumd_attempt(root)
+    for number in count(latest + 1):
+        attempt = root / f"gpumd-attempt-{number:04d}"
+        try:
+            attempt.mkdir()
+        except FileExistsError:
+            continue
+        return attempt
+
+
 def _train_gpumd(
     request: TrainingRequest,
     elements: tuple[str, ...],
@@ -205,9 +237,11 @@ def _train_gpumd(
         )
     if request.continue_steps <= 0:
         raise TrainingError("continue_steps must be positive")
+    request = replace(request, output_dir=_gpumd_run_directory(request.output_dir))
     _prepare_gpumd_inputs(request, elements)
+    checkpoint = request.output_dir / "nep.restart"
+    initial_checkpoint = checkpoint.stat() if request.restart_file is not None else None
     model = request.output_dir / "nep.txt"
-    model.unlink(missing_ok=True)
     stdout = request.output_dir / "nep.out"
     stderr = request.output_dir / "nep.err"
     command = shlex.split(os.environ.get("NEPTRAIN_NEP_COMMAND", "nep"))
@@ -237,6 +271,16 @@ def _train_gpumd(
         )
     if not model.is_file():
         raise TrainingError("GPUMD training completed without nep.txt")
+    generated_checkpoint = None
+    if checkpoint.is_file():
+        stat = checkpoint.stat()
+        if initial_checkpoint is None or (
+            stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size
+        ) != (
+            initial_checkpoint.st_ino, initial_checkpoint.st_ctime_ns,
+            initial_checkpoint.st_mtime_ns, initial_checkpoint.st_size,
+        ):
+            generated_checkpoint = checkpoint
     outputs = {
         path.name: path
         for path in sorted(request.output_dir.glob("*.out"))
@@ -249,7 +293,7 @@ def _train_gpumd(
         backend="gpumd",
         best_model=model,
         final_model=model,
-        checkpoint=(request.output_dir / "nep.restart") if (request.output_dir / "nep.restart").is_file() else None,
+        checkpoint=generated_checkpoint,
         outputs=outputs,
     )
 
@@ -390,7 +434,12 @@ def _train_torchnep(request: TrainingRequest) -> TrainingResult:
 
 
 def train(request: TrainingRequest, backend: str) -> TrainingResult:
-    """Run the selected Adapter through the stable training Interface."""
+    """Train a model and return the artifacts produced by this attempt.
+
+    GPUMD uses an empty output directory directly. A nonempty directory
+    keeps its files and receives a fresh attempt subdirectory. The paths in
+    the returned result identify the model, checkpoint and reports.
+    """
 
     if not request.train_file.is_file():
         raise TrainingError(f"training data does not exist: {request.train_file}")
@@ -409,8 +458,9 @@ def train(request: TrainingRequest, backend: str) -> TrainingResult:
     else:
         raise TrainingError("training backend must be gpumd or torchnep")
     _validate_adapter_model(result.best_model, expects_spin=expects_spin)
+    report_dir = result.best_model.parent
     report = build_training_report(
-        request.output_dir,
+        report_dir,
         backend=result.backend,
         loss_path=result.outputs.get("loss.out"),
     )
@@ -420,7 +470,7 @@ def train(request: TrainingRequest, backend: str) -> TrainingResult:
         outputs[report.chart.name] = report.chart
     outputs.update(
         build_training_parity_reports(
-            request.output_dir,
+            report_dir,
             outputs=result.outputs,
             backend=backend,
             model=result.final_model if backend == "torchnep" else result.best_model,

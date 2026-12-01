@@ -95,6 +95,8 @@ def test_distillation_training_checks_match_manual_output_layout(
         if command.startswith("neptrain train ")
     )
     monkeypatch.chdir(tmp_path)
+    # Exercise the source-only local entry point so the worker uses the test trainer.
+    monkeypatch.setenv("PATH", str(tmp_path))
     (tmp_path / "labeled.xyz").write_text("backend fixture\n")
     (tmp_path / "nep-smoke.in").write_text("backend fixture\n")
 

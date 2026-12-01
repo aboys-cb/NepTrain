@@ -528,6 +528,7 @@ def test_dft_route_history_uses_only_successful_per_attempt_coverage(
             virial=np.zeros((3, 3)),
             neptrain_label_origin="dft",
             neptrain_label_backend="vasp",
+            neptrain_dft_protocol_sha256="p",
             neptrain_input_structure_id=structure_id(f),
         )
         return f

@@ -19,6 +19,7 @@ from ..content_addressing import file_sha256
 from ..scientific_data import (
     ScientificDataError,
     bind_labeled_frames_to_inputs,
+    dft_protocol_ids,
     labeled_input_structure_ids,
     structure_id,
     validate_labeled_frames,
@@ -288,6 +289,29 @@ def label(request: LabelRequest, backend: str) -> LabelResult:
     if len(input_ids) != len(set(input_ids)):
         raise LabelingError("label source contains duplicate physical structures")
 
+    if spec.origin == "dft":
+        inputs = _dft_namespace(request)
+        manifest_key = "potcar_manifest_path" if backend == "vasp" else "resource_manifest_path"
+        manifest = inputs.resource_manifest
+        if backend == "abacus" and manifest is None:
+            manifest = Path(inputs.resource_dir or ".") / "abacus-resources.json"
+        options = {
+            "backend": backend,
+            "kpoint_mode": inputs.kpoint_mode,
+            "ka": inputs.ka,
+            "kspacing": inputs.kspacing,
+            "gamma_centered": inputs.use_gamma,
+            "constrained_elements": inputs.constrained_elements,
+            "hubbard": inputs.hubbard,
+            "input_path": inputs.incar,
+            manifest_key: manifest,
+        }
+        _, protocol = dft_protocol_ids(options, Path.cwd())
+        expected = request.settings.get("dft_protocol_sha256")
+        project_protocol = request.settings.get("project_dft_protocol_sha256", expected)
+        if request.settings.get("project_dft_protocol_sha256") and expected != protocol:
+            raise LabelingError("DFT inputs do not match the requested protocol fingerprint")
+
     request.output_file.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         prefix=f".{request.output_file.name}.",
@@ -324,8 +348,10 @@ def label(request: LabelRequest, backend: str) -> LabelResult:
             "origin": spec.origin,
             **dict(result.provenance),
         }
-        if spec.origin == "dft" and (protocol := request.settings.get("dft_protocol_sha256")):
+        if spec.origin == "dft":
             provenance["dft_protocol_sha256"] = protocol
+            if project_protocol and project_protocol != protocol:
+                provenance["project_dft_protocol_sha256"] = project_protocol
             for frame in output_frames:
                 frame.info["neptrain_dft_protocol_sha256"] = protocol
         _annotate_provenance(

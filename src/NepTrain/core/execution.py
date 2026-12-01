@@ -19,11 +19,12 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from typing import Any, Callable, Mapping, Sequence
 
 from .xyz import read_atoms, write_extxyz
 
-from .content_addressing import canonical_sha256, file_sha256
+from .content_addressing import canonical_sha256, file_sha256, is_regular_file
 from .scientific_data import optional_dataset_issue
 from .generation_policy import (
     ACTIVE_LEARNING_ACQUISITION_STAGES,
@@ -43,7 +44,7 @@ from .execution_protocol import (
     SubmissionDeferred,
 )
 from .iteration import GenerationPlan, StageContext, StageOutcome
-from .persistence import atomic_write_json
+from .persistence import atomic_write_json, staged_output
 from .sampling_route import load_sampling_routes
 from .slurm import (
     ACTIVE_STATES as _ACTIVE,
@@ -51,15 +52,12 @@ from .slurm import (
     SUCCESS_STATES as _TERMINAL_SUCCESS,
     SlurmQuery,
     SlurmScript,
-    SlurmSubmissionError,
-    SlurmSubmissionThrottled,
     aggregate_states,
     parse_submission_job_id,
     query_job,
     render_script,
     setup_line,
     submission_is_throttled,
-    submit_job,
     valid_job_id,
 )
 
@@ -708,11 +706,11 @@ def _task_content_spec(descriptor: Mapping[str, Any]) -> dict[str, Any]:
 def verified_task_descriptor(bundle: Path) -> dict[str, Any]:
     """Verify the content-addressed descriptor independently of the worker payload."""
     descriptor_path = bundle / "task.json"
-    if not descriptor_path.is_file():
+    if not is_regular_file(descriptor_path):
         raise ExecutionError("stage task is missing task.json")
     try:
         descriptor = json.loads(descriptor_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ExecutionError(f"stage task descriptor is unreadable: {descriptor_path}") from error
     if not isinstance(descriptor, dict) or descriptor.get("protocol") != "neptrain.stage-task.v3":
         raise ExecutionError(
@@ -732,7 +730,7 @@ def _verify_task_bundle(bundle: Path) -> dict[str, Any]:
     for record in descriptor.get("files", []):
         path = _safe_relative(bundle, record["path"], "task manifest path")
         if (
-            not path.is_file()
+            not is_regular_file(path)
             or path.stat().st_size != int(record["size"])
             or file_sha256(path) != record["sha256"]
         ):
@@ -765,18 +763,17 @@ def run_stage_worker(bundle_path: str | Path) -> int:
         except BlockingIOError:
             return 75
         execution_path = bundle / "execution.json"
-        try:
-            descriptor = _verify_task_bundle(bundle)
+        if is_regular_file(bundle / "result.json"):
             try:
-                load_stage_result(bundle)
+                result, _ = load_stage_result(bundle)
             except ExecutionError:
                 pass
             else:
                 atomic_write_json(
                     execution_path,
                     {
-                        "task_id": descriptor["task_id"],
-                        "task_spec_sha256": descriptor["spec_sha256"],
+                        "task_id": result["task_id"],
+                        "task_spec_sha256": result["task_spec_sha256"],
                         "state": "COMPLETED",
                         "pid": os.getpid(),
                         "completed_at": _now(),
@@ -784,6 +781,8 @@ def run_stage_worker(bundle_path: str | Path) -> int:
                     },
                 )
                 return 0
+        try:
+            descriptor = _verify_task_bundle(bundle)
             atomic_write_json(
                 execution_path,
                 {
@@ -936,7 +935,7 @@ def _load_stage_result_payload(
     descriptor: Mapping[str, Any],
 ) -> tuple[dict[str, Any], StageOutcome]:
     path = result_root / "result.json"
-    if not path.is_file():
+    if not is_regular_file(path):
         raise ExecutionError(f"stage result does not exist: {path}")
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -970,7 +969,7 @@ def _load_stage_result_payload(
             result_root, record["path"], "result artifact path"
         )
         if (
-            not artifact.is_file()
+            not is_regular_file(artifact)
             or artifact.stat().st_size != int(record["size"])
             or file_sha256(artifact) != record["sha256"]
         ):
@@ -1037,6 +1036,85 @@ def _missing_ssh_control_directory(
         and "unix_listener: cannot bind to path" in detail
         and "No such file or directory" in detail
     )
+
+
+_SLURM_RECEIPT = r"""set -eo pipefail
+trap '' HUP PIPE
+journal=$1
+name=$2
+mode=$3
+receipt="$journal/receipt"
+save_receipt() {
+  printf '%s\n' "$1" > "$receipt.$$"
+  mv -f -- "$receipt.$$" "$receipt"
+}
+if [ "$mode" != recover ]; then
+  mkdir -p -- "$journal"
+  if mkdir -- "$journal/claimed" 2>/dev/null; then
+    if [ "$mode" = close ]; then
+      save_receipt CLOSED
+    elif [ "$mode" != adopt ]; then
+      printf '%s' "$submission_script" > "$journal/submit.sh"
+      date '+%Y-%m-%dT%H:%M:%S' > "$journal/started"
+      unset SBATCH_ARRAY_INX
+      if output=$(cd "$journal" && sbatch --parsable --job-name="$name" submit.sh 2>sbatch.stderr); then
+        job_id=${output%%;*}
+        if [[ "$job_id" =~ ^[0-9]+$ ]]; then
+          save_receipt "JOB $job_id"
+        fi
+      else
+        detail=$(cat "$journal/sbatch.stderr")
+        detail=${detail:-$output}
+        case "$(printf '%s' "$detail" | tr '[:upper:]' '[:lower:]')" in
+          ''|*'timed out'*|*'timeout'*|*'communication'*|*'socket'*|*'connection'*|*'protocol'*|*'not responding'*|*'unavailable'*|*'broken pipe'*|*'transport'*|*'interrupted'*)
+            ;;
+          *) save_receipt "ERROR $detail" ;;
+        esac
+      fi
+    fi
+  elif [ ! -d "$journal/claimed" ]; then
+    exit 1
+  fi
+fi
+if [ -f "$receipt" ]; then
+  cat "$receipt"
+  exit 0
+fi
+if [ ! -d "$journal/claimed" ]; then
+  printf 'UNSTARTED\n'
+  exit 0
+fi
+jobs=$({
+  format='%F|%j'
+  if [ "$mode" = adopt ]; then format='%F|%j|%Z'; fi
+  if rows=$(squeue --noheader --name "$name" --format "$format" 2>/dev/null); then
+    printf '%s\n' "$rows"
+  fi
+  if [ "$mode" != adopt ] && [ -s "$journal/started" ]; then
+    started=$(cat "$journal/started")
+    if rows=$(sacct --noheader -X --parsable2 --starttime "${started%T*}" \
+      --user "$(id -un)" --format 'JobID%64,JobName%64' 2>/dev/null); then
+      printf '%s\n' "$rows"
+    fi
+  fi
+} | awk -F'|' -v name="$name" -v mode="$mode" -v cwd="${journal%/*}" '
+  mode == "adopt" && $3 != cwd { next }
+  { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2) }
+  $2 == name && $1 ~ /^[0-9]+(_[0-9]+|_\[[0-9,:%-]+\])?$/ {
+    split($1, id, "_"); jobs[id[1]] = 1
+  }
+  END { for (job in jobs) print job }
+')
+if [[ "$jobs" =~ ^[0-9]+$ ]]; then
+  save_receipt "JOB $jobs"
+fi
+if [ -f "$receipt" ]; then
+  cat "$receipt"
+else
+  printf 'UNKNOWN\n'
+fi
+"""
 
 
 class ExecutionTransport:
@@ -1342,76 +1420,7 @@ exec "$@"
     ) -> str:
         """Read or create one recoverable sbatch receipt on the submitting host."""
         # Claim before sbatch. An inconclusive claim must never be submitted again.
-        body = "submission_script=" + shlex.quote(script) + "\n" + r"""set -eo pipefail
-trap '' HUP PIPE
-journal=$1
-name=$2
-mode=$3
-receipt="$journal/receipt"
-save_receipt() {
-  printf '%s\n' "$1" > "$receipt.$$"
-  mv -f -- "$receipt.$$" "$receipt"
-}
-if [ "$mode" != recover ]; then
-  mkdir -p -- "$journal"
-  if mkdir -- "$journal/claimed" 2>/dev/null; then
-    if [ "$mode" = close ]; then
-      save_receipt CLOSED
-    else
-      printf '%s' "$submission_script" > "$journal/submit.sh"
-      date '+%Y-%m-%dT%H:%M:%S' > "$journal/started"
-      unset SBATCH_ARRAY_INX
-      if output=$(cd "$journal" && sbatch --parsable --job-name="$name" submit.sh 2>sbatch.stderr); then
-        job_id=${output%%;*}
-        if [[ "$job_id" =~ ^[0-9]+$ ]]; then
-          save_receipt "JOB $job_id"
-        fi
-      else
-        detail=$(cat "$journal/sbatch.stderr")
-        detail=${detail:-$output}
-        case "$(printf '%s' "$detail" | tr '[:upper:]' '[:lower:]')" in
-          ''|*'timed out'*|*'timeout'*|*'communication'*|*'socket'*|*'connection'*|*'protocol'*)
-            ;;
-          *) save_receipt "ERROR $detail" ;;
-        esac
-      fi
-    fi
-  elif [ ! -d "$journal/claimed" ]; then
-    exit 1
-  fi
-fi
-if [ -f "$receipt" ]; then
-  cat "$receipt"
-  exit 0
-fi
-if [ ! -d "$journal/claimed" ]; then
-  printf 'UNSTARTED\n'
-  exit 0
-fi
-jobs=$({
-  squeue --noheader --name "$name" --format '%F|%j' 2>/dev/null || true
-  if [ -s "$journal/started" ]; then
-    started=$(cat "$journal/started")
-    sacct --noheader -X --parsable2 --starttime "${started%T*}" \
-      --user "$(id -un)" --format 'JobID%64,JobName%64' 2>/dev/null || true
-  fi
-} | awk -F'|' -v name="$name" '
-  { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
-    gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2) }
-  $2 == name && $1 ~ /^[0-9]+(_[0-9]+|_\[[0-9,:%-]+\])?$/ {
-    split($1, id, "_"); jobs[id[1]] = 1
-  }
-  END { for (job in jobs) print job }
-')
-if [[ "$jobs" =~ ^[0-9]+$ ]]; then
-  save_receipt "JOB $jobs"
-fi
-if [ -f "$receipt" ]; then
-  cat "$receipt"
-else
-  printf 'UNKNOWN\n'
-fi
-"""
+        body = "submission_script=" + shlex.quote(script) + "\n" + _SLURM_RECEIPT
         args = (journal, name, mode)
         completed = (
             self.run_script(body, *args)
@@ -1804,7 +1813,7 @@ verify_many "${destinations[@]}"
     ) -> Path:
         local = Path(handle.local_bundle)
         for name in ("result.json", "execution.json"):
-            if not (temporary / name).is_file():
+            if not is_regular_file(temporary / name):
                 raise PermanentExecutionError(
                     f"remote stage result is missing required file: {name}"
                 )
@@ -1816,7 +1825,7 @@ verify_many "${destinations[@]}"
             execution = json.loads(
                 (temporary / "execution.json").read_text(encoding="utf-8")
             )
-        except (OSError, json.JSONDecodeError) as error:
+        except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise PermanentExecutionError(
                 "remote stage execution descriptor is unreadable"
             ) from error
@@ -1903,7 +1912,6 @@ cat "$bundle/result.json"
                     )
                     artifact_paths.append(artifact_path)
             except (
-                OSError,
                 KeyError,
                 TypeError,
                 json.JSONDecodeError,
@@ -2078,6 +2086,38 @@ def _worker_command(target: ExecutionTarget, bundle: str) -> str:
     return shlex.join([*shlex.split(target.command), "stage-worker", bundle])
 
 
+def process_worker_script(
+    target: ExecutionTarget, workdir: str, arguments: Sequence[str], *, setup: str | None
+) -> str:
+    """Render a worker launch script for a process target.
+
+    Parameters
+    ----------
+    target : ExecutionTarget
+        Worker executable and environment overrides.
+    workdir : str
+        Bundle directory on the execution host.
+    arguments : sequence of str
+        Worker subcommand and its arguments.
+    setup : str or None
+        Shell command to source the task's setup script before applying overrides.
+
+    Returns
+    -------
+    str
+        Bash script ending in an exec of the configured command.
+    """
+    lines = ["#!/bin/bash", "set -eo pipefail"]
+    if setup:
+        lines.append(setup)
+    lines.extend(f"export {key}={shlex.quote(str(value))}" for key, value in target.environment.items())
+    lines.extend([
+        f"cd {shlex.quote(workdir)}",
+        "exec " + shlex.join([*shlex.split(target.command), *arguments]),
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def _packed_md_command(
     target: ExecutionTarget, bundles: Sequence[str], packaged_setup: bool, setup: str | None,
 ) -> str:
@@ -2165,11 +2205,11 @@ def _wait_for_process_exit(pid: int, timeout: float) -> bool:
 
 
 def _local_execution_status(path: Path) -> ExecutionStatus | None:
-    if not path.is_file():
+    if not is_regular_file(path):
         return None
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
         return ExecutionStatus(
             "failed",
             f"execution descriptor is unreadable: {error}",
@@ -2215,10 +2255,10 @@ class ProcessExecutor:
         _prepare_setup(self.target, task)
         bundle = self.transport.deploy(task)
         local_execution = task.bundle / "execution.json"
-        if self.target.host is None and local_execution.is_file():
+        if self.target.host is None and is_regular_file(local_execution):
             try:
                 value = json.loads(local_execution.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
                 value = {}
             state = value.get("state") if isinstance(value, Mapping) else None
             pid = str(value.get("pid", "")) if isinstance(value, Mapping) else ""
@@ -2245,21 +2285,18 @@ class ProcessExecutor:
             )
             archive.mkdir(parents=True, exist_ok=False)
             local_execution.replace(archive / "execution.json")
-        lines = ["#!/bin/bash", "set -eo pipefail"]
         setup = (
             f"source {shlex.quote(f'{bundle}/target-setup.sh')}"
             if (task.bundle / "target-setup.sh").is_file()
             else setup_line(self.target.setup_script, local=self.target.host is None)
         )
-        if setup:
-            lines.append(setup)
-        for key, value in self.target.environment.items():
-            lines.append(f"export {key}={shlex.quote(value)}")
-        lines.extend([f"cd {shlex.quote(bundle)}", f"exec {_worker_command(self.target, bundle)}"])
         script_name = "submit.sh"
         log_name = "stdout.log"
         script = task.bundle / script_name
-        script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        script.write_text(
+            process_worker_script(self.target, bundle, ["stage-worker", bundle], setup=setup),
+            encoding="utf-8",
+        )
         script.chmod(0o755)
         if self.target.host is None:
             log = (task.bundle / log_name).open("ab")
@@ -2507,11 +2544,11 @@ class SlurmExecutor:
     def _worker_status(self, bundle: str) -> ExecutionStatus | None:
         if self.target.host is None:
             path = Path(bundle) / "execution.json"
-            if not path.is_file():
+            if not is_regular_file(path):
                 return None
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
                 return None
         else:
             script = """set -eo pipefail
@@ -2539,23 +2576,6 @@ cat "$bundle/execution.json"
             return ExecutionStatus("running", "worker running")
         return None
 
-    def _find_job(self, name: str, bundle: str) -> str | None:
-        # Only active jobs are safe to recover by deterministic job name.
-        # Historical sacct rows can outlive a deleted/reprepared workflow and
-        # therefore cannot prove ownership of the current task bundle.
-        args = ["squeue", "--noheader", "--name", name, "--format", "%A|%j"]
-        completed = self.transport.run(
-            [bundle, *args] if self.target.host else args,
-            cwd=Path(bundle) if not self.target.host else None,
-        )
-        if completed.returncode != 0:
-            return None
-        for line in completed.stdout.splitlines():
-            columns = line.strip().split("|")
-            if len(columns) >= 2 and columns[0].isdigit() and columns[1] == name:
-                return columns[0]
-        return None
-
     def _write_submission_script(
         self,
         task: StageTask,
@@ -2567,95 +2587,107 @@ cat "$bundle/execution.json"
             if (task.bundle / "target-setup.sh").is_file()
             else setup_line(self.target.setup_script, local=self.target.host is None)
         )
-        script.write_text(
-            render_script(
-                SlurmScript(
-                    job_name=self._job_name(task.task_id),
-                    output_path=f"{bundle}/stdout-%j.log",
-                    workdir=bundle,
-                    command=_worker_command(self.target, bundle),
-                    partition=str(self.target.partition),
-                    time_limit=self.target.time,
-                    qos=self.target.qos,
-                    cpus_per_task=self.target.cpus_per_task,
-                    gpus_per_node=self.target.gpus_per_node,
-                    directives=self._task_directives(task),
-                    environment=self.target.environment,
-                    setup_line=setup,
-                )
-            ),
-            encoding="utf-8",
+        contents = render_script(
+            SlurmScript(
+                job_name=self._job_name(task.task_id),
+                output_path=f"{bundle}/stdout-%j.log",
+                workdir=bundle,
+                command=_worker_command(self.target, bundle),
+                partition=str(self.target.partition),
+                time_limit=self.target.time,
+                qos=self.target.qos,
+                cpus_per_task=self.target.cpus_per_task,
+                gpus_per_node=self.target.gpus_per_node,
+                directives=self._task_directives(task),
+                environment=self.target.environment,
+                setup_line=setup,
+            )
         )
+        with staged_output(script) as pending:
+            pending.write_text(contents, encoding="utf-8")
         return script
 
     def launch(self, task: StageTask) -> ExecutionHandle:
         if os.environ.get("SLURM_JOB_ID") and self.target.host is None:
             raise ExecutionError("workflow controller must run on the Slurm login node")
-        _prepare_setup(self.target, task)
-        script_name = "submit.sh"
-        bundle = self.transport.deploy(task)
-        recovered_worker = self._worker_status(bundle)
-        if recovered_worker is not None and recovered_worker.terminal:
-            return ExecutionHandle(
-                task.task_id,
-                self.target.name,
-                "slurm",
-                f"recovered-{recovered_worker.state}",
-                str(task.bundle),
-                remote_bundle=bundle if self.target.host else None,
-                metadata={
-                    "job_name": self._job_name(task.task_id),
-                    "recovered_from_worker_result": True,
-                },
-            )
-        script = self._write_submission_script(task, bundle)
-        if self.target.host:
-            uploaded = self.transport.copy(
-                script,
-                f"{self.target.host}:{bundle}/{script_name}",
-            )
-            if uploaded.returncode != 0:
-                raise ExecutionError((uploaded.stderr or uploaded.stdout).strip())
-        name = self._job_name(task.task_id)
-        existing = self._find_job(name, bundle)
-        if existing is not None:
-            return ExecutionHandle(
-                task.task_id,
-                self.target.name,
-                "slurm",
-                existing,
-                str(task.bundle),
-                remote_bundle=bundle if self.target.host else None,
-                metadata={"job_name": name},
-            )
-        try:
-            job_id = submit_job(
-                lambda command: self.transport.run(
-                    [bundle, *command] if self.target.host else command,
-                    cwd=task.bundle if not self.target.host else None,
-                ),
-                script_name,
-            )
-        except SlurmSubmissionThrottled as error:
-            raise SubmissionDeferred(str(error)) from error
-        except SlurmSubmissionError as error:
-            if not error.accepted:
-                raise PermanentExecutionError(str(error)) from error
-            recovered = self._find_job(name, bundle)
-            if recovered is None:
-                raise ExecutionError(
-                    f"{error}; active job {name} could not be recovered"
-                ) from error
-            job_id = recovered
+        handle = self._single_submission(task, close=False)
+        if handle is None:
+            raise PermanentExecutionError("Slurm submission was closed before launch")
+        return handle
+
+    def close_submission(self, task: StageTask) -> ExecutionHandle | None:
+        """Recover the original job to cancel, or close its unstarted intent."""
+        return self._single_submission(task, close=True)
+
+    def _submission_intent(self, task: StageTask, *, rejected: str | None = None) -> dict:
+        intent = task.bundle / ".slurm-submission.json"
+        with (task.bundle / ".slurm-submission.lock").open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            if is_regular_file(intent):
+                saved = json.loads(intent.read_text(encoding="utf-8"))
+                if saved["name"] != rejected:
+                    return saved
+            legacy = rejected is None and is_regular_file(task.bundle / "submit.sh")
+            name = self._job_name(task.task_id) if legacy else f"nt-{task.stage}-{uuid.uuid4().hex}"
+            saved = {"name": name, "legacy": legacy}
+            atomic_write_json(intent, saved)
+            return saved
+
+    @staticmethod
+    def _single_journal(bundle: str, intent: Mapping[str, Any]) -> str:
+        # A remote deployment can replace a damaged bundle, but not its sibling journal.
+        parent = bundle if intent["legacy"] else bundle.rsplit("/", 1)[0]
+        return f"{parent}/.{intent['name']}"
+
+    def _single_receipt_handle(
+        self, task: StageTask, bundle: str, intent: Mapping[str, Any], receipt: str, *, close: bool = False,
+    ) -> ExecutionHandle | None:
+        kind, _, value = receipt.partition(" ")
+        name = intent["name"]
+        metadata = {"job_name": name}
+        if kind == "CLOSED" or (close and kind == "ERROR"):
+            return None
+        if kind == "ERROR":
+            if submission_is_throttled(value):
+                self._submission_intent(task, rejected=name)
+                raise SubmissionDeferred(value)
+            raise PermanentExecutionError(value)
+        if kind == "WORKER" and value in {"completed", "failed"}:
+            job_id = f"recovered-{value}"
+            metadata["recovered_from_worker_result"] = True
+        else:
+            journal = self._single_journal(bundle, intent)
+            job_id = parse_submission_job_id(value) if kind == "JOB" else None
+            if job_id is None:
+                raise ExecutionError(f"Slurm submission {name} remains unconfirmed; check {journal}")
+            metadata["submission_dir"] = journal
         return ExecutionHandle(
-            task.task_id,
-            self.target.name,
-            "slurm",
-            job_id,
-            str(task.bundle),
-            remote_bundle=bundle if self.target.host else None,
-            metadata={"job_name": name},
+            task.task_id, self.target.name, "slurm", job_id, str(task.bundle),
+            remote_bundle=bundle if self.target.host else None, metadata=metadata,
         )
+
+    def _single_submission(self, task: StageTask, *, close: bool) -> ExecutionHandle | None:
+        recovering = is_regular_file(task.bundle / ".slurm-submission.json")
+        intent = self._submission_intent(task)
+        bundle = str(task.bundle)
+        if self.target.host:
+            root = self.transport.resolve_remote_path(str(self.target.work_root))
+            bundle = f"{root.rstrip('/')}/{task.workflow_id}/jobs/{task.bundle.name}"
+        journal = self._single_journal(bundle, intent)
+        name = intent["name"]
+        worker = self._worker_status(bundle)
+        if worker is not None and worker.terminal:
+            receipt = f"WORKER {worker.state}"
+        elif intent["legacy"] or close:
+            receipt = self.transport.slurm_submission_receipt(journal, name, "adopt" if intent["legacy"] else "close")
+        else:
+            receipt = self.transport.slurm_submission_receipt(journal, name, "recover") if recovering else "UNSTARTED"
+            if receipt == "UNSTARTED":
+                _prepare_setup(self.target, task)
+                script = self._write_submission_script(task, bundle).read_text(encoding="utf-8")
+                self.transport.deploy(task)
+                receipt = self.transport.slurm_submission_receipt(journal, name, "submit", script)
+        return self._single_receipt_handle(task, bundle, intent, receipt, close=close)
 
     def launch_stage_batch(
         self,
@@ -2820,62 +2852,39 @@ cat "$bundle/execution.json"
             f"{root.rstrip('/')}/{workflow_id}/jobs/{task.bundle.name}"
             for task in tasks
         )
-        for task, bundle in zip(tasks, remote_bundles, strict=True):
+        intents = [self._submission_intent(task) for task in tasks]
+        for task, bundle, intent in zip(tasks, remote_bundles, intents, strict=True):
             _prepare_setup(self.target, task)
-            self._write_submission_script(task, bundle)
-        deployed = self.transport.deploy_many(
-            tasks,
-            resolved_root=root,
-        )
-        arguments: list[str] = []
-        for task, bundle in zip(tasks, deployed, strict=True):
-            arguments.extend([bundle, self._job_name(task.task_id)])
-        completed = self.transport.run_script(
-            """set -eo pipefail
-declare -A active_jobs=()
-while IFS='|' read -r job_id job_name; do
-  if [[ "$job_id" =~ ^[0-9]+$ ]] && [ -n "$job_name" ]; then
-    active_jobs["$job_name"]=$job_id
-  fi
-done < <(squeue --noheader --format '%A|%j')
+            if not intent["legacy"]:
+                self._write_submission_script(task, bundle)
+        deployed = self.transport.deploy_many(tasks, resolved_root=root)
+        arguments = []
+        for bundle, intent in zip(deployed, intents, strict=True):
+            arguments.extend([bundle, self._single_journal(bundle, intent), intent["name"],
+                              "adopt" if intent["legacy"] else "submit"])
+        body = "receipt() (\n" + _SLURM_RECEIPT + "\n)\n" + r"""set -eo pipefail
 while [ "$#" -gt 0 ]; do
   bundle=$1
-  name=$2
-  shift 2
-  if [ -f "$bundle/execution.json" ]; then
-    if grep -Eq '"state"[[:space:]]*:[[:space:]]*"COMPLETED"' "$bundle/execution.json"; then
-      printf 'RECOVERED\t%s\tcompleted\n' "$name"
-      continue
-    fi
-    if grep -Eq '"state"[[:space:]]*:[[:space:]]*"FAILED"' "$bundle/execution.json"; then
-      printf 'RECOVERED\t%s\tfailed\n' "$name"
-      continue
-    fi
-  fi
-  existing=${active_jobs[$name]-}
-  if [ -n "$existing" ]; then
-    printf 'JOB\t%s\t%s\n' "$name" "$existing"
-    continue
-  fi
-  if output=$(cd "$bundle" && sbatch --parsable submit.sh 2>&1); then
-    job_id=${output%%;*}
-    if [[ "$job_id" =~ ^[0-9]+$ ]]; then
-      active_jobs["$name"]=$job_id
-      printf 'JOB\t%s\t%s\n' "$name" "$job_id"
-      continue
-    fi
-    detail="Slurm accepted an unparseable submission: $output"
+  journal=$2
+  name=$3
+  mode=$4
+  shift 4
+  if grep -Eq '"state"[[:space:]]*:[[:space:]]*"COMPLETED"' "$bundle/execution.json" 2>/dev/null; then
+    result='WORKER completed'
+  elif grep -Eq '"state"[[:space:]]*:[[:space:]]*"FAILED"' "$bundle/execution.json" 2>/dev/null; then
+    result='WORKER failed'
   else
-    detail=$output
+    submission_script=""
+    if [ "$mode" = submit ]; then
+      submission_script=$(cat "$bundle/submit.sh")
+    fi
+    result=$(receipt "$journal" "$name" "$mode")
   fi
-  detail=$(printf '%s' "$detail" | tr '\t\r\n' '   ')
-  printf 'ERROR\t%s\t%s\n' "$name" "$detail"
-  break
+  printf '%s\t%s\n' "$name" "$(printf '%s' "$result" | tr '\t\r\n' '   ')"
+  case "$result" in JOB\ *|WORKER\ *) ;; *) break ;; esac
 done
-""",
-            *arguments,
-            timeout=600,
-        )
+"""
+        completed = self.transport.run_script(body, *arguments, timeout=600)
         if completed.returncode != 0:
             raise ExecutionError(
                 (
@@ -2885,63 +2894,23 @@ done
                 ).strip()
             )
 
-        by_name = {
-            self._job_name(task.task_id): (index, task, bundle)
-            for index, (task, bundle) in enumerate(
-                zip(tasks, deployed, strict=True)
-            )
-        }
-        results: list[ExecutionHandle | ExecutionError | None] = [
-            None
-        ] * len(tasks)
-        for line in completed.stdout.splitlines():
-            columns = line.split("\t", 2)
-            if len(columns) != 3 or columns[1] not in by_name:
-                raise ExecutionError(
-                    f"remote batch submission returned invalid output: {line}"
-                )
-            kind, name, value = columns
-            index, task, bundle = by_name[name]
-            if kind == "JOB":
-                job_id = parse_submission_job_id(value)
-                if job_id is None:
-                    raise ExecutionError(
-                        f"remote batch submission returned invalid job id: {value}"
-                    )
-                results[index] = ExecutionHandle(
-                    task.task_id,
-                    self.target.name,
-                    "slurm",
-                    job_id,
-                    str(task.bundle),
-                    remote_bundle=bundle,
-                    metadata={"job_name": name},
-                )
-            elif kind == "RECOVERED" and value in {
-                "completed",
-                "failed",
-            }:
-                results[index] = ExecutionHandle(
-                    task.task_id,
-                    self.target.name,
-                    "slurm",
-                    f"recovered-{value}",
-                    str(task.bundle),
-                    remote_bundle=bundle,
-                    metadata={
-                        "job_name": name,
-                        "recovered_from_worker_result": True,
-                    },
-                )
-            elif kind == "ERROR":
-                if submission_is_throttled(value):
-                    results[index] = SubmissionDeferred(value)
-                else:
-                    results[index] = PermanentExecutionError(value)
-            else:
-                raise ExecutionError(
-                    f"remote batch submission returned invalid output: {line}"
-                )
+        results: list[ExecutionHandle | ExecutionError | None] = [None] * len(tasks)
+        rows = completed.stdout.splitlines()
+        if not rows or len(rows) > len(tasks):
+            raise ExecutionError("remote batch submission returned an invalid number of receipts")
+        for index, line in enumerate(rows):
+            name, separator, receipt = line.partition("\t")
+            if not separator or name != intents[index]["name"]:
+                raise ExecutionError(f"remote batch submission returned an unexpected receipt: {line}")
+            try:
+                handle = self._single_receipt_handle(tasks[index], deployed[index], intents[index], receipt)
+                if handle is None:
+                    raise PermanentExecutionError("Slurm submission was closed before launch")
+                results[index] = handle
+            except ExecutionError as error:
+                results[index] = error
+        if len(rows) < len(tasks) and isinstance(results[len(rows) - 1], ExecutionHandle):
+            raise ExecutionError("remote batch submission returned incomplete receipts")
         return tuple(results)
 
     @staticmethod

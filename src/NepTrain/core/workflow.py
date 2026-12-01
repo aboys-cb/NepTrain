@@ -1627,6 +1627,13 @@ def _training_progress(
     output = _active_md_output(current)
     if output is None:
         return None
+    if config.get("training", {}).get("backend", "gpumd") == "gpumd":
+        from .training import latest_gpumd_attempt
+
+        try:
+            _, output = latest_gpumd_attempt(output)
+        except OSError:
+            return None
     path = output / "loss.out"
     text = _tail_text(path)
     if text is None:
@@ -2161,6 +2168,38 @@ def _release_paused_scenarios(controller, requested):
     return any(releases.get(sid, -1) >= item["paused_generation"] for sid, item in paused.items())
 
 
+def _resume_training_diagnosis(controller, workspace: WorkflowWorkspace, generation: int) -> bool:
+    """Reopen diagnosed training once the recorded training settings change."""
+    from .workflow_iteration import WorkflowIterationAdapter
+
+    record = controller._ledger()["generations"][str(generation)]
+    train = record["stages"].get("train")
+    already_reopened = train is None
+    if already_reopened:
+        # Older controllers could exit after archiving train, before clearing the diagnosis.
+        attempts = record.get("recovery_attempts", [])
+        if attempts and attempts[-1].get("from_stage") == "train" and not controller.state.get("current"):
+            train = attempts[-1]["stages"].get("train")
+    metrics = (train or {}).get("metrics", {})
+    if not metrics.get("activation_diagnosis") or not metrics.get("attempted_training_settings_sha256"):
+        raise WorkflowError(f"G{generation} training diagnosis has no matching recorded training attempt")
+    adapter = WorkflowIterationAdapter(
+        controller.config, base_dir=workspace.root, initial_training=None,
+        active_stage="train", active_generation_kind="acquisition",
+    )
+    if adapter.training_settings_hash() == metrics["attempted_training_settings_sha256"]:
+        return False
+    if already_reopened:
+        controller.state["state"] = "idle"
+        controller.state.pop("activation_diagnosis_generation")
+        controller.state.pop("reason", None)
+        controller._save()
+    else:
+        with restart_checkpoint(workspace, generation=generation, from_stage="train", task_scope="all"):
+            controller.restart_from(generation=generation, from_stage="train", task_scope="all")
+    return True
+
+
 @_serialize_controller_action
 def resume_workflow(
     output_dir: str | Path,
@@ -2234,16 +2273,11 @@ def resume_workflow(
         controller = PersistentController(output)
         blocked_generation = controller.state.get("activation_diagnosis_generation") if diagnosing else None
         if blocked_generation:
-            from .workflow_iteration import WorkflowIterationAdapter
             if release_scenarios:
                 raise WorkflowError("This diagnosis concerns model training. Review the paired prediction checks.")
-            adapter = WorkflowIterationAdapter(controller.config, base_dir=output, initial_training=None,
-                                               active_stage="train", active_generation_kind="acquisition")
-            train = controller._ledger()["generations"][str(blocked_generation)]["stages"]["train"]["metrics"]
-            if adapter.training_settings_hash() == train["attempted_training_settings_sha256"]:
+            if not _resume_training_diagnosis(controller, workspace, blocked_generation):
                 return WorkflowResume(preparation.workflow_id, "diagnosis_required", preparation.manifest,
                                       config_changes=config_changes)
-            controller.restart_from(generation=blocked_generation, from_stage="train", task_scope="all")
         elif diagnosing and not _release_paused_scenarios(controller, release_scenarios):
             return WorkflowResume(preparation.workflow_id, "diagnosis_required", preparation.manifest,
                                   config_changes=config_changes)

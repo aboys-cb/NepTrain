@@ -283,10 +283,10 @@ neptrain task cancel runs/label-...
 - `status` 只做一次有界查询和收集，不会永久等待。
 - `wait` 持续轮询到终态，并在状态变化时把进度写到 stderr。
 - `cancel` 取消当前 Slurm attempt，不删除已完成且校验通过的 shard。
-- `retry` 只重提需要重算、且旧执行已确认终止的 shard。仍在排队、运行或调度器暂时无法查询时保留原作业，稍后再检查状态。若提交重试后连接中断，可对同一运行目录再执行 `task retry`；命令先核对原提交回执，确认已有作业号后继续跟踪该作业。
+- 首次提交或重试时连接中断，可对同一运行目录执行 `task status` 核对回执。状态为 `submitting` 时，按提示运行 `task retry` 继续原提交。已经取得作业号的分片会继续跟踪。重算仅针对旧执行已终止且结果确认无效或缺失的分片。遇到存储读取错误时，待文件系统恢复后再试。
 - `logs` 获取日志，不改变 operation 或 scheduler 状态。
 
-作业从 `prepared/submitted/running/cancelling` 进入
+作业从 `prepared/submitting/submitted/running/cancelling` 进入
 `complete/failed/cancelled/damaged`。作业已从 `squeue` 消失时会继续查询
 `sacct`；在有界 accounting grace 之后仍不可见才标记 `LOST` 并允许 retry，
 不会无限显示 RUNNING。
@@ -342,5 +342,4 @@ operation、结构顺序和 artifact hash。最终文件只在全部 shard 均�
 可诊断失败，不会把部分 `labeled.xyz` 当成完整结果。
 
 
-本地和远程手动任务都会保存 setup 脚本副本。任务准备完成后修改原脚本不会改变已有任务；
-使用修改后的启动环境时，请准备一个新任务。
+本地和远程任务都会将准备时可读取的本地 setup 脚本打包。要使用更新后的脚本，请准备新任务。本地 process 目标与 workflow 使用相同的启动顺序。worker 先加载 setup 脚本，再应用 target 的 `environment`，最后执行配置的 `command`。

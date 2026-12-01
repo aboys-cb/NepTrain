@@ -106,13 +106,14 @@ def build_coverage(
     threshold,
     backend,
     protocol,
+    reference_protocols=(),
     offsets=(),
 ):
     """Store the baseline once, including duplicate occurrences and their owners."""
     trusted = []
     exact = {}
     for i, frame in enumerate(training):
-        if not compatible_dft_reference(frame, backend, protocol):
+        if not compatible_dft_reference(frame, backend, reference_protocols or protocol):
             continue
         validate_labeled_frame(frame)
         trusted.append(i)

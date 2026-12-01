@@ -139,7 +139,7 @@ def test_gpumd_restart_overrides_only_restart_owned_config(
     monkeypatch.setattr("NepTrain.core.training.subprocess.run", fake_run)
     monkeypatch.setitem(sys.modules, "nep_adapters", _ordinary_model_adapter())
 
-    train(
+    result = train(
         TrainingRequest(
             config_file=config_file,
             train_file=train_file,
@@ -153,6 +153,7 @@ def test_gpumd_restart_overrides_only_restart_owned_config(
     assert "generation 2500 # original duration" in captured["config"]
     assert "lambda_1 0 # regularization" in captured["config"]
     assert captured["restart"] == b"previous checkpoint"
+    assert result.checkpoint is None
 
 
 def test_gpumd_spin_copies_row_major_datasets(tmp_path, monkeypatch):
@@ -236,7 +237,33 @@ def test_gpumd_training_failure_reports_process_detail_and_rejects_stale_model(
             "gpumd",
         )
 
-    assert not stale.exists()
+    assert stale.read_text() == "stale model\n"
+    assert next(output.glob("gpumd-attempt-*/nep.err")).read_text().endswith("invalid training input\n")
+
+
+def test_gpumd_reused_directory_only_returns_this_attempt(tmp_path, monkeypatch):
+    source = tmp_path / "train.xyz"
+    write(source, Atoms("Fe", cell=[3, 3, 3], pbc=True), format="extxyz")
+    config = tmp_path / "nep.in"
+    config.write_text("type 1 Fe\n")
+    root = tmp_path / "output"
+    root.mkdir()
+    old_files = ["nep.restart", "loss.out", "virial_train.out", "output.log"]
+    for name in old_files:
+        (root / name).write_text("old run")
+
+    def run(command, *, cwd, **kwargs):
+        assert not any((cwd / name).exists() for name in old_files)
+        (cwd / "nep.txt").write_text("new model")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("NepTrain.core.training.subprocess.run", run)
+    monkeypatch.setitem(sys.modules, "nep_adapters", _ordinary_model_adapter())
+    result = train(TrainingRequest(config, source, root), "gpumd")
+    assert result.checkpoint is None and set(result.outputs).isdisjoint(old_files)
+    assert json.loads(result.outputs["training-report.json"].read_text())["status"] == "unavailable"
+    assert all(path.parent == result.best_model.parent for path in result.outputs.values())
+    assert all((root / name).read_text() == "old run" for name in old_files)
 
 
 def test_gpumd_training_rejects_missing_restart_before_launch(

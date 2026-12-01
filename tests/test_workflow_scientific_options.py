@@ -7,6 +7,7 @@ from NepTrain.core.candidate_pool import write_candidate_pool
 from NepTrain.core.config import validate_config
 from NepTrain.core.iteration import GenerationPlan, StageContext
 from NepTrain.core.reporting import ParitySeries
+from NepTrain.core.scientific_data import dft_protocol_id
 from NepTrain.core.workflow_iteration import (
     PredictionEvaluation,
     WorkflowIterationAdapter,
@@ -50,16 +51,28 @@ def test_rmse_with_independent_quality_criterion(tmp_path, criterion, limit):
 
 
 @pytest.mark.parametrize("case,gaps", [
-    ("exact", 0), ("wrong_protocol", 1), ("missing_trajectory", 1), ("unknown_identity", None),
+    ("exact", 0), ("wrong_protocol", 1), ("missing_protocol", 1), ("legacy_implicit_input", 1),
+    ("legacy_explicit_input", 0), ("missing_trajectory", 1), ("unknown_identity", None),
 ])
 def test_empty_selection_reports_actual_dft_coverage(tmp_path, case, gaps):
     model = tmp_path / "model"
     model.write_text("fixture")
     training = tmp_path / "prior.xyz"
+    labeling = {"backend": "vasp"}
     reference = [labeled(frame(x, "history")) for x in (0, 2, 4)]
     if case == "wrong_protocol":
         for f in reference:
             f.info["neptrain_dft_protocol_sha256"] = "other"
+    elif case == "missing_protocol":
+        for f in reference:
+            del f.info["neptrain_dft_protocol_sha256"]
+    elif case.startswith("legacy_"):
+        if case == "legacy_explicit_input":
+            template = tmp_path / "INCAR"
+            template.write_text("EDIFF = 1e-7\n")
+            labeling["input_path"] = str(template)
+        for f in reference:
+            f.info["neptrain_dft_protocol_sha256"] = dft_protocol_id(labeling, tmp_path)
     write_extxyz(training, reference)
     x = 0.01 if case == "wrong_protocol" else 0.0
     candidates, manifest = tmp_path / "candidates.xyz", tmp_path / "pool.json"
@@ -76,7 +89,7 @@ def test_empty_selection_reports_actual_dft_coverage(tmp_path, case, gaps):
     attempts_file = tmp_path / "attempts.json"
     attempts_file.write_text(json.dumps({"attempts": attempts}))
     adapter = WorkflowIterationAdapter(
-        {"labeling": {"backend": "vasp"}, "sampling": {"selection": {"novelty": "auto"}}},
+        {"labeling": labeling, "sampling": {"selection": {"novelty": "auto"}}},
         initial_training=training, active_stage="label", runtime=WorkflowRuntime(descriptors=lambda _, atoms: features(atoms))
     )
     context = StageContext(1, tmp_path, GenerationPlan(1, 7, 5, max_extra_selected=2), {
