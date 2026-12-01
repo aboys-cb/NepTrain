@@ -119,7 +119,8 @@ def test_extend_refuses_active_controller_without_pending_edits(tmp_path):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_extension_retries_if_interrupted_before_committing_manifest(tmp_path, monkeypatch, legacy):
+@pytest.mark.parametrize("failed_write", ["plan", "manifest"])
+def test_extension_retries_if_interrupted_before_committing_manifest(tmp_path, monkeypatch, legacy, failed_write):
     from NepTrain.core import workflow_config
     prep = prepared(tmp_path)
     if legacy:
@@ -128,16 +129,22 @@ def test_extension_retries_if_interrupted_before_committing_manifest(tmp_path, m
         (prep.output_dir / snapshot).unlink()
         prep.manifest.write_text(json.dumps(manifest))
     original = workflow_config.atomic_write_json
+    old_manifest = prep.manifest.read_bytes()
+    old_project = prep.config_file.read_bytes()
+    failed_path = prep.manifest if failed_write == "manifest" else prep.plans[-1].with_name("generation-4.json")
 
-    def fail_manifest(path, value):
-        if path == prep.manifest:
+    def interrupt_write(path, value):
+        if path == failed_path:
             raise OSError("interrupted before manifest commit")
         return original(path, value)
 
     with monkeypatch.context() as patched:
-        patched.setattr(workflow_config, "atomic_write_json", fail_manifest)
+        patched.setattr(workflow_config, "atomic_write_json", interrupt_write)
         with pytest.raises(OSError, match="interrupted"):
             extend_workflow(prep, 4)
+    assert prep.manifest.read_bytes() == old_manifest
+    if failed_write == "plan":
+        assert prep.config_file.read_bytes() == old_project
     result = extend_workflow(prep, 4)
     assert len(result.plans) == 4
     manifest = json.loads(prep.manifest.read_bytes())

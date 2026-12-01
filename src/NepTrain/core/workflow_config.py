@@ -1,25 +1,33 @@
 """Classify project edits and adopt operational changes at controller restart."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack, contextmanager
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 from pathlib import Path
 import shlex
 import shutil
 import tempfile
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from .config import ConfigError, load_config, save_config
+from .content_addressing import file_sha256
 from .persistence import atomic_write_json
 from .sampling_route import normalized_progression
+from .workflow_transaction import stopped_workflow_lock as stopped_workflow_lock, workflow_lock
+from .workflow_workspace import WorkflowConfigError, WorkflowError, WorkflowWorkspace
+from .workflow_inputs import (
+    additional_generation_plans,
+    dependency_record,
+    resolve_config_paths,
+    validate_labeled_dataset,
+    workflow_dependencies,
+)
 
-
-class WorkflowConfigError(ValueError):
-    pass
+if TYPE_CHECKING:
+    from .iteration import GenerationPlan
 
 
 _RESOURCE_FIELDS = {
@@ -507,9 +515,11 @@ def setup_records(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
     return records
 
 
-def inspect_setup_changes(manifest: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+def inspect_setup_changes(
+    manifest: Mapping[str, Any], *, records: list[dict[str, Any]] | None = None
+) -> tuple[dict[str, Any], ...]:
     before = {r["role"]: r for r in manifest.get("dependencies", []) if r.get("role", "").startswith("execution_setup_")}
-    after = {r["role"]: r for r in setup_records(manifest)}
+    after = {r["role"]: r for r in (setup_records(manifest) if records is None else records)}
     changes = []
     for role in sorted(before.keys() | after.keys()):
         old, new = before.get(role), after.get(role)
@@ -566,87 +576,131 @@ def snapshot_setup_records(root: Path, records: list[dict[str, Any]], *, preview
     return result
 
 
-@contextmanager
-def stopped_workflow_lock(root: Path, *, preview: bool = False):
-    """Guard manifest and controller state together against all other writers."""
-    from .workflow_workspace import WorkflowWorkspace
-
-    workspace = WorkflowWorkspace.locate(root)
-    with ExitStack() as stack:
-        for path in (workspace.manifest_lock, workspace.controller_lock):
-            if preview and not path.exists():
-                continue
-            handle = stack.enter_context(path.open("r+" if preview else "a+"))
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise WorkflowConfigError(
-                    "Workflow is running or busy. Stop the controller with "
-                    "workflow stop --keep-jobs before changing workflow state."
-                ) from error
-        from .workflow import _recover_restart_checkpoint
-
-        _recover_restart_checkpoint(workspace, preview=preview)
-        yield workspace
-
-
 def accept_config_changes(root: Path, *, total_generations: int | None = None) -> tuple[dict[str, Any], ...]:
-    with stopped_workflow_lock(root) as workspace:
-        return _update_config_locked(workspace, total_generations=total_generations)
+    """Validate and publish edits under the stopped workflow's locks."""
+    from .workflow import accept_config_changes as accept
+
+    return accept(root, total_generations=total_generations)
 
 
-def _update_config_locked(workspace, *, total_generations: int | None = None, sampling_restart: bool = False,
-                          preview: bool = False, before_commit: Callable[[Mapping[str, Any]], None] | None = None):
-    """Validate all inputs before invoking a sampling rollback or publishing the revision."""
-    from .workflow import _append_generation_plans, _coerce_preparation, _validated_manifest, _workflow_progress
+@dataclass
+class ConfigRevision:
+    """Reviewed configuration and the inputs needed to publish it under the workflow lock."""
 
+    manifest: dict[str, Any]
+    changes: tuple[dict[str, Any], ...]
+    launch_records: list[dict[str, Any]]
+    needs_publication: bool
+    plans: tuple[GenerationPlan, ...] = ()
+    extended_project: dict[str, Any] | None = None
+
+    def stage_inputs(self, workspace: WorkflowWorkspace) -> None:
+        """Save validated inputs and plan files before constructing new task attempts."""
+        if not self.needs_publication:
+            return
+        snapshot_setup_records(workspace.root, self.launch_records)
+        for plan in self.plans:
+            path = workspace.plans_dir / f"generation-{plan.generation}.json"
+            atomic_write_json(path, plan.to_dict())
+            self.manifest["plans"].append({"path": str(path), "sha256": file_sha256(path)})
+        record = self.manifest["config"]
+        if self.extended_project is not None:
+            with tempfile.NamedTemporaryFile(dir=workspace.root, suffix=".yaml.tmp", delete=False) as stream:
+                staged_project = Path(stream.name)
+            try:
+                save_config(self.extended_project, staged_project)
+                shutil.copymode(workspace.project_file, staged_project)
+                if file_sha256(workspace.project_file) != record["sha256"]:
+                    raise WorkflowConfigError("Project changed during configuration review; retry.")
+                record["sha256"] = file_sha256(staged_project)
+                staged_project.replace(workspace.project_file)
+            finally:
+                staged_project.unlink(missing_ok=True)
+        self.manifest["config"] = snapshot_config(record)
+        if self.extended_project is not None:
+            self.manifest["config_updates"][-1]["after"] = dict(self.manifest["config"])
+
+    def publish(self, workspace: WorkflowWorkspace) -> None:
+        """Recheck the editable inputs and make the staged revision authoritative."""
+        if file_sha256(workspace.project_file) != self.manifest["config"]["sha256"]:
+            raise WorkflowConfigError("Project changed during configuration review; retry.")
+        if self.launch_records != setup_records(self.manifest):
+            raise WorkflowConfigError("Launch script changed during configuration review; retry.")
+        if not self.needs_publication:
+            return
+        if self.extended_project is not None and workspace.controller_file.is_file():
+            state = json.loads(workspace.controller_file.read_bytes())
+            if state.get("state") == "budget_exhausted":
+                state.update(state="idle", current=None)
+                state.pop("reason", None)
+                atomic_write_json(workspace.controller_file, state)
+        atomic_write_json(workspace.manifest, self.manifest)
+
+
+def review_config_revision(
+    workspace: WorkflowWorkspace, manifest: dict[str, Any], *,
+    total_generations: int | None = None, sampling_restart: bool = False,
+) -> ConfigRevision:
+    """Build a candidate revision without changing files.
+
+    Parameters
+    ----------
+    workspace : WorkflowWorkspace
+        Stopped workflow whose metadata locks the caller holds.
+    manifest : dict
+        Freshly validated manifest owned by this review.
+    total_generations : int, optional
+        New sampling budget for an explicit extension.
+    sampling_restart : bool, optional
+        Allow edits that require rebuilding all sampling evidence.
+
+    Returns
+    -------
+    ConfigRevision
+        Candidate metadata, changes and inputs to stage before publication.
+    """
     root = workspace.root
-    preparation = _coerce_preparation(root)
-    manifest = _validated_manifest(preparation, extension_total=total_generations, sampling_restart=sampling_restart)
-    budget = int(manifest.get("sampling_generation_budget", len(preparation.plans)))
-    if total_generations is not None:
-        progress = _workflow_progress(preparation, manifest)
-        if progress.state not in {"prepared", "complete", "incomplete", "budget_exhausted"}:
-            raise WorkflowConfigError("workflow can only be extended from a valid generation prefix")
-        if total_generations <= budget:
-            raise WorkflowConfigError(f"extension target must exceed current total {budget}")
+    budget = int(manifest.get("sampling_generation_budget", len(manifest["plans"])))
     record = manifest["config"]
-    current_hash = _sha(workspace.project_file.read_bytes())
-    launch_records = setup_records(manifest)
-    changes = (*inspect_config(record, extension_total=total_generations, sampling_restart=sampling_restart), *inspect_setup_changes(manifest))
+    try:
+        current_hash = file_sha256(workspace.project_file)
+    except OSError as error:
+        raise WorkflowError(f"Cannot read workflow project: {workspace.project_file}: {error}") from error
+    try:
+        project_changes = inspect_config(record, extension_total=total_generations, sampling_restart=sampling_restart)
+        launch_records = setup_records(manifest)
+        changes = (*project_changes, *inspect_setup_changes(manifest, records=launch_records))
+    except WorkflowConfigError as error:
+        raise WorkflowError(str(error)) from error
     if launch_records != setup_records(manifest):
         raise WorkflowConfigError("Launch script changed during configuration review; retry.")
     if _sha(workspace.project_file.read_bytes()) != current_hash:
         raise WorkflowConfigError("Project changed during configuration review; retry.")
     old_launch = [r for r in manifest.get("dependencies", []) if r.get("role", "").startswith("execution_setup_")]
     portable_config, _ = load_config(workspace.project_file)
-    needs_reserve = bool(portable_config.get("workflow", {}).get("convergence")) and len(preparation.plans) <= budget
+    needs_reserve = bool(portable_config.get("workflow", {}).get("convergence")) and len(manifest["plans"]) <= budget
     if (
         total_generations is None and not needs_reserve
         and current_hash == record["sha256"] and record.get("snapshot") and not changes
         and all(r.get("snapshot") for r in old_launch)
     ):
-        if before_commit:
-            before_commit(manifest)
-        return ()
+        return ConfigRevision(manifest, (), launch_records, needs_publication=False)
     new_label_inputs = None
     old_label_inputs = [r for r in manifest.get("dependencies", []) if r.get("role") == "labeling_input"]
     if any(c["field"].startswith("labeling.hubbard") or c["field"] == "labeling.input_path" for c in changes):
-        from .workflow import _dependencies, _resolved_config
         from .dft.vasp.native import validate_vasp_input_file
-        config = _resolved_config(portable_config, workspace.root)
+        config = resolve_config_paths(portable_config, workspace.root)
         label = config["labeling"]
         validate_vasp_input_file(label["input_path"], hubbard=label.get("hubbard"))
-        new_label_inputs = [r for r in _dependencies(config) if r.get("role") == "labeling_input"]
+        new_label_inputs = [r for r in workflow_dependencies(config) if r.get("role") == "labeling_input"]
     old_sampling = [r for r in manifest.get("dependencies", [])
                     if r.get("role", "").startswith("sampling_route_")]
     new_sampling = None
     new_routes = None
     if any(c["field"].startswith("sampling.routes.") for c in changes):
-        from .workflow import _dependencies, _resolved_config
         from .sampling_route import load_sampling_routes
-        config = _resolved_config(portable_config, workspace.root)
-        new_sampling = [r for r in _dependencies(config)
+        config = resolve_config_paths(portable_config, workspace.root)
+        new_sampling = [r for r in workflow_dependencies(config)
                         if r.get("role", "").startswith("sampling_route_")]
         new_routes = [{"route_id": route.route_id,
                        "route_fingerprint": route.fingerprint,
@@ -658,8 +712,7 @@ def _update_config_locked(workspace, *, total_generations: int | None = None, sa
     old_training = [r for r in manifest.get("dependencies", []) if r.get("role") in training_roles]
     new_training = []
     if training_roles:
-        from .workflow import _path_record, _resolved_config, _validate_labeled_dataset_for_preparation
-        config = _resolved_config(portable_config, workspace.root)
+        config = resolve_config_paths(portable_config, workspace.root)
         for field, role in _TRAINING_INPUT_ROLES.items():
             if role not in training_roles:
                 continue
@@ -670,17 +723,15 @@ def _update_config_locked(workspace, *, total_generations: int | None = None, sa
             if not source.is_file():
                 raise WorkflowConfigError(f"{field} does not exist: {source}")
             if role == "training_supplement":
-                _validate_labeled_dataset_for_preparation(
+                validate_labeled_dataset(
                     source, role=field, expect_spin=bool(config.get("md", {}).get("spin"))
                 )
-            new_training.append(_path_record(role, source))
-    new_launch = snapshot_setup_records(root, launch_records, preview=preview)
+            new_training.append(dependency_record(role, source))
+    new_launch = snapshot_setup_records(root, launch_records, preview=True)
+    extra_plans = ()
     if total_generations is not None or needs_reserve:
         portable_config.setdefault("workflow", {})["max_model_generations"] = total_generations or budget
-        _append_generation_plans(workspace, manifest, portable_config, preview=preview)
-    if preview:
-        snapshot_config({**record, "sha256": current_hash}, preview=True)
-        return changes
+        extra_plans = additional_generation_plans(manifest, portable_config)
     if total_generations is not None:
         changes = (*changes, {
             "field": "workflow.max_model_generations", "before": budget, "after": total_generations,
@@ -691,18 +742,7 @@ def _update_config_locked(workspace, *, total_generations: int | None = None, sa
             "created_at": datetime.now(timezone.utc).isoformat(),
             "from_generations": budget, "to_generations": total_generations,
         })
-        with tempfile.NamedTemporaryFile(dir=workspace.root, suffix=".yaml.tmp", delete=False) as stream:
-            staged_project = Path(stream.name)
-        try:
-            save_config(portable_config, staged_project)
-            shutil.copymode(workspace.project_file, staged_project)
-            if _sha(workspace.project_file.read_bytes()) != current_hash:
-                raise WorkflowConfigError("Project changed during configuration review; retry.")
-            current_hash = _sha(staged_project.read_bytes())
-            staged_project.replace(workspace.project_file)
-        finally:
-            staged_project.unlink(missing_ok=True)
-    updated = snapshot_config({**record, "sha256": current_hash})
+    updated = snapshot_config({**record, "sha256": current_hash}, preview=True)
     if current_hash != record["sha256"] or changes:
         manifest.setdefault("config_updates", []).append({
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -745,25 +785,16 @@ def _update_config_locked(workspace, *, total_generations: int | None = None, sa
     manifest["dependencies"] = [
         r for r in manifest.get("dependencies", []) if not r.get("role", "").startswith("execution_setup_")
     ] + new_launch
-    if total_generations is not None and workspace.controller_file.is_file():
-        state = json.loads(workspace.controller_file.read_bytes())
-        if state.get("state") == "budget_exhausted":
-            state.update(state="idle", current=None)
-            state.pop("reason", None)
-            atomic_write_json(workspace.controller_file, state)
-    if before_commit:
-        before_commit(manifest)
-    atomic_write_json(workspace.manifest, manifest)
-    return changes
+    return ConfigRevision(
+        manifest, changes, launch_records, needs_publication=True, plans=extra_plans,
+        extended_project=portable_config if total_generations is not None else None,
+    )
 
 
 def remember_config(root: Path) -> None:
     """Give unchanged legacy workflows a baseline before their first edit."""
-    from .workflow import _workflow_lock
-    from .workflow_workspace import WorkflowWorkspace
-
     workspace = WorkflowWorkspace.locate(root)
-    with _workflow_lock(root):
+    with workflow_lock(root):
         manifest = json.loads(workspace.manifest.read_text(encoding="utf-8"))
         record = manifest["config"]
         if record.get("snapshot") or _sha(workspace.project_file.read_bytes()) != record["sha256"]:

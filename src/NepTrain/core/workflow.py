@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
-import fcntl
 import hashlib
-import json
 import logging
 import math
 from pathlib import Path
@@ -28,25 +25,36 @@ from .generation_policy import (
     LEGACY_GENERATION_PROTOCOL,
 )
 from .generation_policy import generation_disposition, generation_stage_sequence, generation_stop_state, stage_for_role
+from .md.template import route_timestep_ps as _md_timestep_ps
 from .persistence import atomic_write_json
-from .workflow_workspace import WorkflowWorkspace
+from .workflow_workspace import WorkflowError, WorkflowWorkspace, read_workflow_json as _read_json
+from .workflow_inputs import (
+    optional_labeled_dataset_issue,
+    load_sampling_frames,
+    workflow_dependencies,
+    dependency_record,
+    generation_plans,
+    resolve_config_paths,
+    validate_labeled_dataset,
+)
+from .workflow_transaction import (
+    controller_action_lock,
+    read_restart_checkpoint,
+    restart_checkpoint,
+    stopped_workflow_lock,
+)
 from .sampling_route import load_sampling_routes
 from .scientific_data import STRUCTURE_ID_VERSION
 from .workflow_config import (
+    ConfigRevision,
     WorkflowConfigError,
-    accept_config_changes,
-    _update_config_locked,
-    stopped_workflow_lock,
     check_finalization_policy,
     inspect_config,
     inspect_setup_changes,
+    review_config_revision,
     snapshot_config,
     snapshot_setup_records,
 )
-
-
-class WorkflowError(RuntimeError):
-    """Raised when workflow preparation or submission is inconsistent."""
 
 
 @dataclass(frozen=True)
@@ -129,23 +137,6 @@ _STAGES = (
 _LEDGER_UNSET = object()
 
 
-@contextmanager
-def _workflow_lock(output_dir: Path):
-    """Serialize scheduler side effects and manifest updates per workflow."""
-
-    try:
-        lock_path = WorkflowWorkspace.locate(output_dir).manifest_lock
-    except FileNotFoundError:
-        lock_path = output_dir / ".workflow-manifest.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 def _serialize_controller_action(action):
     """Serialize competing launches through worker startup, including foreground runs."""
     @wraps(action)
@@ -155,96 +146,11 @@ def _serialize_controller_action(action):
         try:
             if kwargs.get("poll_interval") is not None:
                 kwargs["poll_interval"] = validated_poll_interval(kwargs["poll_interval"])
-            try:
-                workspace = WorkflowWorkspace.locate(output_dir)
-            except FileNotFoundError as error:
-                manifest = Path(output_dir).expanduser().resolve() / ".neptrain/manifest.json"
-                raise WorkflowError(f"prepared workflow manifest does not exist: {manifest}") from error
-            path = workspace.internal_dir / ".control.lock"
-            preview = kwargs.get("dry_run", False)
-            if preview and not path.exists():
-                return action(output_dir, *args, **kwargs)
-            with path.open("r+" if preview else "a+") as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as error:
-                    raise WorkflowError("workflow is already running or another controller action is in progress") from error
+            with controller_action_lock(output_dir, preview=kwargs.get("dry_run", False)):
                 return action(output_dir, *args, **kwargs)
         except (ConfigError, WorkflowConfigError) as error:
             raise WorkflowError(str(error)) from error
     return guarded
-
-
-def _copy_restart_metadata(source: Path, target: Path) -> None:
-    try:
-        target.hardlink_to(source)  # These three files are replaced atomically by their writers.
-    except OSError:
-        shutil.copy2(source, target)
-
-
-def _recover_restart_checkpoint(workspace: WorkflowWorkspace, *, preview: bool = False) -> None:
-    """Restore before launch, leaving the original backups intact until all replacements succeed."""
-    pending = workspace.restart_checkpoint
-    staging = pending.with_name(".restart-staging")
-    if pending.exists():
-        if preview:
-            raise WorkflowError("An interrupted restart must be recovered. Run workflow resume or repeat the restart without --dry-run.")
-        paths = (workspace.manifest, workspace.ledger, workspace.controller_file)
-        for path in paths:
-            backup = pending / path.name
-            if backup.is_file() == (pending / (path.name + ".absent")).is_file():
-                raise WorkflowError(f"Restart checkpoint is incomplete: {backup}. Restore it before continuing.")
-        staging.mkdir(mode=0o700, exist_ok=True)
-        scratch = staging / "restore.tmp"
-        for path in paths:
-            backup = pending / path.name
-            if backup.is_file():
-                scratch.unlink(missing_ok=True)
-                _copy_restart_metadata(backup, scratch)
-                scratch.replace(path)
-            else:
-                path.unlink(missing_ok=True)
-        pending.rename(staging / "before")
-    if not preview and staging.exists():
-        shutil.rmtree(staging)
-
-
-@contextmanager
-def _restart_checkpoint(workspace: WorkflowWorkspace, plan):
-    """The directory rename commits all three metadata files before any worker starts."""
-    pending = workspace.restart_checkpoint
-    staging = pending.with_name(".restart-staging")
-    staging.mkdir(mode=0o700)
-    before = staging / "before"
-    before.mkdir(mode=0o700)
-    try:
-        for path in (workspace.manifest, workspace.ledger, workspace.controller_file):
-            if path.is_file():
-                _copy_restart_metadata(path, before / path.name)
-            else:
-                (before / (path.name + ".absent")).touch()
-        atomic_write_json(before / "restart.json", {
-            "generation": plan.generation, "from_stage": plan.from_stage, "task_scope": plan.task_scope,
-        })
-        before.rename(pending)
-        yield
-        pending.rename(before)
-    except BaseException:
-        _recover_restart_checkpoint(workspace)
-        raise
-    shutil.rmtree(staging, ignore_errors=True)
-
-
-def _read_json(path: Path, *, role: str) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise WorkflowError(
-            f"cannot read {role} JSON at {path}: {error}"
-        ) from error
-    if not isinstance(value, Mapping):
-        raise WorkflowError(f"{role} JSON at {path} must contain an object")
-    return dict(value)
 
 
 def _manifest_instance_id(
@@ -306,31 +212,6 @@ def _normalise_manifest(
     return value
 
 
-def _path_record(role: str, path: Path) -> dict[str, Any]:
-    if path.is_file():
-        return {
-            "role": role,
-            "kind": "file",
-            "path": str(path),
-            "sha256": file_sha256(path),
-            "size": path.stat().st_size,
-        }
-    if path.is_dir():
-        files = sorted(item for item in path.rglob("*") if item.is_file())
-        entries = [
-            {"path": str(item.relative_to(path)), "sha256": file_sha256(item)}
-            for item in files
-        ]
-        return {
-            "role": role,
-            "kind": "directory",
-            "path": str(path),
-            "sha256": canonical_sha256(entries),
-            "file_count": len(entries),
-        }
-    raise WorkflowError(f"workflow dependency does not exist: {path}")
-
-
 def _record_matches(record: Mapping[str, Any], *, verify: bool = True) -> bool:
     path = Path(record["path"])
     if record.get("kind", "file") == "file":
@@ -343,7 +224,7 @@ def _record_matches(record: Mapping[str, Any], *, verify: bool = True) -> bool:
         return path.is_dir()
     if not path.is_dir():
         return False
-    current = _path_record(str(record.get("role", "dependency")), path)
+    current = dependency_record(str(record.get("role", "dependency")), path)
     return current["sha256"] == record["sha256"]
 
 
@@ -355,113 +236,6 @@ def _write_text(path: Path, text: str) -> Path:
     return path
 
 
-def _absolute_path(value: Any, base_dir: Path) -> str | None:
-    if value in {None, ""}:
-        return None
-    path = Path(value).expanduser()
-    return str((base_dir / path).resolve() if not path.is_absolute() else path.resolve())
-
-
-def _resolved_config(
-    config: Mapping[str, Any], base_dir: Path, accepted: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    def resolve(value):
-        if accepted is not None and value == "auto":
-            return value
-        absolute = _absolute_path(value, base_dir)
-        return accepted.get(absolute, absolute) if accepted else absolute
-
-    resolved = json.loads(json.dumps(config))
-    training = resolved.get("training", {})
-    if accepted is not None and training.get("initial_path"):
-        training["initial_path"] = resolve(training["initial_path"])
-    for key in ("config_path", "test_path", "response_path", "supplement_path"):
-        if training.get(key):
-            training[key] = resolve(training[key])
-    for route in resolved.get("sampling", {}).get("routes", []):
-        route["structures"] = [
-            resolve(value)
-            for value in route.get("structures", [])
-        ]
-        if route.get("template_path"):
-            route["template_path"] = resolve(route["template_path"])
-    labeling = resolved.get("labeling", {})
-    for key in (
-        "input_path",
-        "resource_path",
-        "potcar_manifest_path",
-        "resource_manifest_path",
-        "model_path",
-    ):
-        if labeling.get(key):
-            labeling[key] = resolve(labeling[key])
-    evaluation = resolved.get("evaluation", {})
-    if evaluation.get("validation_path"):
-        evaluation["validation_path"] = resolve(evaluation["validation_path"])
-    for profile in resolved.get("execution", {}).get("targets", {}).values():
-        if profile.get("setup_script"):
-            profile["setup_script"] = resolve(profile["setup_script"])
-    return resolved
-
-
-def _plans(
-    settings: Mapping[str, Any], sampling: Mapping[str, Any]
-) -> tuple[Any, ...]:
-    from .iteration import progressive_plans
-
-    selection = dict(sampling.get("selection") or {})
-    novelty = selection.get("novelty", "auto")
-    if novelty == "auto":
-        selection_threshold = 0.0
-        completion_threshold = 0.0
-    else:
-        selection_threshold = float(novelty["selection_threshold"])
-        completion_threshold = float(novelty["completion_threshold"])
-    sampling_generations = int(settings.get("max_model_generations", 1))
-    plans = progressive_plans(
-        sampling_generations + (1 if settings.get("convergence") else 0),
-        seed=int(settings.get("seed", 20260721)),
-        max_selected=int(selection.get("max_selected", 100)),
-        max_extra_selected=selection.get("max_extra_selected", 0),
-        selection_novelty_threshold=selection_threshold,
-        completion_coverage_threshold=completion_threshold,
-    )
-    return plans
-
-
-def _sampling_frames(config: Mapping[str, Any]) -> list[Any]:
-    from .xyz import read_atoms
-
-    frames = []
-    for route in config["sampling"]["routes"]:
-        for raw_source in route["structures"]:
-            source = Path(raw_source)
-            paths = [source]
-            if source.is_dir():
-                paths = sorted(
-                    {
-                        path
-                        for pattern in ("*.xyz", "*.extxyz", "*.vasp", "POSCAR*")
-                        for path in source.glob(pattern)
-                        if path.is_file()
-                    }
-                )
-            for path in paths:
-                try:
-                    loaded = read_atoms(path, index=":")
-                except Exception as error:
-                    raise WorkflowError(
-                        f"cannot read sampling structure while validating DFT "
-                        f"resources: {path}: {error}"
-                    ) from error
-                frames.extend(loaded if isinstance(loaded, list) else [loaded])
-    if not frames:
-        raise WorkflowError(
-            "DFT resource validation found no sampling structures"
-        )
-    return frames
-
-
 def _sampling_frames_by_order(
     frames: list[Any],
     order_for,
@@ -470,51 +244,6 @@ def _sampling_frames_by_order(
     for frame in frames:
         frames_by_order.setdefault(order_for(frame), frame)
     return frames_by_order
-
-
-def _validate_labeled_dataset_for_preparation(
-    path: Path,
-    *,
-    role: str,
-    expect_spin: bool,
-) -> None:
-    from .scientific_data import ScientificDataError, validate_labeled_frames
-    from .spin import SpinDataError, validate_spin_dataset
-    from .structures import StructureReadError, read_structures
-
-    try:
-        frames = read_structures(path)
-        validate_labeled_frames(frames)
-        total, spin_frames = validate_spin_dataset(
-            frames,
-            require_mforce=True,
-        )
-    except (StructureReadError, ScientificDataError, SpinDataError, ValueError) as error:
-        raise WorkflowError(f"{role} dataset is invalid at {path}: {error}") from error
-    if (spin_frames == total) != expect_spin:
-        expected = "spin/mforce" if expect_spin else "ordinary"
-        raise WorkflowError(
-            f"{role} dataset must contain {expected} labels to match md.spin"
-        )
-
-
-def _optional_labeled_dataset_issue(
-    path: Path | None, *, role: str, expect_spin: bool
-) -> str | None:
-    """Explain why optional labels should be skipped without blocking preparation."""
-    issue = optional_dataset_issue(path, role=role)
-    if issue:
-        return issue
-    try:
-        _validate_labeled_dataset_for_preparation(
-            path, role=role, expect_spin=expect_spin
-        )
-    except Exception as error:
-        return (
-            f"{role} skipped: unreadable data or invalid labels; path: {path}; "
-            f"{type(error).__name__}: {error}. The workflow can continue."
-        )
-    return None
 
 
 def _validate_vasp_preparation(
@@ -623,53 +352,6 @@ def _validate_abacus_preparation(
         raise WorkflowError(str(error)) from error
 
 
-def _dependencies(config: Mapping[str, Any]) -> list[dict[str, Any]]:
-    paths: list[tuple[str, Path]] = []
-    training = config.get("training", {})
-    sampling = config.get("sampling", {})
-    labeling = config.get("labeling", {})
-    evaluation = config.get("evaluation", {})
-    for role, value in (
-        ("training_config", training.get("config_path")),
-        ("training_test", training.get("test_path")),
-        ("training_response", training.get("response_path")),
-        ("training_supplement", training.get("supplement_path")),
-        ("labeling_input", labeling.get("input_path")),
-        (
-            "labeling_potcar_manifest",
-            labeling.get("potcar_manifest_path"),
-        ),
-        (
-            "labeling_resource_manifest",
-            labeling.get("resource_manifest_path"),
-        ),
-        ("labeling_model", labeling.get("model_path")),
-        ("evaluation_validation", evaluation.get("validation_path")),
-    ):
-        if value and value != "auto":
-            paths.append((role, Path(value)))
-    for route in sampling.get("routes", []):
-        route_id = str(route["id"])
-        paths.append(
-            (
-                f"sampling_route_{route_id}_template",
-                Path(route["template_path"]),
-            )
-        )
-        paths.extend(
-            (
-                f"sampling_route_{route_id}_structure_{index}",
-                Path(value),
-            )
-            for index, value in enumerate(route["structures"])
-        )
-    for name, target in config.get("execution", {}).get("targets", {}).items():
-        setup_script = target.get("setup_script")
-        if setup_script and setup_script != "auto":
-            paths.append((f"execution_setup_{name}", Path(setup_script)))
-    return [_path_record(role, path) for role, path in paths]
-
-
 def _preparation_from_manifest(path: Path, *, config_changes=()) -> WorkflowPreparation:
     manifest = _normalise_manifest(
         _read_json(path, role="workflow manifest"),
@@ -722,9 +404,9 @@ def prepare_workflow(
         config, _ = load_config(source_config)
     except ConfigError as error:
         raise WorkflowError(f"invalid project configuration: {error}") from error
-    config = _resolved_config(config, source_config.parent)
+    config = resolve_config_paths(config, source_config.parent)
     expect_spin = bool(config.get("md", {}).get("spin", False))
-    _validate_labeled_dataset_for_preparation(
+    validate_labeled_dataset(
         initial,
         role="initial training",
         expect_spin=expect_spin,
@@ -733,7 +415,7 @@ def prepare_workflow(
     if training.get("response_path") and not Path(training["response_path"]).is_file():
         raise WorkflowError(f"training.response_path does not exist: {training['response_path']}")
     if training.get("supplement_path"):
-        _validate_labeled_dataset_for_preparation(
+        validate_labeled_dataset(
             Path(training["supplement_path"]), role="training.supplement_path",
             expect_spin=expect_spin,
         )
@@ -744,7 +426,7 @@ def prepare_workflow(
         raw_path = config.get(section, {}).get(key)
         if raw_path:
             path = Path(str(raw_path))
-            issue = _optional_labeled_dataset_issue(
+            issue = optional_labeled_dataset_issue(
                 path, role=role, expect_spin=expect_spin
             )
             if issue:
@@ -766,7 +448,7 @@ def prepare_workflow(
             f"{labeling_backend} workflows require labeling.resource_path or "
             "execution.targets.<labeling>.labeling_resource_path"
         )
-    sampling_frames = _sampling_frames(config)
+    sampling_frames = load_sampling_frames(config)
     from .spin import SpinDataError, validate_spin_dataset
 
     try:
@@ -822,9 +504,9 @@ def prepare_workflow(
             "workflow id must be 1-64 safe characters: letters, numbers, "
             "dot, underscore, or hyphen, and must start with a letter or number"
         )
-    plans = _plans(settings, config["sampling"])
+    plans = generation_plans(settings, config["sampling"])
     command = "neptrain"
-    source_dependencies = _dependencies(config)
+    source_dependencies = workflow_dependencies(config)
     # Size is advisory metadata added after v7; retain the original preparation identity.
     for record in source_dependencies:
         record.pop("size", None)
@@ -874,8 +556,8 @@ def prepare_workflow(
     resolved_config = workspace.project_file
     portable_config, initial_snapshot = workspace.snapshot_inputs(config, initial)
     save_config(portable_config, resolved_config)
-    runtime_config = _resolved_config(portable_config, workspace.root)
-    dependencies = _dependencies(runtime_config)
+    runtime_config = resolve_config_paths(portable_config, workspace.root)
+    dependencies = workflow_dependencies(runtime_config)
     sampling_routes = [
         {
             "route_id": route.route_id,
@@ -958,6 +640,44 @@ def initial_sampling_summary(preparation: WorkflowPreparation) -> dict[str, Any]
     }
 
 
+def _review_config_locked(
+    workspace: WorkflowWorkspace, *, total_generations: int | None = None, sampling_restart: bool = False
+) -> ConfigRevision:
+    preparation = _coerce_preparation(workspace.root)
+    manifest = _validated_manifest(preparation, check_config=False)
+    if total_generations is not None:
+        if not manifest["config"].get("snapshot"):
+            # An interrupted extension of an older run can leave only its hash-named snapshot.
+            try:
+                manifest["config"] = snapshot_config(manifest["config"], recover_existing=True)
+            except WorkflowConfigError as error:
+                raise WorkflowError(str(error)) from error
+        budget = int(manifest.get("sampling_generation_budget", len(preparation.plans)))
+        progress = _workflow_progress(preparation, manifest)
+        if progress.state not in {"prepared", "complete", "incomplete", "budget_exhausted"}:
+            raise WorkflowConfigError("workflow can only be extended from a valid generation prefix")
+        if total_generations <= budget:
+            raise WorkflowConfigError(f"extension target must exceed current total {budget}")
+    return review_config_revision(
+        workspace, manifest, total_generations=total_generations, sampling_restart=sampling_restart,
+    )
+
+
+def _accept_config_locked(
+    workspace: WorkflowWorkspace, *, total_generations: int | None = None,
+) -> tuple[dict[str, Any], ...]:
+    revision = _review_config_locked(workspace, total_generations=total_generations)
+    revision.stage_inputs(workspace)
+    revision.publish(workspace)
+    return revision.changes
+
+
+def accept_config_changes(root: Path, *, total_generations: int | None = None) -> tuple[dict[str, Any], ...]:
+    """Adopt valid edits while the workflow is stopped."""
+    with stopped_workflow_lock(root) as workspace:
+        return _accept_config_locked(workspace, total_generations=total_generations)
+
+
 def extend_workflow(
     preparation: WorkflowPreparation | str | Path,
     total_generations: int,
@@ -972,27 +692,8 @@ def extend_workflow(
     return _preparation_from_manifest(preparation.manifest, config_changes=changes)
 
 
-def _append_generation_plans(
-    workspace: WorkflowWorkspace, manifest: dict[str, Any], config: Mapping[str, Any], *, preview: bool = False
-) -> None:
-    """Keep the committed prefix, including a reserve for final training when enabled."""
-    plans = _plans(config["workflow"], config["sampling"])
-    existing = manifest["plans"]
-    for plan, record in zip(plans, existing):
-        value = _read_json(Path(record["path"]), role="generation plan")
-        if canonical_sha256(plan.to_dict()) != canonical_sha256(value):
-            raise WorkflowError("workflow extension changed an existing generation plan")
-    if preview:
-        return
-    for plan in plans[len(existing):]:
-        path = workspace.plans_dir / f"generation-{plan.generation}.json"
-        atomic_write_json(path, plan.to_dict())
-        existing.append({"path": str(path), "sha256": file_sha256(path)})
-
-
 def _validated_manifest(
-    preparation: WorkflowPreparation, *, extension_total: int | None = None,
-    sampling_restart: bool = False, verify: bool = True, check_config: bool = True,
+    preparation: WorkflowPreparation, *, verify: bool = True, check_config: bool = True,
 ) -> dict[str, Any]:
     manifest = _normalise_manifest(
         _read_json(preparation.manifest, role="workflow manifest"),
@@ -1003,11 +704,8 @@ def _validated_manifest(
             "unsupported workflow manifest; create a new workflow with the current NepTrain"
         )
     try:
-        if extension_total is not None and not manifest["config"].get("snapshot"):
-            # An interrupted extension of an older run can leave only its hash-named snapshot.
-            manifest["config"] = snapshot_config(manifest["config"], recover_existing=True)
         if check_config:
-            inspect_config(manifest["config"], extension_total=extension_total, sampling_restart=sampling_restart)
+            inspect_config(manifest["config"])
             inspect_setup_changes(manifest)
     except WorkflowConfigError as error:
         raise WorkflowError(str(error)) from error
@@ -1627,64 +1325,6 @@ def _scientific_progress(
     return tuple(summaries)
 
 
-def _md_timestep_ps(
-    route: Mapping[str, Any],
-    *,
-    backend: str,
-    base_dir: Path,
-) -> float | None:
-    template_value = route.get("template_path")
-    if not template_value:
-        return 0.001
-    template = Path(str(template_value))
-    if not template.is_absolute():
-        template = base_dir / template
-    try:
-        text = template.read_text(
-            encoding="utf-8", errors="replace"
-        )
-    except OSError:
-        return None
-    # Workflow requests use MdRequest's default 0.001 ps unless the template
-    # supplies a fixed value. Resolve only timing placeholders for this view.
-    from .md.template import VARIABLE
-
-    text = VARIABLE.sub(
-        lambda match: {"timestep_ps": "0.001", "timestep_fs": "1.0"}.get(
-            match.group(1), match.group(0)
-        ),
-        text,
-    )
-    lines = text.splitlines()
-    command = "time_step" if backend == "gpumd" else "timestep"
-    commands = [
-        raw.split("#", 1)[0].strip().split()
-        for raw in lines
-    ]
-    if backend == "lammps":
-        units = [
-            parts[1]
-            for parts in commands
-            if len(parts) >= 2 and parts[0] == "units"
-        ]
-        if not units or units[-1] != "metal":
-            return None
-    values = []
-    for parts in commands:
-        if len(parts) < 2 or parts[0] != command:
-            continue
-        try:
-            value = float(parts[1])
-        except ValueError:
-            return None
-        if value <= 0:
-            return None
-        values.append(value)
-    if not values:
-        return 0.001
-    return values[-1] / 1000.0 if backend == "gpumd" else values[-1]
-
-
 def _active_md_output(task: Mapping[str, Any]) -> Path | None:
     roots = [task.get("bundle")]
     handle = task.get("handle")
@@ -2017,16 +1657,10 @@ def _restart_status(workspace: WorkflowWorkspace) -> WorkflowStatus | None:
     """While publication is in flight, only report the previously committed generation prefix."""
     from .controller import controller_running
 
-    pending = workspace.restart_checkpoint
-    if not pending.is_dir():
+    checkpoint = read_restart_checkpoint(workspace)
+    if checkpoint is None:
         return None
-    try:
-        intent = _read_json(pending / "restart.json", role="restart checkpoint")
-        original = _read_json(pending / "manifest.json", role="committed workflow manifest")
-    except WorkflowError:
-        if not pending.exists():  # Publication finished during this read.
-            return None
-        raise
+    intent, original = checkpoint
     generation = intent["generation"]
     active = controller_running(workspace.root)
     path = shlex.quote(str(workspace.root))
@@ -2572,7 +2206,7 @@ def resume_workflow(
             raise WorkflowError(
                 f"workflow is scientifically stalled. {status.next_action}"
             )
-        config_changes = _update_config_locked(workspace)
+        config_changes = _accept_config_locked(workspace)
         if status.state == "damaged":
             repair_error = None
             try:
@@ -2691,20 +2325,20 @@ def restart_workflow(
             if progress.state == "damaged":
                 raise WorkflowError(f"Restart requires valid workflow artifacts: {progress.reason}. Use workflow resume to repair.")
 
-            def reopen(manifest):
-                nonlocal plan
-                # Construct new attempts from the validated revision. Publish that revision only after rollback succeeds.
-                controller = PersistentController(output, _reviewed_manifest=manifest)
-                plan = controller._apply_restart(plan, current)
-                controller.state["notification_start"] = {
-                    "kind": "restarted", "generation": plan.generation, "stage": from_stage,
-                    "detail": f"Restarting from G{plan.generation} / {from_stage}; task scope: {task_scope}. Completed earlier stages are retained.",
-                }
-                controller._save()
-
-            with nullcontext() if dry_run else _restart_checkpoint(workspace, plan):
-                changes = _update_config_locked(workspace, sampling_restart=sampling_restart,
-                                                preview=dry_run, before_commit=None if dry_run else reopen)
+            revision = _review_config_locked(workspace, sampling_restart=sampling_restart)
+            if not dry_run:
+                with restart_checkpoint(
+                    workspace, generation=plan.generation, from_stage=from_stage, task_scope=task_scope,
+                ):
+                    revision.stage_inputs(workspace)
+                    controller = PersistentController(output, _reviewed_manifest=revision.manifest)
+                    plan = controller._apply_restart(plan, current)
+                    controller.state["notification_start"] = {
+                        "kind": "restarted", "generation": plan.generation, "stage": from_stage,
+                        "detail": f"Restarting from G{plan.generation} / {from_stage}; task scope: {task_scope}. Completed earlier stages are retained.",
+                    }
+                    controller._save()
+                    revision.publish(workspace)
         except ControllerError as error:
             raise WorkflowError(str(error)) from error
 
@@ -2728,7 +2362,7 @@ def restart_workflow(
         preserved_tasks=plan.preserved_tasks,
         retried_tasks=plan.retried_tasks,
         collectable_tasks=plan.collectable_tasks,
-        config_changes=changes,
+        config_changes=revision.changes,
         force=plan.force,
         unconfirmed_jobs=plan.unconfirmed_jobs,
         controller_pid=(
@@ -2771,7 +2405,7 @@ def start_workflow(
                 f"workflow run only starts a prepared workflow; current state is "
                 f"{status.state}. Use {next_action}"
             )
-        config_changes = _update_config_locked(workspace)
+        config_changes = _accept_config_locked(workspace)
     try:
         controller_result = start_controller(
             output,

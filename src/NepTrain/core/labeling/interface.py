@@ -10,6 +10,7 @@ import tempfile
 from typing import Any, Callable, Mapping
 
 from ase import Atoms
+from NepTrain import NepTrainError
 from ..xyz import read_atoms
 
 from ..structures import StructureReadError, read_structures
@@ -25,7 +26,7 @@ from ..scientific_data import (
 from ..spin import write_spin_extxyz
 
 
-class LabelingError(RuntimeError):
+class LabelingError(RuntimeError, NepTrainError):
     """Raised when a labeling Adapter cannot satisfy the data contract."""
 
 

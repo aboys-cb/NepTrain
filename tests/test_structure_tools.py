@@ -168,7 +168,7 @@ def test_structure_reader_rejects_duplicate_virials(tmp_path):
 
 def test_all_structure_entrypoints_share_patterns_and_order(tmp_path):
     from NepTrain.core.labeling.interface import _source_frames
-    from NepTrain.core.manual import _frames
+    from NepTrain.core.manual_bundle import _frames
     from NepTrain.core.workflow_iteration import _read_frames
 
     expected = []

@@ -72,7 +72,7 @@ def test_english_output_preserves_user_names_and_paths(tmp_path, capsys):
 
 def test_empty_test_history_is_not_presented_as_missing_sampling_data(capsys):
     from types import SimpleNamespace
-    from NepTrain.cli.cli import _print_precision
+    from NepTrain.cli.output import _print_precision
 
     _print_precision(SimpleNamespace(precision_basis="validation", generations=()))
     text = capsys.readouterr().out
@@ -80,7 +80,7 @@ def test_empty_test_history_is_not_presented_as_missing_sampling_data(capsys):
 
 
 def test_job_summary_omits_unavailable_attempt_name(capsys):
-    from NepTrain.cli.cli import _print_job_batches
+    from NepTrain.cli.output import _print_job_batches
 
     _print_job_batches(
         [{"generation": 1, "stage": "train", "state": "RUNNING", "script": "train.sh"}]

@@ -20,13 +20,14 @@ from typing import Mapping
 from ase.data import atomic_numbers
 import numpy as np
 
+from NepTrain import NepTrainError
 from .reporting import build_training_report, build_training_parity_reports
 from .scientific_data import optional_dataset_issue
 from .spin import validate_spin_dataset
 from .structures import StructureReadError, read_structures
 
 
-class TrainingError(RuntimeError):
+class TrainingError(RuntimeError, NepTrainError):
     """Raised when training fails or does not produce its promised artifacts."""
 
 

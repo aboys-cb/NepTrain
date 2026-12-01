@@ -24,6 +24,8 @@ from NepTrain.core.toy_iteration import (
 )
 from NepTrain.core.toy_workflow import toy_candidate_frames, toy_raw_features
 from NepTrain.core.training import TrainingResult
+from NepTrain.core.acquisition import progression_confidence
+from NepTrain.core.prediction import evaluation_quality
 from NepTrain.core.workflow_iteration import (
     PredictionEvaluation,
     WorkflowIterationAdapter,
@@ -32,9 +34,7 @@ from NepTrain.core.workflow_iteration import (
     _batched_descriptors,
     _acquisition_convergence_status,
     _saturated_acquisition_convergence,
-    _progression_confidence,
     _nep_prediction_evaluation,
-    _evaluation_quality,
     _structure_descriptors,
 )
 from NepTrain.core.generation_policy import (
@@ -196,7 +196,7 @@ def test_progression_requires_enough_local_labels_and_an_error_margin(
         "attempt_metrics": {"a": {"force_rmse": error}},
         "attempt_evaluated_counts": {"a": count},
     }
-    assert _progression_confidence(diagnostic, policy) == {"a": expected}
+    assert progression_confidence(diagnostic, policy) == {"a": expected}
 
 
 @pytest.mark.parametrize("missing_or_failed", ["rmse", "count", "r2", "group", "outliers"])
@@ -217,7 +217,7 @@ def test_progression_never_bypasses_configured_quality_checks(missing_or_failed)
         "attempt_metrics": {"a": {"force_rmse": 0.01}},
         "attempt_evaluated_counts": {"a": 20},
     }
-    assert _progression_confidence(diagnostic, policy) == {"a": True}
+    assert progression_confidence(diagnostic, policy) == {"a": True}
     if missing_or_failed == "rmse":
         diagnostic["attempt_metrics"]["a"] = {}
     elif missing_or_failed == "count":
@@ -228,8 +228,8 @@ def test_progression_never_bypasses_configured_quality_checks(missing_or_failed)
         diagnostic["condition_force_r2"]["T=300"] = 0.8
     else:
         diagnostic["outlier_fraction"]["force"] = 0.1
-    assert _progression_confidence(diagnostic, policy) == {"a": False}
-    assert _progression_confidence(diagnostic, {}) == {"a": False}
+    assert progression_confidence(diagnostic, policy) == {"a": False}
+    assert progression_confidence(diagnostic, {}) == {"a": False}
 
 
 def test_diagnosis_records_local_label_counts_for_progression(tmp_path):
@@ -281,7 +281,7 @@ def test_evaluation_quality_keeps_element_force_information():
         },
     )
 
-    quality = _evaluation_quality(evaluation, frames)
+    quality = evaluation_quality(evaluation, frames)
 
     assert set(quality["element_force_r2"]) == {"Ce", "Fe"}
     assert quality["r2"]["force_r2"] > 0.99

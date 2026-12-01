@@ -1,7 +1,7 @@
 """Cadence edits keep scientific history but never reuse execution identities."""
 import copy
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -172,6 +172,7 @@ def test_workflow_planning_explore_and_update_keep_temperature_frontier(route_co
               'labeling': {'backend': 'toy'}, 'sampling': route_config}
     previous = {}
     old_sources = None
+    adapter = WorkflowIterationAdapter(config, initial_training=initial, runtime=WorkflowRuntime(md=fake_md))
     for generation in (1, 2, 3):
         if generation > 1:
             unchanged_context = StageContext(
@@ -182,7 +183,7 @@ def test_workflow_planning_explore_and_update_keep_temperature_frontier(route_co
             unchanged = adapter.plan_explore_attempts(unchanged_context)
             Path(route_config['routes'][0]['template_path']).write_text(
                 TEMPLATE.replace('custom 20', f'custom {generation * 1000}'))
-        adapter = WorkflowIterationAdapter(config, initial_training=initial, runtime=WorkflowRuntime(md=fake_md))
+            adapter = WorkflowIterationAdapter(config, initial_training=initial, runtime=WorkflowRuntime(md=fake_md))
         directory = tmp_path / f'g{generation}'
         directory.mkdir()
         context = StageContext(generation=generation, generation_dir=directory,
@@ -328,6 +329,51 @@ def test_scoped_pause_survives_idle_route_and_explicit_release(route_config, tmp
     adapter.config["_diagnosis_releases"] = {sid: 1}
     assert {a.structure_id for a in available()} == {"a", "b"}
     assert paused["maturity"] == "smoke_passed"
+
+
+def test_direct_and_grouped_exploration_publish_the_same_scientific_evidence(route_config, tmp_path):
+    from NepTrain.core.md import MdError
+
+    route_config["routes"][0]["progression"]["replicas"] = {"smoke_passed": 2}
+    initial = Path(route_config["routes"][0]["structures"][0])
+
+    def md(request, backend):
+        if request.replica == 2:
+            raise MdError("interrupted trajectory")
+        request.output_dir.mkdir(parents=True, exist_ok=True)
+        frames = []
+        for step, window in enumerate(("stable_prefix", "pre_failure", "bad_tail")):
+            frame = request.atoms.copy()
+            frame.info.update(md_step=step, md_window=window)
+            frames.append(frame)
+        ase_write(request.output_file, frames)
+        return MdResult(backend, request.output_file, request.output_dir, completed=False, last_step=2)
+
+    adapter = WorkflowIterationAdapter(
+        {"training": {}, "labeling": {}, "md": {}, "sampling": route_config},
+        initial_training=initial, runtime=WorkflowRuntime(md=md),
+    )
+    context = StageContext(1, tmp_path / "direct", GenerationPlan(1, 31, 4), {"model": initial}, {})
+    specs = adapter.plan_explore_attempts(context)
+    assert {item["replica"] for item in specs} == {1, 2}
+    direct = adapter.run_stage("explore", context)
+    workers = [adapter.run_stage("explore", replace(
+        context, stage_dir=tmp_path / item["attempt_id"],
+        stage_input={"attempt_ids": [item["attempt_id"]], "allow_empty": True},
+    )) for item in specs]
+    merged = adapter.merge_explore_outcomes(replace(context, stage_dir=tmp_path / "merged"), workers)
+    assert direct.metrics["unique_candidate_count"] == 1
+    assert direct.metrics["candidate_count"] == 2
+    assert direct.metrics["completed_source_count"] == 0
+    assert direct.metrics["failed_source_count"] == len(specs)
+    for key in direct.metrics.keys() & merged.metrics.keys():
+        assert direct.metrics[key] == merged.metrics[key]
+    for artifact in ("candidate_pool_manifest", "candidates"):
+        assert direct.artifacts[artifact].read_bytes() == merged.artifacts[artifact].read_bytes()
+    observed = json.loads(merged.artifacts["md_attempts"].read_text())["attempts"]
+    assert {item["scenario_attempt_id"] for item in observed} == {item["attempt_id"] for item in specs}
+    frames = ase_read(merged.artifacts["candidates"], index=":")
+    assert [frame.info["frame_step"] for frame in frames] == [1, 0]
 
 
 @pytest.mark.parametrize("fail", [False, True])

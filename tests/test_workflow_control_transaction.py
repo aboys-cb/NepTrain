@@ -149,6 +149,34 @@ def test_restart_restores_active_stage_records_if_revision_publication_fails(tmp
     assert {path: path.read_bytes() for path in paths} == before
 
 
+@pytest.mark.parametrize("changed_input", ["project", "launch_script"])
+def test_restart_rejects_input_changed_after_reopening_stages(tmp_path, monkeypatch, changed_input):
+    prep, workspace = _sampling_restart_fixture(tmp_path)
+    metadata = (workspace.manifest, workspace.ledger, workspace.controller_file)
+    before = {path: path.read_bytes() for path in metadata}
+    if changed_input == "project":
+        editable = prep.config_file
+    else:
+        manifest = json.loads(before[workspace.manifest])
+        script = next(record for record in manifest["dependencies"] if record["role"] == "execution_setup_label")
+        editable = workspace.root / script["path"]
+    edited = editable.read_bytes() + b"\n# concurrent change\n"
+    apply = PersistentController._apply_restart
+
+    def edit_during_restart(controller, plan, current):
+        result = apply(controller, plan, current)
+        editable.write_bytes(edited)
+        return result
+
+    monkeypatch.setattr(PersistentController, "_apply_restart", edit_during_restart)
+    monkeypatch.setattr("NepTrain.core.controller.start_controller", lambda *_a, **_kw: pytest.fail("launched"))
+    with pytest.raises(WorkflowError, match="changed during configuration review"):
+        restart_workflow(workspace.root, from_stage="explore", task_scope="all")
+    assert {path: path.read_bytes() for path in metadata} == before
+    assert editable.read_bytes() == edited
+    assert not workspace.restart_checkpoint.exists()
+
+
 def interrupted_restart(workspace, interrupt_at):
     import os
     import subprocess
@@ -229,13 +257,13 @@ def test_abrupt_exit_after_commit_leaves_the_new_revision_authoritative(tmp_path
 
 
 def test_recovery_can_itself_be_retried_without_losing_original_files(tmp_path, monkeypatch):
-    from NepTrain.core import workflow
+    from NepTrain.core import workflow_transaction
 
     _prep, workspace = _sampling_restart_fixture(tmp_path)
     paths = (workspace.manifest, workspace.ledger, workspace.controller_file)
     before = {path: path.read_bytes() for path in paths}
     interrupted_restart(workspace, "manifest")
-    copy = workflow._copy_restart_metadata
+    copy = workflow_transaction._copy_restart_metadata
 
     def fail_after_manifest(source, target):
         if source.name == workspace.ledger.name and target.name == "restore.tmp":
@@ -243,7 +271,7 @@ def test_recovery_can_itself_be_retried_without_losing_original_files(tmp_path, 
         copy(source, target)
 
     with monkeypatch.context() as patcher:
-        patcher.setattr(workflow, "_copy_restart_metadata", fail_after_manifest)
+        patcher.setattr(workflow_transaction, "_copy_restart_metadata", fail_after_manifest)
         with pytest.raises(OSError, match="interrupted metadata restore"):
             resume_workflow(workspace.root)
     assert workspace.restart_checkpoint.is_dir()

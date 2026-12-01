@@ -13,6 +13,7 @@ from ase import Atoms
 from ase.data import atomic_numbers
 from ase.io.extxyz import key_val_str_to_dict, parse_properties
 
+from NepTrain import NepTrainError
 from .content_addressing import file_sha256
 from .structures import StructureReadError, read_structures
 from .xyz import read_atoms, write_extxyz
@@ -30,7 +31,7 @@ _MFORCE_ALIASES = (
 )
 
 
-class SpinDataError(ValueError):
+class SpinDataError(ValueError, NepTrainError):
     """Raised when a structure violates the spin data contract."""
 
 

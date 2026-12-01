@@ -90,3 +90,26 @@ def test_mace_runner_rejects_spin_inputs_without_magnetic_forces(tmp_path):
             precision="float32",
             calculator_factory=lambda *_: _FakeMaceCalculator(),
         )
+
+
+def test_failed_second_frame_preserves_existing_output(tmp_path):
+    class FailingCalculator(_FakeMaceCalculator):
+        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            if atoms.positions[1, 0] > 2.0:
+                self.results["forces"][0, 0] = np.nan
+
+    model = tmp_path / "teacher.model"
+    model.touch()
+    output = tmp_path / "labeled.xyz"
+    output.write_bytes(b"previous labels")
+    with pytest.raises(MaceRunnerError, match="frame 1: MACE returned non-finite labels"):
+        label_frames(
+            model,
+            _input(tmp_path / "input.xyz"),
+            output,
+            device="cpu",
+            precision="float64",
+            calculator_factory=lambda *_: FailingCalculator(),
+        )
+    assert output.read_bytes() == b"previous labels"

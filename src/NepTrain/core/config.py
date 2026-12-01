@@ -10,7 +10,9 @@ from typing import Any, Mapping
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
+from NepTrain import NepTrainError
 from .composition import reduced_composition
+from .execution_protocol import ExecutionError, ExecutionTarget
 from .sampling_route import MATURITY_STAGES, normalized_progression
 
 
@@ -20,7 +22,7 @@ DEFAULT_STRUCTURES_PER_LABEL_JOB = 1
 DEFAULT_STRUCTURES_PER_MODEL_JOB = 64
 
 
-class ConfigError(ValueError):
+class ConfigError(ValueError, NepTrainError):
     """Raised when a project configuration is incomplete or inconsistent."""
 
 
@@ -409,32 +411,7 @@ def _reject_unknown(config: Mapping[str, Any]) -> None:
         )
 
 
-def validate_config(config: Mapping[str, Any]) -> None:
-    from .execution import ExecutionError, ExecutionTarget
-    from .md_policy import TrajectoryHealthError, TrajectoryHealthPolicy
-
-    try:
-        schema = int(config.get("schema_version", 0))
-    except (TypeError, ValueError) as error:
-        raise ConfigError(
-            f"schema_version must be {CURRENT_SCHEMA_VERSION}"
-        ) from error
-    if schema != CURRENT_SCHEMA_VERSION:
-        raise ConfigError(
-            f"unsupported schema_version {schema}; NepTrain requires "
-            f"schema_version {CURRENT_SCHEMA_VERSION} and does not run legacy projects"
-        )
-    _reject_unknown(config)
-
-    training = _mapping(config, "training")
-    md = _mapping(config, "md")
-    sampling = _mapping(config, "sampling")
-    labeling = _mapping(config, "labeling")
-    workflow = _mapping(config, "workflow")
-    evaluation = _mapping(config, "evaluation")
-    execution = _mapping(config, "execution")
-    notifications = _mapping(config, "notifications")
-
+def _validate_training(training: Mapping[str, Any]) -> None:
     if training.get("backend") not in {"gpumd", "torchnep"}:
         raise ConfigError("training.backend must be gpumd or torchnep")
     if training.get("response_path") and training["backend"] != "torchnep":
@@ -450,11 +427,10 @@ def validate_config(config: Mapping[str, Any]) -> None:
     ) <= 0:
         raise ConfigError("training.finetune_lr must be positive")
 
-    if md.get("backend") not in {"gpumd", "lammps"}:
-        raise ConfigError("md.backend must be gpumd or lammps")
-    if md.get("inference_backend", "auto") not in {"auto", "cpu", "cuda"}:
-        raise ConfigError("md.inference_backend must be auto, cpu, or cuda")
-    sampling_routes = _validate_sampling_routes(sampling)
+
+def _validate_sampling_policy(sampling: Mapping[str, Any], labeling_backend: str) -> None:
+    from .md_policy import TrajectoryHealthError, TrajectoryHealthPolicy
+
     candidate_pool = _mapping(sampling, "candidate_pool")
     selection = _mapping(sampling, "selection")
     excluded_compositions = sampling.get("excluded_compositions", [])
@@ -493,7 +469,7 @@ def validate_config(config: Mapping[str, Any]) -> None:
     extra = selection.get("max_extra_selected", 0)
     if type(extra) is not int or extra < 0:
         raise ConfigError("sampling.selection.max_extra_selected must be a non-negative integer")
-    if extra and labeling.get("backend", "vasp") not in {"vasp", "abacus"}:
+    if extra and labeling_backend not in {"vasp", "abacus"}:
         raise ConfigError("extra coverage labels require a DFT labeling backend")
     if int(selection.get("max_selected", 100)) < 1:
         raise ConfigError("sampling.selection.max_selected must be positive")
@@ -546,6 +522,8 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "sampling.selection.novelty thresholds must be finite and non-negative"
             )
 
+
+def _validate_labeling(labeling: Mapping[str, Any]) -> None:
     from .dft.vasp.hubbard import validate_hubbard
     try:
         validate_hubbard(labeling.get("hubbard"))
@@ -666,184 +644,189 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "backend input"
             )
 
-    if workflow:
-        workflow_id = workflow.get("id")
-        if workflow_id is not None and (
-            not isinstance(workflow_id, str)
-            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", workflow_id)
-            is None
+
+def _validate_workflow(
+    workflow: Mapping[str, Any],
+    *,
+    spin: bool,
+    max_selected: int,
+    sampling_routes: list[Mapping[str, Any]],
+) -> None:
+    workflow_id = workflow.get("id")
+    if workflow_id is not None and (
+        not isinstance(workflow_id, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", workflow_id)
+        is None
+    ):
+        raise ConfigError(
+            "workflow.id must be 1-64 safe characters: letters, numbers, "
+            "dot, underscore, or hyphen, and must start with a letter or number"
+        )
+    if int(workflow.get("max_model_generations", 0)) < 1:
+        raise ConfigError("workflow.max_model_generations must be positive")
+    if int(workflow.get("seed", 20260721)) < 0:
+        raise ConfigError("workflow.seed must be non-negative")
+    convergence = _mapping(workflow, "convergence")
+    unknown_convergence = sorted(
+        set(convergence) - _WORKFLOW_CONVERGENCE_FIELDS
+    )
+    if unknown_convergence:
+        raise ConfigError(
+            "workflow.convergence has unknown fields: "
+            + ", ".join(unknown_convergence)
+        )
+    if not convergence:
+        return
+    thresholds = _mapping(convergence, "acquisition_max_rmse")
+    unknown_thresholds = sorted(set(thresholds) - _RMSE_FIELDS)
+    if unknown_thresholds:
+        raise ConfigError(
+            "workflow.convergence.acquisition_max_rmse has unknown "
+            "metrics: " + ", ".join(unknown_thresholds)
+        )
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) <= 0
+        for value in thresholds.values()
+    ):
+        raise ConfigError(
+            "workflow.convergence.acquisition_max_rmse values must "
+            "be finite and positive"
+        )
+    if thresholds:
+        required_rmse = {"energy_rmse", "force_rmse"}
+        if spin:
+            required_rmse.add("mforce_rmse")
+        missing = sorted(required_rmse - set(thresholds))
+        if missing:
+            raise ConfigError(
+                "workflow.convergence.acquisition_max_rmse is missing "
+                + ", ".join(missing)
+            )
+    r2_thresholds = _mapping(convergence, "acquisition_min_r2")
+    unknown_r2 = sorted(set(r2_thresholds) - _R2_FIELDS)
+    if unknown_r2:
+        raise ConfigError(
+            "workflow.convergence.acquisition_min_r2 has unknown "
+            "metrics: " + ", ".join(unknown_r2)
+        )
+    if not thresholds and not r2_thresholds:
+        raise ConfigError(
+            "workflow.convergence requires acquisition_min_r2 or "
+            "acquisition_max_rmse"
+        )
+    required_r2 = {"energy_r2", "force_r2"}
+    if spin:
+        required_r2.add("mforce_r2")
+    if r2_thresholds:
+        missing = sorted(required_r2 - set(r2_thresholds))
+        if missing:
+            raise ConfigError(
+                "workflow.convergence.acquisition_min_r2 is missing "
+                + ", ".join(missing)
+            )
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not 0.0 <= float(value) <= 1.0
+        for value in r2_thresholds.values()
+    ):
+        raise ConfigError(
+            "workflow.convergence.acquisition_min_r2 values must "
+            "be finite and between 0 and 1"
+        )
+    group_min = convergence.get("group_min_force_r2")
+    if group_min is not None and (
+        isinstance(group_min, bool)
+        or not isinstance(group_min, (int, float))
+        or not math.isfinite(float(group_min))
+        or not 0.0 <= float(group_min) <= 1.0
+    ):
+        raise ConfigError(
+            "workflow.convergence.group_min_force_r2 must be finite "
+            "and between 0 and 1"
+        )
+    max_outliers = convergence.get("max_outlier_fraction")
+    if max_outliers is not None and (
+        isinstance(max_outliers, bool)
+        or not isinstance(max_outliers, (int, float))
+        or not math.isfinite(float(max_outliers))
+        or not 0.0 <= float(max_outliers) <= 1.0
+    ):
+        raise ConfigError(
+            "workflow.convergence.max_outlier_fraction must be finite "
+            "and between 0 and 1"
+        )
+    min_selected = convergence.get("min_selected", 1)
+    if (
+        isinstance(min_selected, bool)
+        or not isinstance(min_selected, int)
+        or min_selected < 1
+    ):
+        raise ConfigError(
+            "workflow.convergence.min_selected must be a positive integer"
+        )
+    if min_selected > max_selected:
+        raise ConfigError(
+            f"workflow.convergence.min_selected ({min_selected}) exceeds "
+            f"sampling.selection.max_selected ({max_selected}); "
+            "convergence is impossible: increase max_selected or lower "
+            "min_selected"
+        )
+    consecutive = convergence.get("consecutive_generations", 1)
+    if (
+        isinstance(consecutive, bool)
+        or not isinstance(consecutive, int)
+        or consecutive < 1
+    ):
+        raise ConfigError(
+            "workflow.convergence.consecutive_generations must be "
+            "a positive integer"
+        )
+    production_coverage = convergence.get(
+        "production_min_coverage", 1.0
+    )
+    if (
+        isinstance(production_coverage, bool)
+        or not isinstance(production_coverage, (int, float))
+        or not math.isfinite(float(production_coverage))
+        or not 0.0 < float(production_coverage) <= 1.0
+    ):
+        raise ConfigError(
+            "workflow.convergence.production_min_coverage must be "
+            "finite and greater than 0 and at most 1"
+        )
+    production_successes = convergence.get(
+        "production_min_successful_replicas"
+    )
+    if production_successes is not None:
+        production_replica_counts = [
+            normalized_progression(route.get("progression"))[
+                "replicas"
+            ]["production_ready"]
+            for route in sampling_routes
+        ]
+        smallest_replica_count = min(
+            production_replica_counts
+        )
+        if (
+            isinstance(production_successes, bool)
+            or not isinstance(production_successes, int)
+            or not 1
+            <= production_successes
+            <= smallest_replica_count
         ):
             raise ConfigError(
-                "workflow.id must be 1-64 safe characters: letters, numbers, "
-                "dot, underscore, or hyphen, and must start with a letter or number"
+                "workflow.convergence.production_min_successful_replicas "
+                "must be a positive integer no greater than every "
+                "route's production_ready replica count"
             )
-        if int(workflow.get("max_model_generations", 0)) < 1:
-            raise ConfigError("workflow.max_model_generations must be positive")
-        if int(workflow.get("seed", 20260721)) < 0:
-            raise ConfigError("workflow.seed must be non-negative")
-        convergence = _mapping(workflow, "convergence")
-        unknown_convergence = sorted(
-            set(convergence) - _WORKFLOW_CONVERGENCE_FIELDS
-        )
-        if unknown_convergence:
-            raise ConfigError(
-                "workflow.convergence has unknown fields: "
-                + ", ".join(unknown_convergence)
-            )
-        if convergence:
-            thresholds = _mapping(convergence, "acquisition_max_rmse")
-            unknown_thresholds = sorted(set(thresholds) - _RMSE_FIELDS)
-            if unknown_thresholds:
-                raise ConfigError(
-                    "workflow.convergence.acquisition_max_rmse has unknown "
-                    "metrics: " + ", ".join(unknown_thresholds)
-                )
-            if any(
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-                or float(value) <= 0
-                for value in thresholds.values()
-            ):
-                raise ConfigError(
-                    "workflow.convergence.acquisition_max_rmse values must "
-                    "be finite and positive"
-                )
-            if thresholds:
-                required_rmse = {"energy_rmse", "force_rmse"}
-                if md.get("spin", False):
-                    required_rmse.add("mforce_rmse")
-                missing = sorted(required_rmse - set(thresholds))
-                if missing:
-                    raise ConfigError(
-                        "workflow.convergence.acquisition_max_rmse is missing "
-                        + ", ".join(missing)
-                    )
-            r2_thresholds = _mapping(convergence, "acquisition_min_r2")
-            unknown_r2 = sorted(set(r2_thresholds) - _R2_FIELDS)
-            if unknown_r2:
-                raise ConfigError(
-                    "workflow.convergence.acquisition_min_r2 has unknown "
-                    "metrics: " + ", ".join(unknown_r2)
-                )
-            if not thresholds and not r2_thresholds:
-                raise ConfigError(
-                    "workflow.convergence requires acquisition_min_r2 or "
-                    "acquisition_max_rmse"
-                )
-            required_r2 = {"energy_r2", "force_r2"}
-            if md.get("spin", False):
-                required_r2.add("mforce_r2")
-            if r2_thresholds:
-                missing = sorted(required_r2 - set(r2_thresholds))
-                if missing:
-                    raise ConfigError(
-                        "workflow.convergence.acquisition_min_r2 is missing "
-                        + ", ".join(missing)
-                    )
-            if any(
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-                or not 0.0 <= float(value) <= 1.0
-                for value in r2_thresholds.values()
-            ):
-                raise ConfigError(
-                    "workflow.convergence.acquisition_min_r2 values must "
-                    "be finite and between 0 and 1"
-                )
-            group_min = convergence.get("group_min_force_r2")
-            if group_min is not None and (
-                isinstance(group_min, bool)
-                or not isinstance(group_min, (int, float))
-                or not math.isfinite(float(group_min))
-                or not 0.0 <= float(group_min) <= 1.0
-            ):
-                raise ConfigError(
-                    "workflow.convergence.group_min_force_r2 must be finite "
-                    "and between 0 and 1"
-                )
-            max_outliers = convergence.get("max_outlier_fraction")
-            if max_outliers is not None and (
-                isinstance(max_outliers, bool)
-                or not isinstance(max_outliers, (int, float))
-                or not math.isfinite(float(max_outliers))
-                or not 0.0 <= float(max_outliers) <= 1.0
-            ):
-                raise ConfigError(
-                    "workflow.convergence.max_outlier_fraction must be finite "
-                    "and between 0 and 1"
-                )
-            min_selected = convergence.get("min_selected", 1)
-            if (
-                isinstance(min_selected, bool)
-                or not isinstance(min_selected, int)
-                or min_selected < 1
-            ):
-                raise ConfigError(
-                    "workflow.convergence.min_selected must be a positive integer"
-                )
-            max_selected = int(selection.get("max_selected", 100))
-            if min_selected > max_selected:
-                raise ConfigError(
-                    f"workflow.convergence.min_selected ({min_selected}) exceeds "
-                    f"sampling.selection.max_selected ({max_selected}); "
-                    "convergence is impossible: increase max_selected or lower "
-                    "min_selected"
-                )
-            consecutive = convergence.get("consecutive_generations", 1)
-            if (
-                isinstance(consecutive, bool)
-                or not isinstance(consecutive, int)
-                or consecutive < 1
-            ):
-                raise ConfigError(
-                    "workflow.convergence.consecutive_generations must be "
-                    "a positive integer"
-                )
-            production_coverage = convergence.get(
-                "production_min_coverage", 1.0
-            )
-            if (
-                isinstance(production_coverage, bool)
-                or not isinstance(production_coverage, (int, float))
-                or not math.isfinite(float(production_coverage))
-                or not 0.0 < float(production_coverage) <= 1.0
-            ):
-                raise ConfigError(
-                    "workflow.convergence.production_min_coverage must be "
-                    "finite and greater than 0 and at most 1"
-                )
-            production_successes = convergence.get(
-                "production_min_successful_replicas"
-            )
-            if production_successes is not None:
-                production_replica_counts = [
-                    normalized_progression(route.get("progression"))[
-                        "replicas"
-                    ]["production_ready"]
-                    for route in sampling_routes
-                ]
-                smallest_replica_count = min(
-                    production_replica_counts
-                )
-                if (
-                    isinstance(production_successes, bool)
-                    or not isinstance(production_successes, int)
-                    or not 1
-                    <= production_successes
-                    <= smallest_replica_count
-                ):
-                    raise ConfigError(
-                        "workflow.convergence.production_min_successful_replicas "
-                        "must be a positive integer no greater than every "
-                        "route's production_ready replica count"
-                    )
-    if evaluation:
-        thresholds = dict(evaluation.get("max_rmse") or {})
-        if any(float(value) <= 0 for value in thresholds.values()):
-            raise ConfigError("evaluation.max_rmse values must be positive")
 
+
+def _validate_notifications(notifications: Mapping[str, Any]) -> None:
     feishu = _mapping(notifications, "feishu")
     if feishu:
         for field in ("webhook", "secret"):
@@ -871,6 +854,13 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "0.2 and 30 seconds"
             )
 
+
+def _validate_execution(
+    execution: Mapping[str, Any],
+    md: Mapping[str, Any],
+    labeling: Mapping[str, Any],
+    sampling_routes: list[Mapping[str, Any]],
+) -> None:
     validated_poll_interval(execution.get("poll_interval", 30))
     targets = _mapping(execution, "targets")
     routes = _mapping(execution, "stage_targets")
@@ -918,7 +908,7 @@ def validate_config(config: Mapping[str, Any]) -> None:
             "execution.stage_targets refers to unknown targets: "
             + ", ".join(str(value) for value in unknown_targets)
         )
-    if backend in {"vasp", "abacus"}:
+    if labeling.get("backend", "vasp") in {"vasp", "abacus"}:
         labeling_target = parsed_targets[str(routes["labeling"])]
         if not (
             labeling_target.labeling_resource_path
@@ -973,6 +963,64 @@ def validate_config(config: Mapping[str, Any]) -> None:
         if target.tasks_per_job > 1 or target.mpi_ranks is not None:
             if md.get("backend", "lammps") != "lammps" or md.get("inference_backend") == "cuda":
                 raise ConfigError(f"execution.targets.{name} MD packing requires CPU LAMMPS")
+
+
+def validate_config(config: Mapping[str, Any]) -> None:
+    """Validate project sections and the settings shared across stages.
+
+    Parameters
+    ----------
+    config : mapping
+        Parsed project settings in the current schema.
+
+    Raises
+    ------
+    ConfigError
+        If a section or a combination of settings violates the schema.
+    """
+    try:
+        schema = int(config.get("schema_version", 0))
+    except (TypeError, ValueError) as error:
+        raise ConfigError(
+            f"schema_version must be {CURRENT_SCHEMA_VERSION}"
+        ) from error
+    if schema != CURRENT_SCHEMA_VERSION:
+        raise ConfigError(
+            f"unsupported schema_version {schema}; NepTrain requires "
+            f"schema_version {CURRENT_SCHEMA_VERSION} and does not run legacy projects"
+        )
+    _reject_unknown(config)
+
+    training = _mapping(config, "training")
+    md = _mapping(config, "md")
+    sampling = _mapping(config, "sampling")
+    labeling = _mapping(config, "labeling")
+    workflow = _mapping(config, "workflow")
+    evaluation = _mapping(config, "evaluation")
+    execution = _mapping(config, "execution")
+    notifications = _mapping(config, "notifications")
+
+    _validate_training(training)
+    if md.get("backend") not in {"gpumd", "lammps"}:
+        raise ConfigError("md.backend must be gpumd or lammps")
+    if md.get("inference_backend", "auto") not in {"auto", "cpu", "cuda"}:
+        raise ConfigError("md.inference_backend must be auto, cpu, or cuda")
+    sampling_routes = _validate_sampling_routes(sampling)
+    _validate_sampling_policy(sampling, labeling.get("backend", "vasp"))
+    _validate_labeling(labeling)
+    if workflow:
+        _validate_workflow(
+            workflow,
+            spin=md.get("spin", False),
+            max_selected=int(sampling.get("selection", {}).get("max_selected", 100)),
+            sampling_routes=sampling_routes,
+        )
+    if evaluation:
+        thresholds = dict(evaluation.get("max_rmse") or {})
+        if any(float(value) <= 0 for value in thresholds.values()):
+            raise ConfigError("evaluation.max_rmse values must be positive")
+    _validate_notifications(notifications)
+    _validate_execution(execution, md, labeling, sampling_routes)
 
 
 def load_config(path: str | Path) -> tuple[dict[str, Any], list[str]]:

@@ -21,6 +21,8 @@ import time
 import uuid
 from typing import Any, Callable, Mapping
 
+from NepTrain import NepTrainError
+from .task_observation import BatchResponseError, TaskObservation, collect_completed, inspect_tasks
 from .xyz import read_atoms
 
 from .content_addressing import canonical_sha256, file_sha256
@@ -41,6 +43,7 @@ from .execution import (
     ExecutionTarget,
     PermanentExecutionError,
     StageExecutor,
+    StageTask,
     SubmissionDeferred,
     build_stage_task,
     executor_for,
@@ -56,7 +59,7 @@ from .generation_policy import (
 from .iteration import GenerationController, GenerationPlan, IterationError, StageOutcome
 
 
-class ControllerError(RuntimeError):
+class ControllerError(RuntimeError, NepTrainError):
     """Raised when a workflow controller cannot safely make progress."""
 
 
@@ -84,7 +87,6 @@ _RESOURCE_FOR_STAGE = {
     "update": "analysis",
 }
 _EXECUTION_UNKNOWN_GRACE_SECONDS = 300.0
-_MAX_PARALLEL_OBSERVATIONS = 4
 _MAX_PARALLEL_LAUNCHES = 4
 
 
@@ -321,6 +323,13 @@ class _WorkflowExecutions:
             environment=saved.get("environment", {}), setup_script=setup,
         )
 
+    def _saved_task(self, current: Mapping[str, Any], item: Mapping[str, Any]) -> StageTask:
+        """Restore a portable task from a controller record or one of its shards."""
+        return StageTask(
+            str(item["task_id"]), self.workflow_id, int(current["generation"]),
+            str(current["stage"]), str(item["target"]), Path(item["bundle"]),
+        )
+
     def _save(self) -> None:
         self.state["heartbeat_at"] = _now()
         atomic_write_json(self.workspace.controller_file, self.state)
@@ -336,8 +345,6 @@ class _WorkflowExecutions:
         recovering: bool = True,
         close_unsubmitted: bool = False,
     ) -> int:
-        from .execution import StageTask
-
         pending_key = self._pending_submission_key(current)
         intent = current[pending_key]
         by_id = {item["task_id"]: item for item in current["tasks"]}
@@ -346,17 +353,7 @@ class _WorkflowExecutions:
         launch_batch = getattr(executor, "launch_stage_batch", None)
         if not callable(launch_batch):
             raise ExecutionError("the saved submission requires a Slurm batch executor")
-        tasks = [
-            StageTask(
-                item["task_id"],
-                self.workflow_id,
-                int(current["generation"]),
-                str(current["stage"]),
-                item["target"],
-                Path(item["bundle"]),
-            )
-            for item in items
-        ]
+        tasks = [self._saved_task(current, item) for item in items]
         handles = launch_batch(
             tasks, intent["id"], recovering=recovering, close_unsubmitted=close_unsubmitted,
         )
@@ -395,7 +392,8 @@ class PersistentController(_WorkflowExecutions):
             raise ControllerError(
                 "persistent controllers require workflow layout v4"
             )
-        from .workflow import WorkflowError, _normalise_manifest, _resolved_config
+        from .workflow import WorkflowError, _normalise_manifest
+        from .workflow_inputs import resolve_config_paths
         from .workflow_config import WorkflowConfigError, check_finalization_policy, inspect_config, inspect_setup_changes
 
         try:
@@ -462,7 +460,7 @@ class PersistentController(_WorkflowExecutions):
             if "evaluation_validation" in skipped_optional:
                 self.config.get("evaluation", {}).pop("validation_path", None)
             if freeze_inputs:
-                self.config = _resolved_config(self.config, self.workspace.root, accepted_paths)
+                self.config = resolve_config_paths(self.config, self.workspace.root, accepted_paths)
         except ConfigError as error:
             raise ControllerError(f"invalid project configuration: {error}") from error
         if self.manifest.get("convergence_revision"):
@@ -929,11 +927,7 @@ class PersistentController(_WorkflowExecutions):
         *,
         should_stop: Callable[[], bool] | None = None,
     ) -> ControllerTick:
-        from .execution import StageTask
-
         stage = str(current["stage"])
-        slurm_arrays = current.get(f"slurm_{stage}_arrays", False)
-        pending_key = self._pending_submission_key(current)
         maximum = int(current.get("max_concurrent", len(current["tasks"])))
         if stage == "label":
             maximum = int(self.config.get("labeling", {}).get(
@@ -941,338 +935,209 @@ class PersistentController(_WorkflowExecutions):
             ))
             # Existing handles stay intact even when the new limit is lower.
             current["max_concurrent"] = maximum
+
+        observed_items = [item for item in current["tasks"] if self._active_group_task(item)]
+        self._observe_group(current, observed_items)
+        active_states = [
+            item["observed_state"] for item in observed_items if self._active_group_task(item)
+        ]
+        inflight = len(observed_items)
+        if current.get(f"slurm_{stage}_arrays", False):
+            inflight = len(active_states)
+        launched, submission_deferred = self._launch_group_tasks(
+            current, maximum=maximum, slots=max(0, maximum - inflight), should_stop=should_stop,
+        )
+
+        failures = sum(
+            bool(item.get("terminal_failure") and item.get("retryable", True))
+            for item in current["tasks"]
+        )
+        if failures and not any(self._active_group_task(item) for item in current["tasks"]):
+            self.state["state"] = "failed"
+            self.state["reason"] = (
+                f"{failures} of {len(current['tasks'])} {stage} tasks failed; "
+                "retry will preserve completed task results"
+            )
+            self._save()
+            return ControllerTick(
+                "failed", int(current["generation"]), stage, detail=self.state["reason"]
+            )
+        if any(
+            not item.get("collected_bundle") and not item.get("terminal_failure")
+            for item in current["tasks"]
+        ):
+            running = launched + active_states.count("running")
+            self.state["state"] = (
+                "waiting" if submission_deferred else ("degraded" if "unknown" in active_states else "running")
+            )
+            if not submission_deferred:
+                self.state.pop("last_submission_error", None)
+                self.state.pop("reason", None)
+            self._save()
+            return ControllerTick(
+                str(self.state["state"]), int(current["generation"]), stage,
+                detail=(
+                    f"{sum(bool(item.get('collected_bundle')) for item in current['tasks'])}/"
+                    f"{len(current['tasks'])} {stage} tasks complete; {running} running"
+                ),
+            )
+        return self._merge_completed_group(current)
+
+    @staticmethod
+    def _active_group_task(item: Mapping[str, Any]) -> bool:
+        return (
+            item.get("handle") is not None
+            and not item.get("collected_bundle")
+            and not item.get("terminal_failure")
+        )
+
+    def _executor_for_task(self, item: Mapping[str, Any]) -> StageExecutor:
+        return self.executor_factory(self._task_target(item))
+
+    def _observe_group(self, current: dict[str, Any], active: list[dict[str, Any]]) -> None:
+        """Inspect every active target and collect finished bundles before recording decisions."""
+        if not active:
+            return
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for item in active:
+            groups.setdefault(self._task_target_key(item), []).append(item)
+
+        def inspect_target(tasks):
+            return inspect_tasks(tasks, self._executor_for_task, parallel=True)
+
+        try:
+            with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                observations = list(pool.map(inspect_target, groups.values()))
+            for group in observations:
+                collect_completed(group)
+        except BatchResponseError as error:
+            raise ControllerError(str(error)) from error
+        for group in observations:
+            for observation in group:
+                self._record_group_observation(current, observation)
+
+    def _record_group_observation(
+        self, current: Mapping[str, Any], observation: TaskObservation,
+    ) -> None:
+        """Apply a scheduler observation to the saved attempt, preserving failure evidence."""
+        item, status = observation.task, observation.status
+        stage = str(current["stage"])
+        item.update(observed_state=status.state, observed_at=_now(), detail=status.detail)
+        lost = self._unknown_became_lost(item, status.state)
+        if status.state in {"failed", "cancelled"} or lost:
+            kind = status.failure_kind or (
+                "cancelled" if status.state == "cancelled" else "execution_failure"
+            )
+            detail = status.detail or f"{stage} task {item['task_id']} failed"
+            if lost:
+                detail = f"execution remained unknown beyond the recovery grace period: {status.detail}"
+        elif status.state in {"running", "unknown"}:
+            return
+        elif isinstance(observation.result, PermanentExecutionError):
+            kind, detail = "result_validation_failure", str(observation.result)
+        else:
+            if observation.result is None:
+                raise ControllerError(f"{stage} task {item['task_id']} completed without a result")
+            item["collected_bundle"] = str(observation.result)
+            self._publish_calculation_link(
+                generation=int(current["generation"]), stage=stage, bundle=Path(observation.result),
+                grouped=True, link_name_override=item.get("display_name"),
+            )
+            item["completed_at"] = _now()
+            self._save()
+            return
+        self._mark_group_task_failure(item, stage=stage, detail=detail, failure_kind=kind)
+        if stage == "label":
+            collect_failure = getattr(observation.executor, "collect_failure", None)
+            if collect_failure is not None:
+                try:
+                    item["failure_bundle"] = str(collect_failure(observation.handle))
+                except ExecutionError as error:
+                    item["failure_collection_error"] = str(error)
+        self._save()
+
+    def _launch_group_tasks(
+        self,
+        current: dict[str, Any],
+        *,
+        maximum: int,
+        slots: int,
+        should_stop: Callable[[], bool] | None,
+    ) -> tuple[int, bool]:
+        """Submit or reconcile available slots and persist acknowledgements.
+
+        Returns
+        -------
+        launched : int
+            Number of handles recorded in this tick.
+        deferred : bool
+            Whether scheduler capacity prevented submission.
+        """
+        stage = str(current["stage"])
+        pending_key = self._pending_submission_key(current)
         group_failed = any(
             item.get("terminal_failure") and item.get("retryable", True)
             for item in current["tasks"]
         )
         running = 0
-        unknown = 0
         submission_deferred = False
-
-        observed_items = [
-            item
-            for item in current["tasks"]
-            if item.get("handle") is not None
-            and not item.get("collected_bundle")
-            and not item.get("terminal_failure")
-        ]
-
-        def observe(item):
-            target = self._task_target(item)
-            executor = self.executor_factory(target)
-            handle = ExecutionHandle.from_mapping(item["handle"])
-            status = executor.inspect(handle)
-            return item, executor, handle, status
-
-        def apply_observation(observation):
-            nonlocal group_failed, running, unknown
-            (
-                item,
-                executor,
-                handle,
-                status,
-                collected,
-                collection_error,
-            ) = observation
-            item["observed_state"] = status.state
-            item["observed_at"] = _now()
-            item["detail"] = status.detail
-            lost = self._unknown_became_lost(item, status.state)
-            if status.state in {"failed", "cancelled"} or lost:
-                failure_kind = status.failure_kind
-                if failure_kind is None:
-                    failure_kind = (
-                        "cancelled"
-                        if status.state == "cancelled"
-                        else "execution_failure"
-                    )
-                self._mark_group_task_failure(
-                    item,
-                    stage=stage,
-                    detail=(
-                        "execution remained unknown beyond the recovery grace "
-                        f"period: {status.detail}"
-                        if lost
-                        else status.detail
-                    )
-                    or f"{stage} task {item['task_id']} failed",
-                    failure_kind=failure_kind,
-                )
-                if stage != "label":
-                    group_failed = True
-                else:
-                    collect_failure = getattr(executor, "collect_failure", None)
-                    if collect_failure is not None:
-                        try:
-                            item["failure_bundle"] = str(
-                                collect_failure(handle)
-                            )
-                        except ExecutionError as error:
-                            item["failure_collection_error"] = str(error)
-                self._save()
-                return
-            if status.state in {"running", "unknown"}:
-                if status.state == "unknown":
-                    unknown += 1
-                else:
-                    running += 1
-                return
-            if collection_error is not None:
-                self._mark_group_task_failure(
-                    item,
-                    stage=stage,
-                    detail=str(collection_error),
-                    failure_kind="result_validation_failure",
-                )
-                if stage != "label":
-                    group_failed = True
-                elif hasattr(executor, "collect_failure"):
-                    try:
-                        item["failure_bundle"] = str(
-                            executor.collect_failure(handle)
-                        )
-                    except ExecutionError as collection_error:
-                        item["failure_collection_error"] = str(
-                            collection_error
-                        )
-                self._save()
-                return
-            if collected is None:
-                raise ControllerError(
-                    f"{stage} task {item['task_id']} completed without a result"
-                )
-            item["collected_bundle"] = str(collected)
-            self._publish_calculation_link(
-                generation=int(current["generation"]),
-                stage=str(current["stage"]),
-                bundle=Path(collected),
-                grouped=True,
-                link_name_override=item.get("display_name"),
-            )
-            item["completed_at"] = _now()
-            self._save()
-
-        if observed_items:
-            observations = []
-            observed_by_target: dict[str, list[dict[str, Any]]] = {}
-            for item in observed_items:
-                observed_by_target.setdefault(self._task_target_key(item), []).append(
-                    item
-                )
-
-            def observe_target(target_items):
-                target = self._task_target(target_items[0])
-                executor = self.executor_factory(target)
-                inspect_many = getattr(executor, "inspect_many", None)
-                if callable(inspect_many):
-                    handles = [
-                        ExecutionHandle.from_mapping(item["handle"])
-                        for item in target_items
-                    ]
-                    statuses = inspect_many(handles)
-                    if len(statuses) != len(target_items):
-                        raise ControllerError(
-                            "batch executor returned the wrong number of "
-                            "inspection results"
-                        )
-                    return [
-                        (item, executor, handle, status)
-                        for item, handle, status in zip(
-                            target_items,
-                            handles,
-                            statuses,
-                            strict=True,
-                        )
-                    ]
-                with ThreadPoolExecutor(
-                    max_workers=min(
-                        _MAX_PARALLEL_OBSERVATIONS,
-                        len(target_items),
-                    )
-                ) as pool:
-                    return list(pool.map(observe, target_items))
-
-            target_groups = list(observed_by_target.values())
-            with ThreadPoolExecutor(max_workers=len(target_groups)) as pool:
-                for target_observations in pool.map(
-                    observe_target,
-                    target_groups,
-                ):
-                    observations.extend(target_observations)
-
-            completed = [
-                observation
-                for observation in observations
-                if observation[3].state
-                not in {
-                    "failed",
-                    "cancelled",
-                    "running",
-                    "unknown",
-                }
-            ]
-            collections: dict[
-                int,
-                tuple[Path | None, PermanentExecutionError | None],
-            ] = {}
-            grouped: dict[str, list[tuple[Any, ...]]] = {}
-            for observation in completed:
-                grouped.setdefault(
-                    self._task_target_key(observation[0]),
-                    [],
-                ).append(observation)
-            for target_observations in grouped.values():
-                executor = target_observations[0][1]
-                collect_many = getattr(executor, "collect_many", None)
-                if callable(collect_many):
-                    outputs = collect_many(
-                        [
-                            observation[2]
-                            for observation in target_observations
-                        ]
-                    )
-                    if len(outputs) != len(target_observations):
-                        raise ControllerError(
-                            "batch executor returned the wrong number of "
-                            "collection results"
-                        )
-                    for observation, output in zip(
-                        target_observations,
-                        outputs,
-                        strict=True,
-                    ):
-                        if isinstance(output, Path):
-                            collections[id(observation[0])] = (
-                                output,
-                                None,
-                            )
-                        elif isinstance(
-                            output,
-                            PermanentExecutionError,
-                        ):
-                            collections[id(observation[0])] = (
-                                None,
-                                output,
-                            )
-                        else:
-                            raise ControllerError(
-                                "batch executor returned an invalid "
-                                "collection result"
-                            )
-                    continue
-
-                def collect_one(observation):
-                    try:
-                        return (
-                            observation,
-                            observation[1].collect(observation[2]),
-                            None,
-                        )
-                    except PermanentExecutionError as error:
-                        return observation, None, error
-
-                with ThreadPoolExecutor(
-                    max_workers=min(
-                        _MAX_PARALLEL_OBSERVATIONS,
-                        len(target_observations),
-                    )
-                ) as pool:
-                    for observation, collected, error in pool.map(
-                        collect_one,
-                        target_observations,
-                    ):
-                        collections[id(observation[0])] = (
-                            collected,
-                            error,
-                        )
-
-            for item, executor, handle, status in observations:
-                collected, collection_error = collections.get(
-                    id(item),
-                    (None, None),
-                )
-                apply_observation(
-                    (
-                        item,
-                        executor,
-                        handle,
-                        status,
-                        collected,
-                        collection_error,
-                    )
-                )
-
-        inflight = len(observed_items)
-        if slurm_arrays:
-            inflight = sum(
-                not item.get("collected_bundle") and not item.get("terminal_failure")
-                for item in observed_items
-            )
-        slots = max(0, maximum - inflight)
         launch_candidates = [
-            item
-            for item in current["tasks"]
-            if item.get("handle") is None
-            and not item.get("terminal_failure")
+            item for item in current["tasks"]
+            if item.get("handle") is None and not item.get("terminal_failure")
         ][:slots]
 
         def launch(item):
-            target = self._task_target(item)
-            executor = self.executor_factory(target)
-            task = StageTask(
-                str(item["task_id"]),
-                self.workflow_id,
-                int(current["generation"]),
-                str(current["stage"]),
-                str(item["target"]),
-                Path(item["bundle"]),
-            )
+            executor = self._executor_for_task(item)
+            task = self._saved_task(current, item)
             try:
-                return item, executor.launch(task), None
-            except SubmissionDeferred as error:
-                return item, None, error
-            except PermanentExecutionError as error:
-                return item, None, error
+                return executor.launch(task)
             except Exception as error:
-                return item, None, error
+                return error
 
-        def record_launch_results(results):
+        def record_launch_results(items, outputs):
             nonlocal running, submission_deferred, group_failed
+            if len(items) != len(outputs):
+                raise ControllerError("batch executor returned the wrong number of launch results")
+            if any(
+                output is not None and not isinstance(output, (ExecutionHandle, Exception))
+                for output in outputs
+            ):
+                raise ControllerError("batch executor returned an invalid launch result")
             transport_error: Exception | None = None
-            for item, handle, error in results:
-                if handle is None and error is None:
+            for item, output in zip(items, outputs, strict=True):
+                if output is None:
                     continue
-                if error is None:
-                    item["handle"] = asdict(handle)
+                if isinstance(output, ExecutionHandle):
+                    item["handle"] = asdict(output)
                     item["submitted_at"] = _now()
                     self.state.pop("last_submission_error", None)
                     self.state.pop("reason", None)
                     running += 1
-                elif isinstance(error, SubmissionDeferred):
+                elif isinstance(output, SubmissionDeferred):
                     submission_deferred = True
                     self.state["state"] = "waiting"
                     self.state["reason"] = (
                         "Slurm submission capacity is temporarily exhausted; "
                         "the same task will be submitted again"
                     )
-                    self.state["last_submission_error"] = str(error)
-                elif isinstance(error, PermanentExecutionError):
+                    self.state["last_submission_error"] = str(output)
+                elif isinstance(output, PermanentExecutionError):
                     self._mark_group_task_failure(
                         item,
                         stage=stage,
-                        detail=str(error),
+                        detail=str(output),
                         failure_kind="submission_failure",
                     )
                     item["retryable"] = True
                     group_failed = True
                 elif transport_error is None:
-                    transport_error = error
+                    transport_error = output
             self._save()
             if transport_error is not None:
                 raise transport_error
 
         used_bulk_launch = False
-        if slurm_arrays and not (should_stop is not None and should_stop()):
+        if current.get(f"slurm_{stage}_arrays") and not (should_stop is not None and should_stop()):
             recovering = pending_key in current
             batch_limit_key = f"{stage}_submission_limit"
             if not recovering and launch_candidates and not group_failed:
@@ -1313,7 +1178,7 @@ class PersistentController(_WorkflowExecutions):
                         item for item in current["tasks"]
                         if item["task_id"] == task_ids[0]
                     )
-                    record_launch_results([(first, None, error)])
+                    record_launch_results([first], [error])
 
         if (
             not used_bulk_launch
@@ -1330,39 +1195,8 @@ class PersistentController(_WorkflowExecutions):
             executor = self.executor_factory(target)
             launch_many = getattr(executor, "launch_many", None)
             if callable(launch_many):
-                tasks = [
-                    StageTask(
-                        str(item["task_id"]),
-                        self.workflow_id,
-                        int(current["generation"]),
-                        str(current["stage"]),
-                        str(item["target"]),
-                        Path(item["bundle"]),
-                    )
-                    for item in launch_candidates
-                ]
-                outputs = launch_many(tasks)
-                if len(outputs) != len(tasks):
-                    raise ControllerError(
-                        "batch executor returned the wrong number of launch results"
-                    )
-                results = []
-                for item, output in zip(
-                    launch_candidates,
-                    outputs,
-                    strict=True,
-                ):
-                    if isinstance(output, ExecutionHandle):
-                        results.append((item, output, None))
-                    elif isinstance(output, Exception):
-                        results.append((item, None, output))
-                    elif output is None:
-                        results.append((item, None, None))
-                    else:
-                        raise ControllerError(
-                            "batch executor returned an invalid launch result"
-                        )
-                record_launch_results(results)
+                tasks = [self._saved_task(current, item) for item in launch_candidates]
+                record_launch_results(launch_candidates, launch_many(tasks))
                 used_bulk_launch = True
 
         for start in range(
@@ -1381,64 +1215,17 @@ class PersistentController(_WorkflowExecutions):
             ]
             with ThreadPoolExecutor(max_workers=len(batch)) as pool:
                 results = list(pool.map(launch, batch))
-            record_launch_results(results)
+            record_launch_results(batch, results)
 
-        failures = [
-            item
-            for item in current["tasks"]
-            if item.get("terminal_failure")
-            and item.get("retryable", True)
-        ]
+        return running, submission_deferred
+
+    def _merge_completed_group(self, current: dict[str, Any]) -> ControllerTick:
+        """Validate collected outcomes and commit a single scientific stage."""
+        stage = str(current["stage"])
         skipped_failures = [
-            item
-            for item in current["tasks"]
-            if item.get("terminal_failure")
-            and not item.get("retryable", True)
+            item for item in current["tasks"]
+            if item.get("terminal_failure") and not item.get("retryable", True)
         ]
-        active = any(
-            item.get("handle") is not None
-            and not item.get("collected_bundle")
-            and not item.get("terminal_failure")
-            for item in current["tasks"]
-        )
-        if failures and not active:
-            self.state["state"] = "failed"
-            self.state["reason"] = (
-                f"{len(failures)} of {len(current['tasks'])} {stage} tasks failed; "
-                "retry will preserve completed task results"
-            )
-            self._save()
-            return ControllerTick(
-                "failed",
-                int(current["generation"]),
-                stage,
-                detail=self.state["reason"],
-            )
-        if any(
-            not item.get("collected_bundle")
-            and not item.get("terminal_failure")
-            for item in current["tasks"]
-        ):
-            self.state["state"] = (
-                "waiting"
-                if submission_deferred
-                else ("degraded" if unknown else "running")
-            )
-            if not submission_deferred:
-                self.state.pop("last_submission_error", None)
-                self.state.pop("reason", None)
-            self._save()
-            return ControllerTick(
-                str(self.state["state"]),
-                int(current["generation"]),
-                str(current["stage"]),
-                detail=(
-                    f"{sum(bool(item.get('collected_bundle')) for item in current['tasks'])}/"
-                    f"{len(current['tasks'])} {stage} tasks complete; "
-                    f"{running} running"
-                ),
-            )
-
         plan = next(
             item
             for item in self.plans
@@ -1635,19 +1422,9 @@ class PersistentController(_WorkflowExecutions):
         if current is not None:
             target = self._task_target(current)
             executor = self.executor_factory(target)
-            bundle = Path(current["bundle"])
             handle_value = current.get("handle")
             if handle_value is None:
-                from .execution import StageTask
-
-                task = StageTask(
-                    str(current["task_id"]),
-                    self.workflow_id,
-                    int(current["generation"]),
-                    str(current["stage"]),
-                    str(current["target"]),
-                    bundle,
-                )
+                task = self._saved_task(current, current)
                 try:
                     handle = executor.launch(task)
                 except SubmissionDeferred as error:
@@ -2163,16 +1940,12 @@ class PersistentController(_WorkflowExecutions):
                 pending.setdefault(self._task_target_key(item), []).append(item)
         for items in pending.values():
             try:
-                executor = self.executor_factory(self._task_target(items[0]))
-                handles = tuple(ExecutionHandle.from_mapping(item["handle"]) for item in items)
-                inspect_many = getattr(executor, "inspect_many", None)
-                statuses = tuple(inspect_many(handles)) if callable(inspect_many) else tuple(
-                    executor.inspect(handle) for handle in handles
-                )
-                if len(statuses) != len(items):
-                    raise ExecutionError("scheduler returned an incomplete job status response")
+                observations = inspect_tasks(items, self._executor_for_task)
+                statuses = [observation.status for observation in observations]
+            except BatchResponseError:
+                statuses = [ExecutionStatus("unknown", "scheduler returned an incomplete job status response")] * len(items)
             except ExecutionError as error:
-                statuses = tuple(ExecutionStatus("unknown", str(error)) for _ in items)
+                statuses = [ExecutionStatus("unknown", str(error))] * len(items)
             for item, status in zip(items, statuses):
                 item.update(observed_state=status.state, observed_at=_now(), detail=status.detail)
         return current

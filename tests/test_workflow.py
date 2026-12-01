@@ -12,13 +12,12 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.io import write as ase_write
 
 from NepTrain.cli.cli import (
-    _print_job_batches,
-    _print_precision,
     run_project_command,
     run_restart_command,
     run_resume_command,
     run_status_command,
 )
+from NepTrain.cli.output import _print_job_batches, _print_precision
 from NepTrain.core.workflow import (
     WorkflowError,
     WorkflowRestart,
@@ -1316,7 +1315,7 @@ def test_coverage_exhausted_status_is_not_reported_as_prepared(tmp_path):
 
 def test_status_explains_sampling_decision_and_optional_test(tmp_path, capsys):
     from dataclasses import replace
-    from NepTrain.cli.cli import _print_workflow_status
+    from NepTrain.cli.output import print_workflow_status
 
     config, initial = _inputs(tmp_path)
     preparation = prepare_workflow(config, initial, tmp_path / "workflow")
@@ -1363,7 +1362,7 @@ def test_status_explains_sampling_decision_and_optional_test(tmp_path, capsys):
             },
         },
     )
-    _print_workflow_status(replace(status, generations=(science,)), show_jobs=False)
+    print_workflow_status(replace(status, generations=(science,)), show_jobs=False)
     output = capsys.readouterr().out
     assert "Prediction RMSE on new structures (before training on them)" in output
     assert "Optional test (diagnostic only" not in output
@@ -1526,13 +1525,13 @@ def test_explicit_initial_training_takes_priority(
 @pytest.mark.parametrize("state", ["failed", "rejected", "stalled", "damaged"])
 def test_problem_status_shows_current_generation_and_recovery(tmp_path, capsys, state):
     from dataclasses import replace
-    from NepTrain.cli.cli import _print_workflow_status
+    from NepTrain.cli.output import print_workflow_status
 
     source, initial = _inputs(tmp_path)
     prepared = prepare_workflow(source, initial, tmp_path / "workflow")
     status = workflow_status(prepared.output_dir)
     assert len(status.generations) == 3
-    _print_workflow_status(
+    print_workflow_status(
         replace(
             status,
             state=state,
@@ -1553,7 +1552,7 @@ def test_problem_status_shows_current_generation_and_recovery(tmp_path, capsys, 
 
 def test_sampling_view_does_not_infer_success_from_attempt_or_scheduler(tmp_path):
     from NepTrain.core.workflow import _sampling_progress
-    from NepTrain.cli.cli import _sampling_cell
+    from NepTrain.cli.output import _sampling_cell
 
     config = {
         "sampling": {
@@ -1604,7 +1603,7 @@ def test_sampling_view_does_not_infer_success_from_attempt_or_scheduler(tmp_path
 
 def test_sampling_view_shows_range_and_partial_readability(tmp_path):
     from NepTrain.core.workflow import _sampling_progress
-    from NepTrain.cli.cli import _sampling_cell
+    from NepTrain.cli.output import _sampling_cell
 
     tasks = []
     for index, step in enumerate((1000, 9000, None)):
@@ -1676,7 +1675,7 @@ def test_status_details_and_convergence_show_thresholds_and_worst_group(
     tmp_path, capsys, test_mforce
 ):
     from dataclasses import replace
-    from NepTrain.cli.cli import _print_workflow_status
+    from NepTrain.cli.output import print_workflow_status
 
     config, initial = _inputs(tmp_path)
     status = workflow_status(
@@ -1729,13 +1728,13 @@ def test_status_details_and_convergence_show_thresholds_and_worst_group(
             "consecutive_generations": 2,
         },
     )
-    _print_workflow_status(status, show_jobs=False)
+    print_workflow_status(status, show_jobs=False)
     normal = capsys.readouterr().out
     assert "≤100 meV/Å" in normal and "Worst element Ta" in normal and "0.87" in normal
     assert "R=r|T=1500|P=0" in normal and "Consecutive passing generations" in normal
     assert "Training set: 100 → 120 (+20)" in normal
     assert "Optional test (diagnostic only" not in normal
-    _print_workflow_status(status, show_jobs=False, details=True)
+    print_workflow_status(status, show_jobs=False, details=True)
     detail = capsys.readouterr().out
     assert "Optional test (diagnostic only" in detail
     assert "Force RMSE=150 meV/Å" in detail
@@ -1877,7 +1876,7 @@ def test_convergence_summary_explains_zero_label_saturation():
 
 
 def test_status_does_not_show_unmeasured_zero_label_checks_as_failures(capsys):
-    from NepTrain.cli.cli import _print_acceptance
+    from NepTrain.cli.output import _print_acceptance
 
     status = SimpleNamespace(
         convergence_policy={"min_selected": 10, "consecutive_generations": 2},
@@ -1893,7 +1892,7 @@ def test_status_does_not_show_unmeasured_zero_label_checks_as_failures(capsys):
 
 
 def test_status_does_not_compare_old_accuracy_to_revised_criteria(capsys):
-    from NepTrain.cli.cli import _print_acceptance
+    from NepTrain.cli.output import _print_acceptance
 
     status = SimpleNamespace(
         convergence_policy={"acquisition_max_rmse": {"force_rmse": 0.2}},
@@ -1912,7 +1911,7 @@ def test_status_does_not_compare_old_accuracy_to_revised_criteria(capsys):
 
 def test_status_keeps_per_temperature_convergence_in_details(tmp_path, capsys):
     from dataclasses import replace
-    from NepTrain.cli.cli import _print_workflow_status
+    from NepTrain.cli.output import print_workflow_status
 
     config, initial = _inputs(tmp_path)
     status = workflow_status(prepare_workflow(config, initial, tmp_path / "workflow").output_dir)
@@ -1941,14 +1940,14 @@ def test_status_keeps_per_temperature_convergence_in_details(tmp_path, capsys):
         }}},
     })
     status = replace(status, generations=(science,))
-    _print_workflow_status(status, show_jobs=False)
+    print_workflow_status(status, show_jobs=False)
     compact = capsys.readouterr().out
     assert "Accuracy evidence: 3/10 required new labels" in compact
     assert "1/2 temperature points complete" in compact
     assert reason not in compact and "--details" in compact
     assert other_reasons[-1] not in compact
     assert "Additional checks needing attention: 1" in compact
-    _print_workflow_status(status, show_jobs=False, details=True)
+    print_workflow_status(status, show_jobs=False, details=True)
     detail = capsys.readouterr().out
     assert reason in detail
     assert all(detail.count(reason) == 1 for reason in other_reasons)
@@ -1975,7 +1974,7 @@ def test_training_status_reads_latest_complete_finite_loss_row(tmp_path):
 def test_status_shows_plot_paths_and_explains_missing_plot_without_json(
     capsys, tmp_path
 ):
-    from NepTrain.cli.cli import _print_reports
+    from NepTrain.cli.output import _print_reports
 
     root = tmp_path / "generations/0003"
     status = SimpleNamespace(
@@ -2385,7 +2384,7 @@ def test_launch_script_path_changes(tmp_path, replacement):
 
 
 def test_launch_environment_values_are_redacted_and_warned(tmp_path, capsys):
-    from NepTrain.cli.cli import _print_config_changes
+    from NepTrain.cli.output import _print_config_changes
     from NepTrain.core.workflow_config import accept_config_changes
 
     config, initial = _inputs(tmp_path)
@@ -2454,7 +2453,7 @@ def test_force_restart_still_requires_a_stopped_controller(tmp_path, monkeypatch
 
 def test_status_separates_process_completion_stability_and_frame_filtering(capsys):
     from types import SimpleNamespace
-    from NepTrain.cli.cli import _print_current_progress
+    from NepTrain.cli.output import _print_current_progress
 
     health = {
         'process_completed': 16, 'process_failed': 0, 'process_unknown': 0,

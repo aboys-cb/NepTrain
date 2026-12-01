@@ -6584,8 +6584,8 @@ def test_active_controller_packages_only_accepted_inputs(tmp_path, monkeypatch):
     assert not list(tasks.iterdir())
 
 
-@pytest.mark.parametrize("outcome", ["valid", "invalid", "disconnected"])
-def test_group_restart_collects_finished_results_before_retry(tmp_path, monkeypatch, outcome):
+@pytest.fixture
+def completed_explore_group(tmp_path):
     project, initial = _controller_inputs(tmp_path)
     project.write_text(project.read_text().replace("smoke_passed: 1\n", "smoke_passed: 2\n"))
     prepared = prepare_workflow(project, initial, tmp_path / "workflow")
@@ -6597,6 +6597,27 @@ def test_group_restart_collects_finished_results_before_retry(tmp_path, monkeypa
             break
     current = controller.state["current"]
     assert current["stage"] == "explore" and len(current["tasks"]) == 2
+    return controller, executor
+
+
+def test_incomplete_inspection_preserves_every_group_handle(completed_explore_group, monkeypatch):
+    controller, executor = completed_explore_group
+    monkeypatch.setattr(executor, "inspect_many", lambda handles: [ExecutionStatus("completed")], raising=False)
+    current = controller.state["current"]
+    handles = [item["handle"]["execution_id"] for item in current["tasks"]]
+    before = controller.workspace.controller_file.read_bytes()
+    with pytest.raises(ControllerError, match="wrong number of inspection results"):
+        controller.tick()
+    preview = controller.plan_restart(from_stage="explore", force=True)
+    assert [job["execution_id"] for job in preview.unconfirmed_jobs] == handles
+    assert all(job["state"] == "unknown" for job in preview.unconfirmed_jobs)
+    assert controller.workspace.controller_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("outcome", ["valid", "invalid", "disconnected"])
+def test_group_restart_collects_finished_results_before_retry(completed_explore_group, monkeypatch, outcome):
+    controller, executor = completed_explore_group
+    current = controller.state["current"]
     original = [item["task_id"] for item in current["tasks"]]
     assert all(load_stage_result(item["bundle"])[0]["task_id"] == item["task_id"]
                and not item.get("collected_bundle") for item in current["tasks"])

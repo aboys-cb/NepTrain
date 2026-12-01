@@ -6,12 +6,13 @@ from pathlib import Path
 
 import numpy as np
 from ase import Atoms
+from NepTrain import NepTrainError
 from ..xyz import write_extxyz
 
 from ..structures import read_structures
 
 
-class PerturbError(ValueError):
+class PerturbError(ValueError, NepTrainError):
     """Raised when a perturbation request is invalid."""
 
 

@@ -2,40 +2,40 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
+from collections import Counter
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 from ase import Atoms
 
-from .structures import StructureReadError, read_structures
+from .workflow_inputs import read_workflow_frames as _read_frames, resolve_optional_input
 from .xyz import extxyz_offsets, write_extxyz
 from .trajectory_coverage import TrajectoryCoverage, build_coverage
 
+from .exploration import publish_exploration, trajectory_candidates
 from .candidate_pool import (
     CandidatePoolError,
-    regular_batch_minimum,
     validate_candidate_pool,
-    write_candidate_pool,
 )
 from .content_addressing import canonical_sha256, file_sha256
 from .composition import reduced_composition
 from .descriptor_features import (
     ELEMENTWISE_MEAN_STD,
     GLOBAL_MEAN,
-    descriptor_elements,
     reduce_atomic_descriptors,
 )
-from .fps import (
-    adaptive_novelty_threshold,
-    hierarchical_farthest_point_sampling,
-    element_set,
-    regular_pool_budgets,
+from .selection_stage import (
+    prepare_candidates,
+    publish_selection,
+    rank_candidates,
+    resolve_metric,
+    trajectory_gaps,
 )
 from .generation_policy import (
     ACTIVE_LEARNING_ACQUISITION_STAGES,
@@ -44,24 +44,37 @@ from .generation_policy import (
     stage_implementation,
 )
 from .labeling import LabelRequest, LabelResult, label
-from .config import DEFAULT_STRUCTURES_PER_LABEL_JOB
+from .label_stage import LabelStage, dft_receipt, merge_label_batches
 from .iteration import (
     GenerationPlan,
     StageContext,
     StageOutcome,
+    WorkflowIterationError,
 )
 from .md import MdError, MdRequest, MdResult, run_md
+from .md.template import route_timestep_ps
 from .nep.calculator import DescriptorCalculator, Nep3Calculator
 from .reporting import (
-    ParitySeries,
     build_evaluation_report,
     build_parity_report,
-    build_selection_pca_report,
+)
+from .acquisition import (
+    acquisition_convergence_status as _acquisition_convergence_status,
+    assess_acquisition,
+    saturated_acquisition_convergence as _saturated_acquisition_convergence,
+    within_thresholds as _within_thresholds,
+)
+from .prediction import (
+    PREDICTION_METRIC_BASIS,
+    NonfinitePrediction,
+    PredictionEvaluation,
+    PredictionRunner,
+    compare_predictions,
 )
 from .persistence import atomic_write_json
 from .workflow_workspace import final_check_lines
-from .scenario_diagnosis import NonfinitePrediction, grouped_frames, health_policy_hash, observe, paired_metrics, record_paired_fit
-from .scenario import ScenarioLadder
+from .scenario_diagnosis import grouped_frames, health_policy_hash, observe, paired_metrics, record_paired_fit
+from .scenario import ScenarioAttempt, ScenarioLadder
 from .sampling_route import (
     SamplingRoute,
     SamplingRouteError,
@@ -74,34 +87,11 @@ from .scientific_data import (
     deduplicate_labeled_frames,
     dft_protocol_id,
     known_labeled_structure_ids,
-    labeled_input_structure_ids,
-    reference_forces,
     structure_id,
     validate_labeled_frames,
 )
 from .spin import validate_spin_dataset, write_spin_extxyz
 from .training import TrainingRequest, TrainingResult, train
-
-
-def _md_health_summary(attempts: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-    """Keep process completion, stability and frame eligibility separate."""
-    health = [item.get("health") or {} for item in attempts]
-    counts = [item.get("window_counts") or {} for item in attempts]
-    return {
-        "process_completed": sum(h.get("process_completed") is True for h in health),
-        "process_failed": sum(h.get("process_completed") is False for h in health),
-        "process_unknown": sum(h.get("process_completed") is None for h in health),
-        "stable_trajectories": sum(bool(item.get("completed")) for item in attempts),
-        "unstable_trajectories": sum(not bool(item.get("completed")) for item in attempts),
-        "spin_filtered_frames": sum(c.get("spin_filtered", 0) for c in counts),
-        "bad_tail_frames": sum(c.get("bad_tail", 0) for c in counts),
-        "recovered_frames": sum(c.get("recovered", 0) for c in counts),
-        "usable_frames": sum(int(item.get("usable_frames", 0)) for item in attempts),
-    }
-
-
-class WorkflowIterationError(RuntimeError):
-    """Raised when a real workflow stage cannot satisfy the iteration contract."""
 
 
 TrainRunner = Callable[[TrainingRequest, str], TrainingResult]
@@ -111,20 +101,7 @@ DescriptorRunner = Callable[[Path, Sequence[Atoms]], np.ndarray]
 AtomicDescriptorRunner = Callable[[Path, Sequence[Atoms]], np.ndarray]
 
 
-@dataclass(frozen=True)
-class PredictionEvaluation:
-    """Metrics and paired values from one model inference pass."""
-
-    metrics: Mapping[str, float]
-    comparisons: Mapping[str, ParitySeries] = field(default_factory=dict)
-
-
-PredictionRunner = Callable[
-    [Path, Sequence[Atoms], str],
-    PredictionEvaluation,
-]
 _DESCRIPTOR_BATCH_SIZE = 4096
-_PREDICTION_METRIC_BASIS = "per_atom_v1"
 
 
 def _declares_spin_model(text: str) -> bool:
@@ -255,290 +232,6 @@ def _structure_descriptors(
     )
 
 
-def _rmse(reference: np.ndarray, prediction: np.ndarray) -> float:
-    reference = np.asarray(reference, dtype=np.float64).reshape(-1)
-    prediction = np.asarray(prediction, dtype=np.float64).reshape(-1)
-    if reference.shape != prediction.shape:
-        raise WorkflowIterationError(
-            f"prediction shape {prediction.shape} does not match labels {reference.shape}"
-        )
-    return float(np.sqrt(np.mean(np.square(prediction - reference))))
-
-
-def _r2(reference: np.ndarray, prediction: np.ndarray) -> float:
-    """Return a deterministic R2, including constant-reference slices."""
-
-    reference = np.asarray(reference, dtype=np.float64).reshape(-1)
-    prediction = np.asarray(prediction, dtype=np.float64).reshape(-1)
-    if reference.shape != prediction.shape or not len(reference):
-        raise WorkflowIterationError("R2 requires non-empty paired values")
-    residual = float(np.sum(np.square(prediction - reference)))
-    total = float(np.sum(np.square(reference - np.mean(reference))))
-    if total <= np.finfo(np.float64).eps * max(1, len(reference)):
-        return 1.0 if residual <= np.finfo(np.float64).eps else 0.0
-    return float(1.0 - residual / total)
-
-
-def _comparison_quality(series: ParitySeries) -> dict[str, float]:
-    reference = np.asarray(series.reference, dtype=np.float64).reshape(-1)
-    prediction = np.asarray(series.predicted, dtype=np.float64).reshape(-1)
-    scale = float(np.std(reference))
-    tolerance = max(3.0 * scale, np.finfo(np.float64).eps)
-    return {
-        "r2": _r2(reference, prediction),
-        "outlier_fraction": float(
-            np.mean(np.abs(prediction - reference) > tolerance)
-        ),
-    }
-
-
-def _evaluation_quality(
-    evaluation: PredictionEvaluation,
-    frames: Sequence[Atoms],
-) -> dict[str, Any]:
-    quality: dict[str, Any] = {
-        "r2": {},
-        "outlier_fraction": {},
-        "element_force_r2": {},
-    }
-    for name, series in evaluation.comparisons.items():
-        values = _comparison_quality(series)
-        quality["r2"][f"{name}_r2"] = values["r2"]
-        quality["outlier_fraction"][name] = values["outlier_fraction"]
-    force = evaluation.comparisons.get("force")
-    if force is not None:
-        symbols = np.asarray(
-            [symbol for frame in frames for symbol in frame.get_chemical_symbols()]
-        )
-        component_symbols = np.repeat(symbols, 3)
-        if len(component_symbols) != len(force.reference):
-            raise WorkflowIterationError(
-                "force parity values do not match the labeled atom count"
-            )
-        for symbol in sorted(set(symbols)):
-            mask = component_symbols == symbol
-            quality["element_force_r2"][symbol] = _r2(
-                force.reference[mask], force.predicted[mask]
-            )
-    return quality
-
-
-def _within_thresholds(
-    metrics: Mapping[str, float], thresholds: Mapping[str, Any]
-) -> bool:
-    return bool(metrics) and all(
-        name in metrics
-        and np.isfinite(float(metrics[name]))
-        and float(metrics[name]) <= float(limit)
-        for name, limit in thresholds.items()
-    )
-
-
-def _acquisition_convergence_status(
-    diagnostic: Mapping[str, Any],
-    policy: Mapping[str, Any],
-    previous_signals: Mapping[str, Any],
-    *,
-    revision: int = 0,
-    policy_revision: int = 0,
-) -> dict[str, Any]:
-    """Judge convergence from errors made before the new labels are trained."""
-
-    if not policy:
-        return {
-            "acquisition_convergence_configured": False,
-            "acquisition_converged": False,
-            "acquisition_convergence_streak": 0,
-            "acquisition_convergence_revision": revision,
-            "acquisition_policy_revision": policy_revision,
-            "convergence_reasons": [
-                "Convergence checks are disabled: workflow.convergence is not configured. Sampling coverage alone does not establish accuracy."
-            ],
-        }
-    thresholds = dict(policy.get("acquisition_max_rmse", {}))
-    r2_thresholds = dict(policy.get("acquisition_min_r2", {}))
-    metrics = {name: diagnostic.get(f"current_model_{name}") for name in thresholds}
-    r2_metrics = {name: diagnostic.get(f"current_model_{name}") for name in r2_thresholds}
-
-    def metrics_accepted(values: Mapping[str, Any]) -> bool:
-        return all(values.get(name) is not None for name in thresholds) and (
-            _within_thresholds(values, thresholds)
-        )
-
-    aggregate_rmse_accepted = metrics_accepted(metrics) if thresholds else True
-    aggregate_r2_accepted = all(
-        r2_metrics.get(name) is not None
-        and np.isfinite(float(r2_metrics[name]))
-        and float(r2_metrics[name]) >= float(limit)
-        for name, limit in r2_thresholds.items()
-    )
-    attempt_metrics = diagnostic.get("attempt_metrics", {})
-    attempts_accepted = all(
-        metrics_accepted(values)
-        for values in attempt_metrics.values()
-    ) if thresholds else True
-    group_min = policy.get("group_min_force_r2")
-    element_r2 = dict(diagnostic.get("element_force_r2", {}))
-    condition_r2 = dict(diagnostic.get("condition_force_r2", {}))
-    groups_accepted = bool(
-        group_min is None
-        or (
-            element_r2
-            and condition_r2
-            and all(float(value) >= float(group_min) for value in element_r2.values())
-            and all(float(value) >= float(group_min) for value in condition_r2.values())
-        )
-    )
-    max_outliers = policy.get("max_outlier_fraction")
-    outliers = dict(diagnostic.get("outlier_fraction", {}))
-    outliers_accepted = bool(
-        max_outliers is None
-        or (
-            outliers
-            and all(float(value) <= float(max_outliers) for value in outliers.values())
-        )
-    )
-    min_selected = max(1, int(policy.get("min_selected", 1)))
-    enough_evidence = int(diagnostic.get("evaluated_count", 0)) >= min_selected
-    acquisition_accepted = bool(
-        aggregate_rmse_accepted
-        and aggregate_r2_accepted
-        and attempts_accepted
-        and groups_accepted
-        and outliers_accepted
-        and enough_evidence
-    )
-    policy_changed = (
-        int(previous_signals.get("acquisition_convergence_revision", 0))
-        != revision
-    )
-    previous_streak = (
-        int(previous_signals.get("acquisition_convergence_streak", 0))
-        if not policy_changed
-        else 0
-    )
-    streak = previous_streak + 1 if acquisition_accepted else 0
-    required = int(policy.get("consecutive_generations", 1))
-    reasons = []
-    if policy_changed and int(previous_signals.get("acquisition_convergence_streak", 0)):
-        reasons.append("Convergence criteria changed; the previous passing streak was reset.")
-    if not enough_evidence:
-        reasons.append(
-            f"Insufficient evidence: evaluated {int(diagnostic.get('evaluated_count', 0))}/{min_selected} required new labels."
-        )
-    if not aggregate_rmse_accepted:
-        reasons.append("New-label RMSE exceeds a configured limit or is unavailable.")
-    if not aggregate_r2_accepted:
-        reasons.append("New-label R² is below a configured minimum or is unavailable.")
-    if not attempts_accepted:
-        reasons.append(
-            "At least one trajectory has new-label RMSE above a configured limit or missing metrics."
-        )
-    if not groups_accepted:
-        reasons.append(
-            "Force R² by element or temperature-pressure condition is below the required minimum or lacks evidence."
-        )
-    if not outliers_accepted:
-        reasons.append(
-            "The outlier fraction exceeds the configured limit or is unavailable."
-        )
-    if acquisition_accepted and streak < required:
-        reasons.append(
-            f"Accuracy criteria met this round; consecutive passing generations: {streak}/{required}. More sampling is needed."
-        )
-    return {
-        "acquisition_convergence_configured": True,
-        "acquisition_metrics": metrics,
-        "acquisition_r2": r2_metrics,
-        "acquisition_max_rmse": thresholds,
-        "acquisition_min_r2": r2_thresholds,
-        "acquisition_groups_accepted": groups_accepted,
-        "acquisition_outliers_accepted": outliers_accepted,
-        "acquisition_evidence_count": int(diagnostic.get("evaluated_count", 0)),
-        "acquisition_min_selected": min_selected,
-        "acquisition_accepted": acquisition_accepted,
-        "acquisition_convergence_streak": streak,
-        "acquisition_convergence_revision": revision,
-        "acquisition_policy_revision": policy_revision,
-        "acquisition_policy_changed": policy_changed,
-        "acquisition_convergence_required": required,
-        "acquisition_converged": streak >= required,
-        "convergence_reasons": reasons,
-    }
-
-
-def _saturated_acquisition_convergence(
-    convergence: dict[str, Any],
-    *,
-    diagnostic: Mapping[str, Any],
-    previous_signals: Mapping[str, Any],
-    selection: Mapping[str, Any],
-    scenario_plan: Mapping[str, Any],
-    selected_count: int,
-    novelty_converged: bool,
-    production_ready: bool,
-) -> dict[str, Any]:
-    """Close a covered route with no new labels after real accuracy evidence."""
-
-    if not (
-        convergence["acquisition_convergence_configured"]
-        and previous_signals.get("acquisition_accepted") is True
-        and int(previous_signals.get("acquisition_convergence_revision", 0))
-        == int(convergence["acquisition_convergence_revision"])
-        and int(previous_signals.get("acquisition_convergence_streak", 0)) > 0
-        and int(diagnostic.get("evaluated_count", 0)) == 0
-        and diagnostic.get("skipped") is True
-        and selected_count == 0
-        and not selection.get("selected_ids")
-        and novelty_converged
-        and production_ready
-        and all(
-            route.get("completed", {}).get(attempt["attempt_id"]) is True
-            for route in scenario_plan.get("routes", ())
-            for attempt in route.get("attempts", ())
-        )
-    ):
-        return convergence
-    return {
-        **convergence,
-        "acquisition_accepted": None,
-        "acquisition_convergence_streak": int(
-            previous_signals["acquisition_convergence_streak"]
-        ),
-        "acquisition_converged": True,
-        "acquisition_convergence_basis": "no_new_labels_after_passing_accuracy",
-        "convergence_reasons": [
-            "No new labels after stable sampling and full production coverage; "
-            "the previous generation passed the configured accuracy checks. "
-            "No current-generation accuracy measurement was made."
-        ],
-    }
-
-
-def _progression_confidence(
-    diagnostic: Mapping[str, Any], policy: Mapping[str, Any]
-) -> dict[str, bool]:
-    """Allow bounded shortcuts only with ample, comfortably passing DFT evidence."""
-    thresholds = dict(policy.get("acquisition_max_rmse", {}))
-    checks = _acquisition_convergence_status(diagnostic, policy, {})
-    eligible = bool(thresholds and checks.get("acquisition_accepted"))
-    minimum = max(10, int(policy.get("min_selected", 1)))
-    counts = diagnostic.get("attempt_evaluated_counts", {})
-    return {
-        str(attempt): bool(
-            eligible
-            and int(counts.get(attempt, 0)) >= minimum
-            and all(
-                name in metrics
-                and np.isfinite(float(metrics[name]))
-                and 0 <= float(metrics[name]) <= 0.8 * float(limit)
-                for name, limit in thresholds.items()
-            )
-        )
-        for attempt, metrics in diagnostic.get("attempt_metrics", {}).items()
-    }
-
-
 def _nep_prediction_evaluation(
     model: Path, frames: Sequence[Atoms], backend: str
 ) -> PredictionEvaluation:
@@ -555,59 +248,7 @@ def _nep_prediction_evaluation(
                 frames, mean_virial=True
             )
             mforces = None
-    atom_counts = np.asarray([len(frame) for frame in frames], dtype=float)
-    reference_energy = np.asarray(
-        [frame.get_potential_energy() for frame in frames]
-    ) / atom_counts
-    predicted_energy = np.asarray(energy).reshape(-1) / atom_counts
-    reference_force = np.concatenate(
-        [reference_forces(frame) for frame in frames]
-    )
-    predicted_force = np.concatenate(forces)
-    reference_virial = np.asarray(
-        [frame.info["virial"] for frame in frames]
-    )
-    reference_virial = reference_virial / atom_counts.reshape(
-        (-1,) + (1,) * (reference_virial.ndim - 1)
-    )
-    predicted_virial = np.asarray(virials)
-    metrics = {
-        "energy_rmse": _rmse(reference_energy, predicted_energy),
-        "force_rmse": _rmse(reference_force, predicted_force),
-        "virial_rmse": _rmse(reference_virial, predicted_virial),
-    }
-    comparisons = {
-        "energy": ParitySeries(
-            reference_energy,
-            predicted_energy,
-            "eV/atom",
-        ),
-        "force": ParitySeries(
-            reference_force,
-            predicted_force,
-            "eV/Å",
-        ),
-        "virial": ParitySeries(
-            reference_virial,
-            predicted_virial,
-            "eV/atom",
-        ),
-    }
-    if spin:
-        reference_mforce = np.concatenate(
-            [frame.arrays["mforce"] for frame in frames]
-        )
-        predicted_mforce = np.concatenate(mforces)
-        metrics["mforce_rmse"] = _rmse(
-            reference_mforce,
-            predicted_mforce,
-        )
-        comparisons["mforce"] = ParitySeries(
-            reference_mforce,
-            predicted_mforce,
-            "eV/μB",
-        )
-    return PredictionEvaluation(metrics, comparisons)
+    return compare_predictions(frames, energy, forces, virials, mforces)
 
 
 @dataclass(frozen=True)
@@ -620,21 +261,6 @@ class WorkflowRuntime:
     descriptors: DescriptorRunner = _nep_descriptors
     atomic_descriptors: AtomicDescriptorRunner = _nep_atomic_descriptors
     predict: PredictionRunner = _nep_prediction_evaluation
-
-
-def _read_frames(path: Path, *, allow_empty: bool = False) -> list[Atoms]:
-    try:
-        return read_structures(path, allow_empty=allow_empty)
-    except StructureReadError as error:
-        raise WorkflowIterationError(str(error)) from error
-
-
-def _condition_stratum(stratum: str) -> str:
-    """Drop transient trajectory-window identity from a physical condition."""
-
-    return "|".join(
-        part for part in str(stratum).split("|") if not part.startswith("W=")
-    )
 
 
 def _md_failure_steps(artifacts: Mapping[str, Path]) -> dict[str, int]:
@@ -799,28 +425,10 @@ class WorkflowIterationAdapter:
         return (self.base_dir / path).resolve() if not path.is_absolute() else path.resolve()
 
     def _optional_path(self, value: str | Path | None) -> Path | None:
-        if value in {None, "", "auto"}:
-            return None
-        return self._path(value)
+        return resolve_optional_input(value, self.base_dir)
 
     def _sampling_structure_allowed(self, frame: Atoms) -> bool:
         return reduced_composition(frame) not in self.excluded_compositions
-
-    @staticmethod
-    def _labeling_kpoints(
-        options: Mapping[str, Any],
-    ) -> tuple[int, int, int]:
-        if options.get("kpoint_mode", "auto") != "kpoints":
-            return (1, 1, 1)
-        raw = options.get("kpoints", (1, 1, 1))
-        values = [int(raw)] if isinstance(raw, int | float | str) else [int(value) for value in raw]
-        if len(values) == 1:
-            values *= 3
-        if len(values) != 3 or any(value < 1 for value in values):
-            raise WorkflowIterationError(
-                "labeling.kpoints must contain one or three positive integers"
-            )
-        return tuple(values)
 
     def run_stage(self, stage: str, context: StageContext) -> StageOutcome:
         implementation_stage = stage_implementation(stage, context.stage_sequence)
@@ -1310,7 +918,7 @@ class WorkflowIterationAdapter:
         signals = {
             **validation,
             **metrics,
-            "prediction_metric_basis": _PREDICTION_METRIC_BASIS,
+            "prediction_metric_basis": PREDICTION_METRIC_BASIS,
             "accepted": bool(accepted),
             "regressed_scenarios": regressions,
             **activation_status,
@@ -1512,35 +1120,10 @@ class WorkflowIterationAdapter:
     ) -> tuple[dict[str, Any], ...]:
         """Plan the same independent trajectories for preparation and execution."""
         planned: list[dict[str, Any]] = []
-        for route_index, route in enumerate(self.routes):
-            ladder = self.scenario_ladders[route.route_id]
-            route_history_record = previous_routes.get(route.route_id)
-            route_history = self._route_history(route, route_history_record, ladder)
-            structure_ids = sorted(
-                {
-                    structure_id(frame)
-                    for path in route.structure_paths
-                    for frame in _read_frames(path)
-                    if self._sampling_structure_allowed(frame)
-                }
-            )
-            attempts = ladder.schedule(
-                structure_ids,
-                route_id=route.route_id,
-                route_fingerprint=route.fingerprint,
-                template_sha256=route.template_sha256,
-                pressure=float(route.conditions["pressure"]),
-                generation=plan.generation,
-                seed=plan.seed + route_index,
-                limit=(
-                    len(structure_ids)
-                    * len(ladder.temperature_path)
-                    * max(ladder.replicas.values())
-                ),
-                model_id=model_id,
-                history=route_history,
-                final_check=final_check,
-            )
+        for route, _structures, attempts in self._route_frontiers(
+            generation=plan.generation, seed=plan.seed, model_id=model_id,
+            previous_routes=previous_routes, final_check=final_check,
+        ):
             planned.extend(
                 {
                     "route_id": route.route_id,
@@ -1564,77 +1147,65 @@ class WorkflowIterationAdapter:
             )
         )
 
+    def _route_frontiers(
+        self, *, generation: int, seed: int, model_id: str, previous_routes: Mapping[str, Any],
+        final_check: bool,
+    ) -> Iterator[tuple[SamplingRoute, dict[str, Atoms], tuple[ScenarioAttempt, ...]]]:
+        """Plan each route once using the same structure identities, history and replica seeds."""
+        for route_index, route in enumerate(self.routes):
+            ladder = self.scenario_ladders[route.route_id]
+            history = self._route_history(route, previous_routes.get(route.route_id), ladder)
+            structures = {
+                structure_id(frame): frame
+                for path in route.structure_paths
+                for frame in _read_frames(path)
+                if self._sampling_structure_allowed(frame)
+            }
+            attempts = ladder.schedule(
+                sorted(structures), route_id=route.route_id, route_fingerprint=route.fingerprint,
+                template_sha256=route.template_sha256, pressure=float(route.conditions["pressure"]),
+                generation=generation, seed=seed + route_index,
+                limit=len(structures) * len(ladder.temperature_path) * max(ladder.replicas.values()),
+                model_id=model_id, history=history, final_check=final_check,
+            )
+            yield route, structures, attempts
+
     def _explore(self, context: StageContext) -> StageOutcome:
         self._check_sampling_model(context)
         options = self.config.get("md", {})
         sampling = self.config.get("sampling", {})
         candidate_pool = sampling.get("candidate_pool", {})
         backend = str(options.get("backend", "lammps"))
-        regular_minimum = regular_batch_minimum(context.plan.max_selected)
+        final_check = context.stage_sequence == ACTIVE_LEARNING_FINALIZATION_STAGES
         previous_route_histories = _previous_routes(context.previous_artifacts)
 
         model_id = file_sha256(context.artifacts["model"])
-        requested_md_runs = 0
-        available_md_runs = 0
         route_plans: list[dict[str, Any]] = []
-        groups: list[tuple[str, list[Atoms]]] = []
+        output_frames: list[Atoms] = []
+        source_count = 0
         backend_details: set[str] = set()
-        source_metadata: dict[str, dict[str, Any]] = {}
         attempt_results: list[dict[str, Any]] = []
-        unique_candidate_ids: set[str] = set()
         route_metrics: list[dict[str, Any]] = []
         requested_attempt_ids = {
             str(item)
             for item in context.stage_input.get("attempt_ids", [])
         }
 
-        for route_index, route in enumerate(self.routes):
+        for route, structure_by_id, available_attempts in self._route_frontiers(
+            generation=context.generation, seed=context.plan.seed, model_id=model_id,
+            previous_routes=previous_route_histories, final_check=final_check,
+        ):
             ladder = self.scenario_ladders[route.route_id]
-            route_history_record = previous_route_histories.get(route.route_id)
-            route_history = self._route_history(route, route_history_record, ladder)
-
-            route_structures = [
-                frame
-                for path in route.structure_paths
-                for frame in _read_frames(path)
-                if self._sampling_structure_allowed(frame)
-            ]
-            structure_by_id = {
-                structure_id(atoms): atoms for atoms in route_structures
-            }
-            ordered_structure_ids = sorted(structure_by_id)
             pressure = float(route.conditions["pressure"])
-            maximum_frontier = (
-                len(ordered_structure_ids)
-                * len(ladder.temperature_path)
-                * max(ladder.replicas.values())
-            )
-            available_attempts = ladder.schedule(
-                ordered_structure_ids,
-                route_id=route.route_id,
-                route_fingerprint=route.fingerprint,
-                template_sha256=route.template_sha256,
-                pressure=pressure,
-                generation=context.generation,
-                seed=context.plan.seed + route_index,
-                limit=maximum_frontier,
-                model_id=model_id,
-                history=route_history, final_check=context.stage_sequence == ACTIVE_LEARNING_FINALIZATION_STAGES,
-            )
             if requested_attempt_ids:
                 available_attempts = [
                     attempt
                     for attempt in available_attempts
                     if attempt.attempt_id in requested_attempt_ids
                 ]
-            from .workflow import _md_timestep_ps
-            timing = _md_timestep_ps({"template_path": route.template_path}, backend=backend,
+            timing = route_timestep_ps({"template_path": route.template_path}, backend=backend,
                                      base_dir=self.base_dir)
-            requested_md_runs += len(available_attempts)
-            available_md_runs += len(available_attempts)
-            executed_attempts = []
             for attempt in available_attempts:
-                executed_attempts.append(attempt)
                 atoms = structure_by_id[attempt.structure_id]
                 source = (
                     f"g{context.generation}-{route.route_id}-"
@@ -1718,59 +1289,12 @@ class WorkflowIterationAdapter:
                     )
                     continue
                 run_frames = _read_frames(result.trajectory)
-                window_counts = {
-                    window: sum(
-                        str(frame.info.get("md_window", "stable_prefix"))
-                        == window
-                        for frame in run_frames
-                    )
-                    for window in (
-                        "stable_prefix",
-                        "pre_failure",
-                        "recovered",
-                        "spin_filtered",
-                        "bad_tail",
-                    )
-                }
-                window_counts = {
-                    key: count
-                    for key, count in window_counts.items()
-                    if count
-                }
-                usable_frames = [
-                    frame
-                    for frame in run_frames
-                    if frame.info.get("md_window", "stable_prefix")
-                    not in {"bad_tail", "spin_filtered"}
-                ]
-                usable_frames.sort(
-                    key=lambda frame: (
-                        0
-                        if frame.info.get("md_window") == "pre_failure"
-                        else 1,
-                        int(
-                            frame.info.get(
-                                "md_step",
-                                frame.info.get("lammps_step", 0),
-                            )
-                        ),
-                    )
+                window_counts, usable_count, candidates = trajectory_candidates(
+                    run_frames, attempt, result, generation=context.generation, source=source, final_check=final_check,
                 )
-                if usable_frames:
-                    groups.append((source, usable_frames))
-                    unique_candidate_ids.update(
-                        f"{route.fingerprint}:{structure_id(frame)}"
-                        for frame in usable_frames
-                    )
-                source_metadata[source] = {
-                    **base_result,
-                    "structure_id": attempt.structure_id,
-                    "maturity_target": attempt.target_level,
-                    "needs_label": attempt.needs_label,
-                    "md_steps": attempt.steps,
-                    "completed": bool(result.completed),
-                    "failure_code": result.failure_code,
-                }
+                if candidates:
+                    output_frames.extend(candidates)
+                    source_count += 1
                 backend_details.add(
                     result.inference_backend or result.backend
                 )
@@ -1789,7 +1313,7 @@ class WorkflowIterationAdapter:
                         "dump_interval": int(np.median(intervals[intervals > 0])) if (intervals > 0).any() else None,
                         "timestep_ps": timing,
                         "completed": bool(result.completed),
-                        "usable_frames": len(usable_frames),
+                        "usable_frames": usable_count,
                         "window_counts": window_counts,
                         "trajectory_available": request.output_file.is_file(),
                         "last_step": result.last_step,
@@ -1806,9 +1330,9 @@ class WorkflowIterationAdapter:
                     "route_id": route.route_id,
                     "route_fingerprint": route.fingerprint,
                     "template_sha256": route.template_sha256,
-                    "structure_ids": ordered_structure_ids,
+                    "structure_ids": sorted(structure_by_id),
                     "pressure": pressure,
-                    "attempts": ladder.serialize(executed_attempts),
+                    "attempts": ladder.serialize(available_attempts),
                     "completed": {
                         item["scenario_attempt_id"]: bool(item["completed"])
                         for item in attempt_results
@@ -1821,200 +1345,32 @@ class WorkflowIterationAdapter:
                     "route_id": route.route_id,
                     "route_fingerprint": route.fingerprint,
                     "template_sha256": route.template_sha256,
-                    "structure_count": len(ordered_structure_ids),
+                    "structure_count": len(structure_by_id),
                     "available_attempts": len(available_attempts),
-                    "scheduled_attempts": len(executed_attempts),
+                    "scheduled_attempts": len(available_attempts),
                     "temperatures": list(ladder.temperature_path),
                     "pressure": pressure,
                 }
             )
 
-        if context.stage_sequence == ACTIVE_LEARNING_FINALIZATION_STAGES:
+        if final_check:
             return self._final_checks(context, attempt_results, route_plans, model_id)
 
-        candidates = [
-            (source, frame_index, frame)
-            for source, frames in groups
-            for frame_index, frame in enumerate(frames)
-        ]
-        if not candidates:
-            failed = sum(not item["completed"] for item in attempt_results)
-            if context.stage_input.get("allow_empty", False):
-                return StageOutcome(
-                    artifacts={
-                        "md_attempts": atomic_write_json(
-                            context.work_dir / "md-attempts.json",
-                            {
-                                "version": 2,
-                                "model_sha256": model_id,
-                                "routes": route_metrics,
-                                "attempts": attempt_results,
-                            },
-                        ),
-                        "scenario_plan": atomic_write_json(
-                            context.work_dir / "scenario-plan.json",
-                            {
-                                "version": 3,
-                                "model_id": model_id,
-                                "routes": route_plans,
-                            },
-                        ),
-                    },
-                    metrics={
-                        "candidate_count": 0,
-                        "scheduled_source_count": len(attempt_results),
-                        "trajectory_health": _md_health_summary(attempt_results),
-                        "completed_source_count": 0,
-                        "failed_source_count": failed,
-                        "routes": route_metrics,
-                    },
-                )
-            raise WorkflowIterationError(
-                "MD exploration produced no safe candidate frames "
-                f"across {len(attempt_results)} attempts ({failed} failed)"
-            )
-        output_frames = []
-        for source, frame_index, frame in candidates:
-            copied = frame.copy()
-            metadata = source_metadata[source]
-            copied.info.update(
-                generation=context.generation,
-                source_id=source,
-                temperature=metadata["temperature"],
-                pressure=metadata["pressure"],
-                frame_step=int(
-                    frame.info.get(
-                        "md_step",
-                        frame.info.get("lammps_step", frame_index),
-                    )
-                ),
-                scenario_structure_id=metadata["structure_id"],
-                structure_hash=metadata["structure_hash"],
-                md_steps=metadata["md_steps"],
-                md_seed=metadata["seed"],
-                md_completed=metadata["completed"],
-                route_id=metadata["route_id"],
-                route_fingerprint=metadata["route_fingerprint"],
-                template_sha256=metadata["template_sha256"],
-                sampling_model_sha256=model_id,
-            )
-            if metadata["failure_code"] is not None:
-                copied.info["md_failure_code"] = metadata["failure_code"]
-            if metadata["scenario_id"] is not None:
-                copied.info.update(
-                    scenario_id=metadata["scenario_id"],
-                    scenario_needs_label=metadata["needs_label"],
-                    scenario_attempt_id=metadata["scenario_attempt_id"],
-                    maturity_target=metadata["maturity_target"],
-                    scenario_replica=metadata["replica"],
-                )
-            output_frames.append(copied)
-        output = context.work_dir / "candidates.xyz"
-        pool_manifest_path = context.work_dir / "candidate-pool.json"
-        failed_md_runs = sum(
-            not bool(item["completed"]) for item in attempt_results
-        )
+        windows = Counter(frame.info.get("md_window", "stable_prefix") for frame in output_frames)
         try:
-            pool_manifest = write_candidate_pool(
-                output,
-                pool_manifest_path,
-                output_frames,
-                generation=context.generation,
-                model_path=context.artifacts["model"],
-                requested_md_runs=requested_md_runs,
-                available_md_runs=available_md_runs,
-                scheduled_md_runs=len(attempt_results),
-                failed_md_runs=failed_md_runs,
+            return publish_exploration(
+                context, frames=output_frames, attempts=attempt_results, model_id=model_id,
+                route_metrics=route_metrics, route_plans=route_plans, backend=backend,
+                requested_runs=len(attempt_results), allow_empty=bool(context.stage_input.get("allow_empty")),
+                extra_metrics={
+                    "inference_backends": sorted(backend_details), "source_count": source_count,
+                    "candidate_counts_by_window": {
+                        key: windows[key] for key in ("stable_prefix", "pre_failure", "recovered") if windows[key]
+                    },
+                },
             )
         except CandidatePoolError as error:
             raise WorkflowIterationError(str(error)) from error
-        artifacts = {
-            "candidates": output,
-            "candidate_pool_manifest": pool_manifest_path,
-            "md_attempts": atomic_write_json(
-                context.work_dir / "md-attempts.json",
-                {
-                    "version": 2,
-                    "model_sha256": model_id,
-                    "routes": route_metrics,
-                    "attempts": attempt_results,
-                },
-            ),
-        }
-        scenario_plan = atomic_write_json(
-            context.work_dir / "scenario-plan.json",
-            {
-                "version": 3,
-                "model_id": model_id,
-                "routes": route_plans,
-            },
-        )
-        artifacts["scenario_plan"] = scenario_plan
-        return StageOutcome(
-            artifacts=artifacts,
-            metrics={
-                "backend": backend,
-                "inference_backends": sorted(backend_details),
-                "candidate_count": len(output_frames),
-                "unique_candidate_count": len(unique_candidate_ids),
-                "regular_batch_minimum": regular_minimum,
-                "sampling_model_sha256": pool_manifest.model_sha256,
-                "route_fingerprints": dict(
-                    pool_manifest.route_fingerprints
-                ),
-                "source_count": len(groups),
-                "scheduled_source_count": len(attempt_results),
-                "trajectory_health": _md_health_summary(attempt_results),
-                "completed_source_count": sum(
-                    bool(item["completed"]) for item in attempt_results
-                ),
-                "failed_source_count": sum(
-                    not bool(item["completed"]) for item in attempt_results
-                ),
-                "routes": route_metrics,
-                "candidate_counts_by_window": {
-                    window: sum(
-                        frame.info.get("md_window", "stable_prefix") == window
-                        for frame in output_frames
-                    )
-                    for window in ("stable_prefix", "pre_failure", "recovered")
-                    if any(
-                        frame.info.get("md_window", "stable_prefix") == window
-                        for frame in output_frames
-                    )
-                },
-                "scenario_steps": sorted(
-                    {
-                        int(attempt["steps"])
-                        for route_plan in route_plans
-                        for attempt in route_plan["attempts"]
-                    }
-                ),
-                "scenario_temperatures": sorted(
-                    {
-                        float(attempt["temperature"])
-                        for route_plan in route_plans
-                        for attempt in route_plan["attempts"]
-                    }
-                ),
-                "scenario_temperatures_by_route": {
-                    str(route_plan["route_id"]): sorted(
-                        {
-                            float(attempt["temperature"])
-                            for attempt in route_plan["attempts"]
-                        }
-                    )
-                    for route_plan in route_plans
-                },
-                "scenario_targets": sorted(
-                    {
-                        str(attempt["target_level"])
-                        for route_plan in route_plans
-                        for attempt in route_plan["attempts"]
-                    }
-                ),
-            },
-        )
 
     def _final_checks(self, context, attempts, plans, model_id):
         steps = {a["attempt_id"]: a["steps"] for route in plans for a in route["attempts"]}
@@ -2122,30 +1478,6 @@ class WorkflowIterationAdapter:
                 raise WorkflowIterationError("incomplete final-model canary wave")
             return self._final_checks(context, attempts,
                                       [p for parts in route_plan_parts.values() for p in parts], model_id)
-        if not frames:
-            failed = sum(not bool(item.get("completed")) for item in attempts)
-            raise WorkflowIterationError(
-                "MD exploration produced no safe candidate frames "
-                f"across {len(attempts)} attempts ({failed} failed)"
-            )
-
-        output = context.work_dir / "candidates.xyz"
-        pool_manifest_path = context.work_dir / "candidate-pool.json"
-        failed_md_runs = sum(
-            not bool(item.get("completed")) for item in attempts
-        )
-        pool_manifest = write_candidate_pool(
-            output,
-            pool_manifest_path,
-            frames,
-            generation=context.generation,
-            model_path=context.artifacts["model"],
-            requested_md_runs=len(outcomes),
-            available_md_runs=len(outcomes),
-            scheduled_md_runs=len(attempts),
-            failed_md_runs=failed_md_runs,
-        )
-
         route_metrics: list[dict[str, Any]] = []
         for route_id, parts in sorted(route_metric_parts.items()):
             first = parts[0]
@@ -2187,579 +1519,91 @@ class WorkflowIterationAdapter:
                     },
                 }
             )
-        artifacts = {
-            "candidates": output,
-            "candidate_pool_manifest": pool_manifest_path,
-            "md_attempts": atomic_write_json(
-                context.work_dir / "md-attempts.json",
-                {
-                    "version": 2,
-                    "model_sha256": model_id,
-                    "routes": route_metrics,
-                    "attempts": attempts,
-                },
-            ),
-            "scenario_plan": atomic_write_json(
-                context.work_dir / "scenario-plan.json",
-                {
-                    "version": 3,
-                    "model_id": model_id,
-                    "routes": route_plans,
-                },
-            ),
-        }
-        return StageOutcome(
-            artifacts=artifacts,
-            metrics={
-                "backend": str(self.config.get("md", {}).get("backend", "lammps")),
-                "candidate_count": len(frames),
-                "unique_candidate_count": len(
-                    {
-                        (
-                            str(frame.info.get("route_fingerprint", "")),
-                            structure_id(frame),
-                        )
-                        for frame in frames
-                    }
-                ),
-                "regular_batch_minimum": regular_batch_minimum(
-                    context.plan.max_selected
-                ),
-                "sampling_model_sha256": pool_manifest.model_sha256,
-                "route_fingerprints": dict(
-                    pool_manifest.route_fingerprints
-                ),
-                "scheduled_source_count": len(attempts),
-                "trajectory_health": _md_health_summary(attempts),
-                "completed_source_count": sum(
-                    bool(item.get("completed")) for item in attempts
-                ),
-                "failed_source_count": failed_md_runs,
-                "routes": route_metrics,
-                "md_wave_task_count": len(outcomes),
-                "scenario_steps": sorted(
-                    {
-                        int(attempt["steps"])
-                        for route_plan in route_plans
-                        for attempt in route_plan["attempts"]
-                    }
-                ),
-                "scenario_temperatures": sorted(
-                    {
-                        float(attempt["temperature"])
-                        for route_plan in route_plans
-                        for attempt in route_plan["attempts"]
-                    }
-                ),
-                "scenario_temperatures_by_route": {
-                    str(route_plan["route_id"]): sorted(
-                        {
-                            float(attempt["temperature"])
-                            for attempt in route_plan["attempts"]
-                        }
-                    )
-                    for route_plan in route_plans
-                },
-                "scenario_targets": sorted(
-                    {
-                        str(attempt["target_level"])
-                        for route_plan in route_plans
-                        for attempt in route_plan["attempts"]
-                    }
-                ),
-            },
+        return publish_exploration(
+            context, frames=frames, attempts=attempts, model_id=model_id,
+            route_metrics=route_metrics, route_plans=route_plans,
+            backend=str(self.config.get("md", {}).get("backend", "lammps")),
+            requested_runs=len(outcomes), extra_metrics={"md_wave_task_count": len(outcomes)},
         )
 
     def _select(self, context: StageContext) -> StageOutcome:
+        """Prepare the reference population, rank novel structures and publish a label request."""
+        model = context.artifacts["model"]
         all_candidates = _read_frames(context.artifacts["candidates"])
         try:
-            pool_manifest = validate_candidate_pool(
-                all_candidates,
-                context.artifacts["candidate_pool_manifest"],
-                generation=context.generation,
-                model_path=context.artifacts["model"],
+            manifest = validate_candidate_pool(
+                all_candidates, context.artifacts["candidate_pool_manifest"],
+                generation=context.generation, model_path=model,
             )
         except CandidatePoolError as error:
             raise WorkflowIterationError(str(error)) from error
         attempts = []
         if "md_attempts" in context.artifacts:
-            attempts = json.loads(
-                context.artifacts["md_attempts"].read_text(encoding="utf-8")
-            )["attempts"]
-            failed_count = sum(
-                not bool(item["completed"]) for item in attempts
-            )
+            attempts = json.loads(context.artifacts["md_attempts"].read_text(encoding="utf-8"))["attempts"]
+            failed_count = sum(not attempt["completed"] for attempt in attempts)
         else:
-            failed_count = int(
-                any(not bool(frame.info.get("md_completed", True)) for frame in all_candidates)
-            )
-        candidates = list(all_candidates)
+            failed_count = int(any(not frame.info.get("md_completed", True) for frame in all_candidates))
+
         training = _read_frames(context.artifacts["training_input"])
-        descriptor_reduction = self.config["sampling"]["selection"].get(
-            "descriptor_reduction", GLOBAL_MEAN
-        )
-        training_elements = descriptor_elements(training)
         labeling = self.config.get("labeling", {})
-        dft_backend = labeling.get("backend") in {"vasp", "abacus"}
-        protocol = dft_protocol_id(labeling, self.base_dir) if dft_backend else None
-        compatible = [i for i, frame in enumerate(training)
-                      if not dft_backend or compatible_dft_reference(frame, labeling["backend"], protocol)]
-        known_ids = known_labeled_structure_ids(training[i] for i in compatible)
-        all_ids = [structure_id(f) for f in all_candidates]
-        candidates = [f for key, f in zip(all_ids, all_candidates) if key not in known_ids]
-
-        upfront = context.stage_input.get("select_extra_upfront", True)
-        extra_budget = context.plan.max_extra_selected if dft_backend and upfront else 0
-        element_quotas = self.config["sampling"]["selection"].get("element_count_quotas")
-
-        def pool_counts(frames):
-            budgets = regular_pool_budgets(element_quotas, context.plan.max_selected)
-            if not budgets:
-                return {}
-            pools = {k: {"regular_quota": q, "regular_selected": 0, "extra_selected": 0}
-                     for k, q in budgets.items()}
-            for i, frame in enumerate(frames):
-                key = str(len(element_set(frame)))
-                pool = pools[key if key in pools else "other"]
-                pool["regular_selected" if i < context.plan.max_selected else "extra_selected"] += 1
-            for pool in pools.values():
-                delta = pool["regular_selected"] - pool["regular_quota"]
-                pool["released"] = max(0, -delta)
-                pool["received"] = max(0, delta)
-            return {"element_count_pools": pools}
-
-        def coverage_artifacts(basis, references, threshold, elements):
-            if not dft_backend:
-                return {}
-            if basis is not None:
-                missing = {k: f for k, f in zip(all_ids, all_candidates) if k not in basis}
-                if missing:
-                    extra = _structure_descriptors(self.runtime, context.artifacts["model"], list(missing.values()),
-                                                   reduction=descriptor_reduction, elements=elements)
-                    basis.update(zip(missing, extra, strict=True))
-            seeds = {(route.fingerprint, structure_id(f)): f for route in self.routes
-                     for p in route.structure_paths for f in _read_frames(p)}
-            cache = build_coverage(context.work_dir / "trajectory-coverage.npz", all_candidates, all_ids, basis,
-                                   training, references, seeds, model=pool_manifest.model_sha256,
-                                   threshold=threshold, backend=labeling["backend"], protocol=protocol,
-                                   offsets=extxyz_offsets(context.artifacts["candidates"])
-                                   if context.plan.max_extra_selected and not upfront else ())
-            return {"coverage_features": cache}
-
-        def trajectory_gaps(coverage):
-            state = TrajectoryCoverage(coverage["coverage_features"], model=pool_manifest.model_sha256)
-            missing = {aid for aid, rows in state.attempts.items() if not state.summary(rows)["covered"]}
-            identified = set(state.attempts)
-            for attempt in attempts:
-                aid = attempt.get("scenario_attempt_id")
-                if aid:
-                    identified.add(aid)
-                    rows = state.attempts.get(aid, ())
-                    if not len(rows) or attempt.get("usable_frames", len(rows)) != len(rows):
-                        missing.add(aid)
-            all_identified = len(identified) == pool_manifest.scheduled_md_runs and all(state.attempt)
-            return missing, all_identified
-
-        def empty_selection(coverage, remaining, completion_threshold, gaps=None):
-            if not dft_backend:
-                return {"batch_kind": "coverage_complete" if remaining <= completion_threshold else "no_novel_candidates"}
-            missing, all_identified = trajectory_gaps(coverage) if gaps is None else gaps
-            complete = all_identified and not missing
-            if not all_identified:
-                reason = "No novel candidates. Trajectory identities are incomplete; DFT coverage could not be verified."
-            elif missing:
-                reason = (
-                    "No candidate exceeded the selection threshold. "
-                    f"Trajectories with insufficient compatible DFT label coverage: {len(missing)}."
-                )
-            else:
-                reason = "No novel candidates. All sampled trajectories have compatible DFT label coverage."
-            return {
-                "batch_kind": "coverage_complete" if complete else "no_novel_candidates",
-                "uncovered_trajectory_count": len(missing) if all_identified else None,
-                "selection_reason": reason,
-            }
-
-        if not candidates:
-            coverage = coverage_artifacts(None, None, 0., training_elements)
-            batch = empty_selection(coverage, 0., 0.)
-            selected_path = context.work_dir / "selected-input.xyz"
-            selected_path.touch()
-            result_path = atomic_write_json(
-                context.work_dir / "selection-result.json",
-                {
-                    "selected_indices": [],
-                    **pool_counts([]),
-                    **({"base_count": 0, "extra_count": 0} if extra_budget else {}),
-                    "selected_ids": [],
-                    "selected_novelty": [],
-                    "counts_by_stratum": {},
-                    "remaining_novelty_by_stratum": {},
-                    "remaining_novelty_by_condition": {},
-                    "dft_protocol_sha256": protocol,
-                    "remaining_novelty": 0.0,
-                    "groups": [],
-                    "generation": context.generation,
-                    "sampling_model_sha256": pool_manifest.model_sha256,
-                    "route_fingerprints": dict(
-                        pool_manifest.route_fingerprints
-                    ),
-                    "batch_ready": False,
-                    **batch,
-                    "regular_minimum": regular_batch_minimum(
-                        context.plan.max_selected
-                    ),
-                    "novelty_mode": "auto"
-                    if self.config["sampling"]["selection"].get(
-                        "novelty", "auto"
-                    )
-                    == "auto"
-                    else "explicit",
-                    "descriptor_reduction": descriptor_reduction,
-                    "descriptor_elements": list(training_elements),
-                    "resolved_selection_novelty_threshold": 0.0,
-                    "resolved_completion_coverage_threshold": 0.0,
-                },
-            )
-            pca = build_selection_pca_report(
-                context.work_dir,
-                descriptors=np.empty((0, 0)),
-                selected_indices=[],
-                candidate_ids=[],
-                source={
-                    "generation": context.generation,
-                    "model_sha256": pool_manifest.model_sha256,
-                },
-            )
-            return StageOutcome(
-                artifacts={
-                    **coverage,
-                    "selection_pca_report": pca.report,
-                    "selected_input": selected_path,
-                    "selection_result": result_path,
-                },
-                metrics={
-                    "candidate_count_before_deduplication": len(all_candidates),
-                    "candidate_count_after_deduplication": 0,
-                    "duplicate_candidate_count": 0,
-                    "selected_count": 0,
-                    "remaining_novelty": 0.0,
-                    **({"base_count": 0, "extra_count": 0} if extra_budget else {}),
-                    "configured_max_selected": context.plan.max_selected,
-                    "regular_batch_minimum": regular_batch_minimum(
-                        context.plan.max_selected
-                    ),
-                    "batch_ready": False,
-                    **batch,
-                    "sampling_model_sha256": pool_manifest.model_sha256,
-                    "route_fingerprints": dict(pool_manifest.route_fingerprints),
-                    "failed_md_attempt_count": failed_count,
-                    "selection_novelty_threshold": 0.0,
-                    "completion_coverage_threshold": 0.0,
-                    "descriptor_reduction": descriptor_reduction,
-                    "descriptor_elements": list(training_elements),
-                    "novel_selected_count": 0,
-                    "counts_by_stratum": {},
-                    "fps_groups": [],
-                },
-            )
-        def preference(frame: Atoms) -> tuple[str, ...]:
-            return (
-                "0" if frame.info.get("md_window") == "pre_failure" else "1",
-                str(frame.info.get("route_fingerprint", "")),
-                str(frame.info.get("route_id", "")),
-                str(frame.info.get("temperature", "")),
-                str(frame.info.get("pressure", "")),
-                str(frame.info.get("source_id", "")),
-                str(frame.info.get("scenario_attempt_id", "")),
-            )
-
-        unique_candidates: dict[str, Atoms] = {}
-        for identifier, frame in zip(all_ids, all_candidates):
-            if identifier in known_ids:
-                continue
-            route_fingerprint = str(frame.info.get("route_fingerprint", ""))
-            if not route_fingerprint:
-                raise WorkflowIterationError(
-                    "candidate is missing its sampling route fingerprint"
-                )
-            current = unique_candidates.get(identifier)
-            if current is None or preference(frame) < preference(current):
-                # Labels depend on the physical input state, not on which
-                # sampling route happened to encounter it.  Keep one stable
-                # provenance representative so the label stage never receives
-                # duplicate structures.
-                unique_candidates[identifier] = frame
-        duplicate_candidate_count = len(candidates) - len(unique_candidates)
-        candidates = list(unique_candidates.values())
-        candidate_ids = [
-            f"{frame.info['route_fingerprint']}:{identifier}"
-            for identifier, frame in unique_candidates.items()
+        backend = labeling.get("backend")
+        dft = backend in {"vasp", "abacus"}
+        protocol = dft_protocol_id(labeling, self.base_dir) if dft else None
+        compatible = [
+            i for i, frame in enumerate(training)
+            if not dft or compatible_dft_reference(frame, backend, protocol)
         ]
-        strata = []
-        for frame in candidates:
-            base = (
-                f"R={frame.info['route_id']}|"
-                f"T={float(frame.info['temperature']):g}|"
-                f"P={float(frame.info['pressure']):g}"
+        known_ids = known_labeled_structure_ids(training[i] for i in compatible)
+        all_ids = [structure_id(frame) for frame in all_candidates]
+        candidates = prepare_candidates(all_candidates, all_ids, known_ids)
+        options = self.config["sampling"]["selection"]
+        reduction = options.get("descriptor_reduction", GLOBAL_MEAN)
+
+        def describe(frames, elements):
+            return _structure_descriptors(self.runtime, model, frames, reduction=reduction, elements=elements)
+
+        metric = resolve_metric(
+            candidates.frames, training, compatible, plan=context.plan, reduction=reduction,
+            adaptive=options.get("novelty", "auto") == "auto", describe=describe,
+        )
+        upfront = context.stage_input.get("select_extra_upfront", True)
+        extra_budget = context.plan.max_extra_selected if dft and upfront else 0
+        element_quotas = options.get("element_count_quotas")
+        coverage = {}
+        if dft:
+            basis = None
+            if candidates.frames:
+                basis = dict(zip(candidates.structure_ids, metric.candidates, strict=True))
+                # Exact matches are excluded from FPS but retained for every coverage occurrence.
+                missing = {key: frame for key, frame in zip(all_ids, all_candidates) if key not in basis}
+                if missing:
+                    rows = describe(list(missing.values()), metric.elements)
+                    basis.update(zip(missing, rows, strict=True))
+            seeds = {
+                (route.fingerprint, structure_id(frame)): frame
+                for route in self.routes for path in route.structure_paths for frame in _read_frames(path)
+            }
+            coverage["coverage_features"] = build_coverage(
+                context.work_dir / "trajectory-coverage.npz", all_candidates, all_ids, basis,
+                training, metric.references, seeds, model=manifest.model_sha256,
+                threshold=metric.completion_threshold, backend=backend, protocol=protocol,
+                offsets=extxyz_offsets(context.artifacts["candidates"])
+                if context.plan.max_extra_selected and not upfront else (),
             )
-            if "md_window" in frame.info:
-                base = f"W={frame.info['md_window']}|{base}"
-            strata.append(base)
-        elements = descriptor_elements([*candidates, *training])
-        candidate_descriptors = _structure_descriptors(
-            self.runtime,
-            context.artifacts["model"],
-            candidates,
-            reduction=descriptor_reduction,
-            elements=elements,
+        gaps = trajectory_gaps(coverage["coverage_features"], manifest, attempts) if extra_budget else None
+        result = rank_candidates(
+            candidates, metric, training, budget=context.plan.max_selected,
+            element_quotas=element_quotas, extra_budget=extra_budget, missing=gaps[0] if gaps else set(),
         )
-        reference_descriptors = _structure_descriptors(
-            self.runtime,
-            context.artifacts["model"],
-            training,
-            reduction=descriptor_reduction,
-            elements=elements,
-        )
-        novelty = self.config["sampling"]["selection"].get(
-            "novelty", "auto"
-        )
-        adaptive = novelty == "auto"
-        selection_threshold = (
-            adaptive_novelty_threshold(
-                candidates,
-                candidate_descriptors,
-                training,
-                reference_descriptors,
-            )
-            if adaptive
-            else context.plan.selection_novelty_threshold
-        )
-        completion_threshold = (
-            selection_threshold
-            if adaptive
-            else context.plan.completion_coverage_threshold
-        )
-        if dft_backend and adaptive and len(compatible) != len(training):
-            completion_threshold = adaptive_novelty_threshold(
-                candidates, candidate_descriptors, [training[i] for i in compatible],
-                reference_descriptors[np.asarray(compatible, dtype=int)],
-            )
-        coverage = coverage_artifacts(
-            dict(zip(unique_candidates, candidate_descriptors, strict=True)),
-            reference_descriptors, completion_threshold, elements,
-        ) if dft_backend else {}
-        extra_evidence = []
-        gaps = trajectory_gaps(coverage) if extra_budget else None
-        if gaps is not None:
-            missing, _ = gaps
-            for frame, stratum in zip(candidates, strata, strict=True):
-                attempt = str(frame.info.get("scenario_attempt_id", ""))
-                extra_evidence.append((_condition_stratum(stratum), attempt if attempt in missing else ""))
-        result = hierarchical_farthest_point_sampling(
-            candidates,
-            candidate_descriptors,
-            candidate_ids,
-            strata,
-            budget=context.plan.max_selected,
-            element_count_quotas=element_quotas,
-            extra_budget=extra_budget,
-            extra_evidence=extra_evidence,
-            min_novelty=selection_threshold,
-            reference_structures=training,
-            reference_descriptors=reference_descriptors,
-            evidence_groups=[
-                str(frame.info["scenario_attempt_id"]) if frame.info.get("scenario_needs_label") else ""
-                for frame in candidates
-            ],
-        )
-        selected = [candidates[index] for index in result.selected_indices]
-        base_count = min(context.plan.max_selected, len(selected))
-        counts = {"base_count": base_count, "extra_count": len(selected) - base_count} if extra_budget else {}
-        selected_path = context.work_dir / "selected-input.xyz"
-        if selected:
-            write_extxyz(selected_path, selected)
-        else:
-            selected_path.touch()
-        regular_minimum = regular_batch_minimum(context.plan.max_selected)
-        emergency_minimum = min(8, context.plan.max_selected)
-        emergency = failed_count > 0
-        if not selected:
-            batch = empty_selection(coverage, result.remaining_novelty, completion_threshold, gaps)
-        elif len(selected) >= regular_minimum:
-            batch = {"batch_kind": "regular"}
-        elif emergency and len(selected) >= emergency_minimum:
-            batch = {"batch_kind": "emergency"}
-        else:
-            batch = {"batch_kind": "novelty_flush"}
-        remaining_by_condition: dict[str, float] = {}
-        for stratum, value in result.remaining_novelty_by_stratum.items():
-            condition = _condition_stratum(stratum)
-            remaining_by_condition[condition] = max(
-                remaining_by_condition.get(condition, 0.0),
-                float(value),
-            )
-        result_path = atomic_write_json(
-            context.work_dir / "selection-result.json",
-            {
-                "selected_indices": list(result.selected_indices),
-                **pool_counts(selected),
-                **counts,
-                "dft_protocol_sha256": protocol,
-                "selected_pre_failure_counts": {
-                    key: len(batch) for key, batch in grouped_frames(
-                        [f for f in selected if f.info.get("md_window") == "pre_failure"],
-                        "scenario_attempt_id").items()
-                },
-                "novel_pre_failure_attempts": sorted({
-                    str(f.info["scenario_attempt_id"]) for f, distance in zip(selected, result.selected_novelty)
-                    if f.info.get("md_window") == "pre_failure" and f.info.get("scenario_attempt_id")
-                    and distance > max(selection_threshold, completion_threshold)
-                }),
-                "selected_attempt_ids": sorted({
-                    str(frame.info["scenario_attempt_id"])
-                    for frame in selected if frame.info.get("scenario_attempt_id")
-                }),
-                "selected_ids": list(result.selected_ids),
-                "selected_novelty": list(result.selected_novelty),
-                "counts_by_stratum": dict(result.counts_by_stratum),
-                "remaining_novelty_by_stratum": dict(
-                    result.remaining_novelty_by_stratum
-                ),
-                "remaining_novelty_by_condition": dict(
-                    sorted(remaining_by_condition.items())
-                ),
-                "remaining_novelty": result.remaining_novelty,
-                "groups": [
-                    {
-                        **asdict(report),
-                        "element_set": list(report.element_set),
-                    }
-                    for _, report in sorted(result.groups.items())
-                ],
-                "generation": context.generation,
-                "sampling_model_sha256": pool_manifest.model_sha256,
-                "route_fingerprints": dict(
-                    pool_manifest.route_fingerprints
-                ),
-                "batch_ready": bool(selected),
-                **batch,
-                "regular_minimum": regular_minimum,
-                "novelty_mode": "auto" if adaptive else "explicit",
-                "descriptor_reduction": descriptor_reduction,
-                "descriptor_elements": list(elements),
-                "resolved_selection_novelty_threshold": (
-                    selection_threshold
-                ),
-                "resolved_completion_coverage_threshold": (
-                    completion_threshold
-                ),
-            },
-        )
-        pca = build_selection_pca_report(
-            context.work_dir,
-            descriptors=candidate_descriptors,
-            selected_indices=result.selected_indices,
-            candidate_ids=candidate_ids,
-            source={
-                "generation": context.generation,
-                "model_sha256": pool_manifest.model_sha256,
-                "descriptor_reduction": descriptor_reduction,
-                "descriptor_elements": list(elements),
-                "candidate_count_before_filtering": len(all_candidates),
-            },
-        )
-        artifacts = {
-            **coverage,
-            "selected_input": selected_path,
-            "selection_result": result_path,
-            "selection_pca_report": pca.report,
-        }
-        if pca.chart is not None:
-            artifacts["selection_pca"] = pca.chart
-        return StageOutcome(
-            artifacts=artifacts,
-            metrics={
-                "candidate_count_before_deduplication": len(all_candidates),
-                "candidate_count_after_deduplication": len(candidates),
-                "duplicate_candidate_count": duplicate_candidate_count,
-                "selected_count": len(selected),
-                **counts,
-                "remaining_novelty": result.remaining_novelty,
-                "configured_max_selected": context.plan.max_selected,
-                "regular_batch_minimum": regular_minimum,
-                "batch_ready": bool(selected),
-                **batch,
-                "sampling_model_sha256": pool_manifest.model_sha256,
-                "route_fingerprints": dict(pool_manifest.route_fingerprints),
-                "failed_md_attempt_count": failed_count,
-                "selection_novelty_threshold": selection_threshold,
-                "completion_coverage_threshold": completion_threshold,
-                "novelty_mode": "auto" if adaptive else "explicit",
-                "descriptor_reduction": descriptor_reduction,
-                "descriptor_elements": list(elements),
-                "novel_selected_count": sum(
-                    value > selection_threshold for value in result.selected_novelty
-                ),
-                "counts_by_stratum": dict(result.counts_by_stratum),
-                "remaining_novelty_by_condition": dict(
-                    sorted(remaining_by_condition.items())
-                ),
-                "fps_groups": [
-                    {
-                        "element_set": list(report.element_set),
-                        "candidate_count": report.candidate_count,
-                        "reference_count": report.reference_count,
-                        "initial_quota": report.initial_quota,
-                        "selected_count": report.selected_count,
-                        "remaining_novelty": report.remaining_novelty,
-                        "remaining_novelty_by_stratum": dict(
-                            report.remaining_novelty_by_stratum
-                        ),
-                    }
-                    for _, report in sorted(result.groups.items())
-                ],
-            },
+        if dft and not result.selected_indices and gaps is None:
+            gaps = trajectory_gaps(coverage["coverage_features"], manifest, attempts)
+        return publish_selection(
+            context, manifest, candidates, metric, result, element_quotas=element_quotas,
+            extra_budget=extra_budget, failed_count=failed_count, coverage=coverage,
+            gaps=gaps, protocol=protocol,
         )
 
-    @staticmethod
-    def dft_receipt(artifacts, *, backend, protocol=None):
-        receipt = json.loads(artifacts["label_provenance"].read_text())
-        path = artifacts["labeled"]
-        if receipt.get("origin") == "no_novel_structures" and not path.stat().st_size:
-            return {}
-        if (
-            receipt.get("origin") != "dft"
-            or receipt.get("backend") != backend
-            or (protocol and receipt.get("dft_protocol_sha256", protocol) != protocol)
-            or file_sha256(path) != receipt.get("labels_sha256")
-        ):
-            raise WorkflowIterationError(
-                "DFT coverage receipt does not match successful labels"
-            )
-        frames = _read_frames(path)
-        validate_labeled_frames(frames)
-        if any(
-            not compatible_dft_reference(
-                f,
-                backend,
-                protocol or receipt.get("dft_protocol_sha256"),
-                receipt=receipt,
-            )
-            for f in frames
-        ):
-            raise WorkflowIterationError(
-                "DFT label failed protocol or magnetic convergence checks"
-            )
-        ids = labeled_input_structure_ids(frames)
-        if len(set(ids)) != len(ids) or ids != receipt.get("input_structure_ids"):
-            raise WorkflowIterationError(
-                "DFT coverage input IDs disagree with the label receipt"
-            )
-        return {
-            key: str(f.info.get("scenario_attempt_id", ""))
-            for key, f in zip(ids, frames)
-        }
+    dft_receipt = staticmethod(dft_receipt)
 
     @classmethod
     def _credited_coverage(cls, context, outcomes):
@@ -2784,209 +1628,12 @@ class WorkflowIterationAdapter:
         return None
 
     def _label(self, context: StageContext) -> StageOutcome:
-        if (
-            not context.plan.max_extra_selected
-            or "coverage_features" not in context.artifacts
-        ):
-            return self._label_batch(context)
-        # Portable DFT array workers receive only their immutable input slice.
-        requested = _read_frames(context.artifacts["selected_input"], allow_empty=True)
-        selection = json.loads(context.artifacts["selection_result"].read_text())
-        base_count = selection.get("base_count", len(requested))
-        outcomes, successes, failures = [], [], []
-        options = self.config["labeling"]
-        size = options.get("structures_per_job", DEFAULT_STRUCTURES_PER_LABEL_JOB)
-        protocol = dft_protocol_id(options, self.base_dir)
-        for offset in range(0, len(requested), size):
-            indices = list(range(offset, min(offset + size, len(requested))))
-            frames = [requested[i] for i in indices]
-            ids = [structure_id(f) for f in frames]
-            key = canonical_sha256([protocol, ids])
-            directory = context.work_dir / f"batch-{offset:06d}-{key[:12]}"
-            directory.mkdir(exist_ok=True)
-            artifacts = {
-                "labeled": directory / "selected-labels.xyz",
-                "label_provenance": directory / "label-provenance.json",
-            }
-            try:
-                if artifacts["label_provenance"].exists():
-                    if (
-                        list(
-                            self.dft_receipt(
-                                artifacts,
-                                backend=options["backend"],
-                                protocol=protocol,
-                            )
-                        )
-                        != ids
-                    ):
-                        raise WorkflowIterationError(
-                            "previous label batch has different requested inputs"
-                        )
-                    outcome = StageOutcome(
-                        artifacts, {"backend": options["backend"]}
-                    )
-                else:
-                    source = directory / "selected-input.xyz"
-                    write_extxyz(source, frames)
-                    batch = replace(
-                        context,
-                        stage_dir=directory,
-                        artifacts={**context.artifacts, "selected_input": source},
-                    )
-                    outcome = self._label_batch(batch)
-                    self.dft_receipt(
-                        outcome.artifacts,
-                        backend=options["backend"],
-                        protocol=protocol,
-                    )
-            except (RuntimeError, ScientificDataError) as error:
-                failures.append({"frame_indices": indices, "detail": str(error)})
-                continue
-            outcomes.append(outcome)
-            successes.extend(indices)
-        if not requested:
-            return self._label_batch(context)
-        if not outcomes:
-            atomic_write_json(
-                context.work_dir / "label-failures.json", {"failures": failures}
-            )
-            raise WorkflowIterationError("all DFT label requests failed")
-        return self.merge_label_outcomes(
-            context,
-            outcomes,
-            base_count=base_count,
-            successful_frame_indices=successes,
-            failures=failures,
-        )
-
-    def _label_batch(self, context: StageContext) -> StageOutcome:
-        options = self.config.get("labeling", {})
-        backend = str(options.get("backend", "toy"))
-        kpoint_mode = str(options.get("kpoint_mode", "auto"))
-        selected = _read_frames(
-            context.artifacts["selected_input"], allow_empty=True
-        )
-        if not selected:
-            output = context.work_dir / "selected-labels.xyz"
-            output.touch()
-            provenance_path = atomic_write_json(
-                context.work_dir / "label-provenance.json",
-                {
-                    "backend": backend,
-                    "origin": "no_novel_structures",
-                    "input_structure_ids": [],
-                    "labeled_count": 0,
-                    "labels_sha256": file_sha256(output),
-                },
-            )
-            return StageOutcome(
-                artifacts={
-                    "labeled": output,
-                    "label_provenance": provenance_path,
-                },
-                metrics={
-                    "backend": backend,
-                    "origin": "no_novel_structures",
-                    "labeled_count": 0,
-                    "skipped": True,
-                },
-            )
-        frame_indices = context.stage_input.get("frame_indices", ())
-        flat_single_case = (
-            context.flat_output
-            and isinstance(frame_indices, Sequence)
-            and not isinstance(frame_indices, str)
-            and len(frame_indices) == 1
-        )
-        output = context.work_dir / "selected-labels.xyz"
-        result = self.runtime.label(
-            LabelRequest(
-                source=context.artifacts["selected_input"],
-                output_file=output,
-                work_dir=(
-                    context.work_dir
-                    if flat_single_case
-                    else context.work_dir / "calculation"
-                ),
-                settings={
-                    "input_file": self._optional_path(
-                        options.get("input_path")
-                    ),
-                    "resource_dir": self._optional_path(
-                        options.get("resource_path")
-                    ),
-                    "resource_manifest": self._optional_path(
-                        options.get("potcar_manifest_path")
-                        or options.get("resource_manifest_path")
-                    ),
-                    "n_cpu": int(
-                        os.environ.get("SLURM_CPUS_PER_TASK", "1")
-                    ),
-                    "use_gamma": bool(
-                        options.get("gamma_centered", False)
-                    ),
-                    "kpoint_mode": kpoint_mode,
-                    "kspacing": (
-                        float(options["kspacing"])
-                        if kpoint_mode == "kspacing"
-                        else None
-                    ),
-                    "ka": self._labeling_kpoints(options),
-                    "constrained_elements": options.get("constrained_elements"),
-                    "hubbard": options.get("hubbard"),
-                    "model_file": self._optional_path(
-                        options.get("model_path")
-                    ),
-                    "model_name": options.get("model_name"),
-                    "runner": options.get("runner"),
-                    "device": options.get("device", "cuda"),
-                    "precision": options.get("precision", "float32"),
-                    "profile": (
-                        "spin"
-                        if self.config.get("md", {}).get("spin", False)
-                        else "ordinary"
-                    ),
-                    "flat_single_case": flat_single_case,
-                    **({"dft_protocol_sha256": dft_protocol_id(options, self.base_dir)}
-                       if backend in {"vasp", "abacus"} else {}),
-                },
-            ),
-            backend,
-        )
-        expected_ids = [structure_id(frame) for frame in selected]
-        try:
-            validate_labeled_frames(result.frames)
-            actual_ids = labeled_input_structure_ids(result.frames)
-        except ScientificDataError as error:
-            raise WorkflowIterationError(
-                f"labeling backend produced invalid scientific labels: {error}"
-            ) from error
-        if actual_ids != expected_ids:
-            raise WorkflowIterationError(
-                "labeling backend changed or reordered selected structures"
-            )
-        provenance_path = context.work_dir / "label-provenance.json"
-        atomic_write_json(
-            provenance_path,
-            {
-                **dict(result.provenance),
-                "input_structure_ids": expected_ids,
-                "labeled_count": len(result.frames),
-                "labels_sha256": file_sha256(result.output_file),
-            },
-        )
-        return StageOutcome(
-            artifacts={
-                "labeled": result.output_file,
-                "label_provenance": provenance_path,
-            },
-            metrics={
-                "backend": result.backend,
-                "origin": result.provenance.get("origin"),
-                "labeled_count": len(result.frames),
-            },
-        )
+        return LabelStage(
+            self.config.get("labeling", {}),
+            self.base_dir,
+            self.config.get("md", {}).get("spin", False),
+            self.runtime.label,
+        ).run(context)
 
     def merge_label_outcomes(
         self,
@@ -2997,301 +1644,40 @@ class WorkflowIterationAdapter:
         successful_frame_indices: Sequence[int] | None = None,
         failures: Sequence[Mapping[str, Any]] = (),
     ) -> StageOutcome:
-        """Merge independently labeled batches in their original frame order."""
-
-        if not outcomes:
-            raise WorkflowIterationError("label stage produced no batch results")
-        requested = _read_frames(context.artifacts["selected_input"])
-        if successful_frame_indices is None:
-            successful_frame_indices = tuple(range(len(requested)))
-        indices = [int(index) for index in successful_frame_indices]
-        if (
-            indices != sorted(set(indices))
-            or any(index < 0 or index >= len(requested) for index in indices)
-        ):
-            raise WorkflowIterationError(
-                "successful label frame indices must be unique, ordered, and in range"
-            )
-        expected = [requested[index] for index in indices]
-        frames: list[Atoms] = []
-        backends = set()
-        provenances = []
-        for outcome in outcomes:
-            path = outcome.artifacts.get("labeled")
-            if path is None:
-                raise WorkflowIterationError(
-                    "label batch result is missing the labeled artifact"
-                )
-            frames.extend(_read_frames(path))
-            backend = outcome.metrics.get("backend")
-            if backend:
-                backends.add(str(backend))
-            provenance_path = outcome.artifacts.get("label_provenance")
-            if provenance_path is None:
-                raise WorkflowIterationError(
-                    "label batch result is missing label provenance"
-                )
-            provenances.append(
-                json.loads(provenance_path.read_text(encoding="utf-8"))
-            )
-        if len(frames) != len(expected):
-            raise WorkflowIterationError(
-                f"label batches returned {len(frames)} structures for "
-                f"{len(expected)} selected structures"
-            )
-        expected_ids = [structure_id(frame) for frame in expected]
-        try:
-            validate_labeled_frames(frames)
-            actual_ids = labeled_input_structure_ids(frames)
-        except ScientificDataError as error:
-            raise WorkflowIterationError(
-                f"label batch result violates the scientific data contract: {error}"
-            ) from error
-        if actual_ids != expected_ids:
-            raise WorkflowIterationError(
-                "label batch results do not match the selected structure order"
-            )
-        if len(backends) > 1:
-            raise WorkflowIterationError(
-                "label batches reported inconsistent labeling backends"
-            )
-        output = context.work_dir / "selected-labels.xyz"
-        write_spin_extxyz(output, frames)
-        backend = next(
-            iter(backends),
-            str(self.config.get("labeling", {}).get("backend", "toy")),
-        )
-        provenance_keys = {
-            (
-                value.get("backend"),
-                value.get("origin"),
-                value.get("engine"),
-                value.get("model_sha256"),
-                value.get("dft_protocol_sha256"),
-            )
-            for value in provenances
-        }
-        if len(provenance_keys) != 1:
-            raise WorkflowIterationError(
-                "label batches reported inconsistent provenance"
-            )
-        combined_provenance = {
-            **{
-                key: value
-                for key, value in provenances[0].items()
-                if key
-                not in {
-                    "input_structure_ids",
-                    "labeled_count",
-                    "labels_sha256",
-                }
-            },
-            "input_structure_ids": actual_ids,
-            "labeled_count": len(frames),
-            "labels_sha256": file_sha256(output),
-        }
-        provenance_output = context.work_dir / "label-provenance.json"
-        atomic_write_json(provenance_output, combined_provenance)
-        artifacts = {
-            "labeled": output,
-            "label_provenance": provenance_output,
-        }
-        if base_count is not None:
-            artifacts["label_requests"] = atomic_write_json(context.work_dir / "label-requests.json", {
-                "base_count": base_count, "extra_count": len(requested) - base_count,
-                "input_ids": [structure_id(f) for f in requested],
-                "attempt_ids": [str(f.info.get("scenario_attempt_id", "")) for f in requested],
-            })
-        failed_frame_indices = sorted(
-            {
-                int(index)
-                for failure in failures
-                for index in failure.get("frame_indices", ())
-            }
-        )
-        if failures:
-            failure_output = context.work_dir / "label-failures.json"
-            atomic_write_json(
-                failure_output,
-                {
-                    "version": 1,
-                    "requested_count": len(requested),
-                    "labeled_count": len(frames),
-                    "failures": list(failures),
-                },
-            )
-            artifacts["label_failures"] = failure_output
-        return StageOutcome(
-            artifacts=artifacts,
-            metrics={
-                "backend": backend,
-                "requested_count": len(requested),
-                "labeled_count": len(frames),
-                "batch_count": len(outcomes),
-                **({"regular_requested": base_count, "extra_requested": len(requested) - base_count}
-                   if base_count is not None else {}),
-                "failed_batch_count": len(failures),
-                "failed_frame_count": len(failed_frame_indices),
-                "failed_frame_indices": failed_frame_indices,
-                "partial": bool(failures),
-            },
+        return merge_label_batches(
+            context,
+            outcomes,
+            default_backend=str(self.config.get("labeling", {}).get("backend", "toy")),
+            base_count=base_count,
+            successful_frame_indices=successful_frame_indices,
+            failures=failures,
         )
 
     def _diagnose(self, context: StageContext) -> StageOutcome:
-        options = self.config.get("evaluation", {})
-        convergence_policy = self.config.get("workflow", {}).get(
-            "convergence", {}
-        )
-        thresholds = dict(
-            convergence_policy.get("acquisition_max_rmse", {})
-        )
-        quality_gate_configured = bool(thresholds)
         frames = _read_frames(context.artifacts["labeled"], allow_empty=True)
-        if not frames:
-            signals = {
-                "diagnostic_only": True,
-                "quality_gate_configured": quality_gate_configured,
-                "diagnostic_accepted": None,
-                "attempt_accepted": {},
-                "attempt_metrics": {},
-                "evaluated_count": 0,
-                "spin_frame_count": 0,
-                "skipped": True,
-                "reason": "no novel structures required labeling",
-            }
-            output = atomic_write_json(
-                context.work_dir / "acquisition-signals.json", signals
+        policy = self.config.get("workflow", {}).get("convergence", {})
+        backend = str(self.config.get("evaluation", {}).get("inference_backend", "auto"))
+
+        def predict(batch: Sequence[Atoms]) -> PredictionEvaluation:
+            return self.runtime.predict(context.artifacts["model"], batch, backend)
+
+        signals, comparisons, failure_frames = assess_acquisition(
+            frames, predict=predict, policy=policy
+        )
+        output = atomic_write_json(context.work_dir / "acquisition-signals.json", signals)
+        source = {"dataset_role": "acquisition", "evaluated_count": len(frames)}
+        if frames:
+            source.update(
+                generation=context.generation,
+                model_sha256=file_sha256(context.artifacts["model"]),
+                labels_sha256=file_sha256(context.artifacts["labeled"]),
             )
-            parity = build_parity_report(
-                context.work_dir,
-                series={},
-                stem="acquisition-parity",
-                title="New labels · before training",
-                source={"dataset_role": "acquisition", "evaluated_count": 0},
-            )
-            return StageOutcome(
-                artifacts={
-                    "acquisition_signals": output,
-                    "acquisition_parity_report": parity.report,
-                },
-                metrics=signals,
-            )
-        _, spin_count = validate_spin_dataset(frames, require_mforce=True)
-        evaluation = self.runtime.predict(
-            context.artifacts["model"],
-            frames,
-            str(options.get("inference_backend", "auto")),
-        )
-        raw_metrics = evaluation.metrics
-        metrics = {
-            f"current_model_{name}": float(value)
-            for name, value in raw_metrics.items()
-        }
-        r2_policy = bool(convergence_policy.get("acquisition_min_r2"))
-        group_policy = convergence_policy.get("group_min_force_r2") is not None
-        outlier_policy = convergence_policy.get("max_outlier_fraction") is not None
-        quality = (
-            _evaluation_quality(evaluation, frames)
-            if r2_policy or group_policy or outlier_policy
-            else {"r2": {}, "outlier_fraction": {}, "element_force_r2": {}}
-        )
-        metrics.update(
-            {
-                f"current_model_{name}": float(value)
-                for name, value in quality["r2"].items()
-            }
-        )
-        grouped: dict[str, list[Atoms]] = {}
-        for frame in frames:
-            attempt_id = frame.info.get("scenario_attempt_id")
-            if attempt_id is not None:
-                grouped.setdefault(str(attempt_id), []).append(frame)
-        attempt_metrics = {}
-        attempt_accepted = {}
-        for attempt_id, attempt_frames in sorted(grouped.items()):
-            values = {
-                name: float(value)
-                for name, value in self.runtime.predict(
-                    context.artifacts["model"],
-                    attempt_frames,
-                    str(options.get("inference_backend", "auto")),
-                ).metrics.items()
-            }
-            attempt_metrics[attempt_id] = values
-            attempt_accepted[attempt_id] = (
-                _within_thresholds(values, thresholds)
-                if quality_gate_configured
-                else None
-            )
-        condition_force_r2: dict[str, float] = {}
-        if r2_policy or group_policy:
-            condition_groups: dict[str, list[Atoms]] = {}
-            for frame in frames:
-                condition = (
-                    f"R={frame.info.get('route_id', 'unknown')}|"
-                    f"T={float(frame.info.get('temperature', 0.0)):g}|"
-                    f"P={float(frame.info.get('pressure', 0.0)):g}"
-                )
-                condition_groups.setdefault(condition, []).append(frame)
-            for condition, condition_frames in sorted(condition_groups.items()):
-                condition_evaluation = self.runtime.predict(
-                    context.artifacts["model"],
-                    condition_frames,
-                    str(options.get("inference_backend", "auto")),
-                )
-                force = condition_evaluation.comparisons.get("force")
-                if force is not None:
-                    condition_force_r2[condition] = _r2(
-                        force.reference, force.predicted
-                    )
-        diagnostic_accepted = (
-            _within_thresholds(raw_metrics, thresholds)
-            if quality_gate_configured
-            else None
-        )
-        signals = {
-            **metrics,
-            "prediction_metric_basis": _PREDICTION_METRIC_BASIS,
-            "diagnostic_only": True,
-            "quality_gate_configured": quality_gate_configured,
-            "diagnostic_accepted": diagnostic_accepted,
-            "attempt_accepted": attempt_accepted,
-            "attempt_metrics": attempt_metrics,
-            "attempt_evaluated_counts": {
-                attempt_id: len(attempt_frames)
-                for attempt_id, attempt_frames in grouped.items()
-            },
-            "element_force_r2": quality["element_force_r2"],
-            "condition_force_r2": condition_force_r2,
-            "outlier_fraction": quality["outlier_fraction"],
-            "evaluated_count": len(frames),
-            "spin_frame_count": spin_count,
-        }
-        failure_frames = [f for f in frames if f.info.get("md_window") == "pre_failure"]
-        signals["pre_failure"] = {
-            group: {"metrics": paired_metrics(self.runtime.predict, context.artifacts["model"], batch,
-                                              str(options.get("inference_backend", "auto"))),
-                    "count": len(batch), "frame_ids": [structure_id(f) for f in batch]}
-            for group, batch in grouped_frames(failure_frames, "scenario_attempt_id").items()
-        }
-        signals["attempt_progression_confident"] = _progression_confidence(
-            signals, convergence_policy
-        )
-        output = atomic_write_json(
-            context.work_dir / "acquisition-signals.json", signals
-        )
         parity = build_parity_report(
             context.work_dir,
-            series=evaluation.comparisons,
+            series=comparisons,
             stem="acquisition-parity",
             title="New labels · before training",
-            source={
-                "dataset_role": "acquisition",
-                "generation": context.generation,
-                "model_sha256": file_sha256(context.artifacts["model"]),
-                "labels_sha256": file_sha256(context.artifacts["labeled"]),
-                "evaluated_count": len(frames),
-            },
+            source=source,
         )
         artifacts = {
             "acquisition_signals": output,
@@ -3345,6 +1731,69 @@ class WorkflowIterationAdapter:
             },
         )
 
+    def _record_convergence(
+        self,
+        context: StageContext,
+        diagnostic: Mapping[str, Any],
+        selection: Mapping[str, Any],
+        history: dict[str, Any],
+        *,
+        novelty_converged: bool,
+        production_ready: bool,
+    ) -> dict[str, Any]:
+        """Record the same acquisition evidence for current and legacy generations."""
+        previous_signals = (
+            json.loads(
+                context.previous_artifacts["signals"].read_text(encoding="utf-8")
+            )
+            if "signals" in context.previous_artifacts
+            else {}
+        )
+        convergence = _acquisition_convergence_status(
+            diagnostic,
+            self.config.get("workflow", {}).get("convergence", {}),
+            previous_signals,
+            revision=int(self.config.get("_convergence_revision", 0)),
+            policy_revision=int(self.config.get("_convergence_policy_revision", 0)),
+        )
+        if "label_requests" in context.artifacts:
+            requests = json.loads(context.artifacts["label_requests"].read_text(encoding="utf-8"))
+            selected_count = len(requests["input_ids"])
+        elif "selected_ids" in selection:
+            selected_count = len(selection["selected_ids"])
+        else:
+            # Older records without selection evidence cannot claim zero new labels.
+            selected_count = -1
+        convergence = _saturated_acquisition_convergence(
+            convergence,
+            diagnostic=diagnostic,
+            previous_signals=previous_signals,
+            selection=selection,
+            scenario_plan=json.loads(
+                context.artifacts["scenario_plan"].read_text(encoding="utf-8")
+            ),
+            selected_count=selected_count,
+            novelty_converged=novelty_converged,
+            production_ready=production_ready,
+        )
+        for route in history["routes"].values():
+            route["history"]["acquisition_pending"] = bool(
+                convergence["acquisition_convergence_configured"]
+                and not convergence["acquisition_converged"]
+            )
+        if not production_ready:
+            for route_id, route in history["routes"].items():
+                status = route["production_status"]
+                for temperature, coverage in status["by_temperature"].items():
+                    if coverage["coverage"] < status["minimum_coverage"]:
+                        convergence["convergence_reasons"].append(
+                            f"{route_id} / {temperature} K: historical production coverage is "
+                            f"{coverage['coverage']:.0%}; required ≥{status['minimum_coverage']:.0%}. "
+                            f"Successful replicas required per scenario: {status['minimum_successful_replicas']}."
+                        )
+        history.update(convergence)
+        return convergence
+
     def _acquisition_merge(self, context: StageContext) -> StageOutcome:
         """Commit labels and decide only what kind of generation comes next."""
 
@@ -3366,20 +1815,6 @@ class WorkflowIterationAdapter:
         )
         remaining_novelty = float(selection.get("remaining_novelty", 0.0))
         novelty_converged = bool(remaining_novelty <= novelty_threshold)
-        previous_signals = (
-            json.loads(
-                context.previous_artifacts["signals"].read_text(encoding="utf-8")
-            )
-            if "signals" in context.previous_artifacts
-            else {}
-        )
-        convergence = _acquisition_convergence_status(
-            diagnostic,
-            self.config.get("workflow", {}).get("convergence", {}),
-            previous_signals,
-            revision=int(self.config.get("_convergence_revision", 0)),
-            policy_revision=int(self.config.get("_convergence_policy_revision", 0)),
-        )
         validation_accepted = evaluation.get("validation_accepted")
         history, production_ready = self._record_route_histories(
             context,
@@ -3393,21 +1828,9 @@ class WorkflowIterationAdapter:
         )
         if history.get("label_coverage_complete") is not None:
             novelty_converged = history["label_coverage_complete"]
-        convergence = _saturated_acquisition_convergence(
-            convergence,
-            diagnostic=diagnostic,
-            previous_signals=previous_signals,
-            selection=selection,
-            scenario_plan=json.loads(
-                context.artifacts["scenario_plan"].read_text(encoding="utf-8")
-            ),
-            selected_count=(
-                len(json.loads(context.artifacts["label_requests"].read_text())["input_ids"])
-                if "label_requests" in context.artifacts else len(selection.get("selected_ids", ()))
-                if "selected_ids" in selection else -1
-            ),
-            novelty_converged=novelty_converged,
-            production_ready=production_ready,
+        convergence = self._record_convergence(
+            context, diagnostic, selection, history,
+            novelty_converged=novelty_converged, production_ready=production_ready,
         )
         convergence_evidence = convergence["acquisition_converged"]
         paused = {
@@ -3421,22 +1844,6 @@ class WorkflowIterationAdapter:
             route.get("has_available_attempts") for route in history["routes"].values())
         sampling_complete = bool(not paused and production_ready and convergence_evidence)
         disposition = "finalize" if sampling_complete else "continue"
-        for route in history["routes"].values():
-            route["history"]["acquisition_pending"] = bool(
-                convergence["acquisition_convergence_configured"]
-                and not convergence["acquisition_converged"]
-            )
-        if not production_ready:
-            for route_id, route in history["routes"].items():
-                status = route["production_status"]
-                for temperature, coverage in status["by_temperature"].items():
-                    if coverage["coverage"] < status["minimum_coverage"]:
-                        convergence["convergence_reasons"].append(
-                            f"{route_id} / {temperature} K: historical production coverage is "
-                            f"{coverage['coverage']:.0%}; required ≥{status['minimum_coverage']:.0%}. "
-                            f"Successful replicas required per scenario: {status['minimum_successful_replicas']}."
-                        )
-        history.update(convergence)
         history.update(
             {
                 "workflow_converged": False,
@@ -4024,22 +2431,6 @@ class WorkflowIterationAdapter:
         )
         remaining_novelty = float(selection.get("remaining_novelty", 0.0))
         novelty_converged = bool(remaining_novelty <= novelty_threshold)
-        previous_signals = (
-            json.loads(
-                context.previous_artifacts["signals"].read_text(
-                    encoding="utf-8"
-                )
-            )
-            if "signals" in context.previous_artifacts
-            else {}
-        )
-        convergence = _acquisition_convergence_status(
-            diagnostic,
-            self.config.get("workflow", {}).get("convergence", {}),
-            previous_signals,
-            revision=int(self.config.get("_convergence_revision", 0)),
-            policy_revision=int(self.config.get("_convergence_policy_revision", 0)),
-        )
         history, production_ready = self._record_route_histories(
             context,
             diagnostic=diagnostic,
@@ -4052,41 +2443,13 @@ class WorkflowIterationAdapter:
         )
         if history.get("label_coverage_complete") is not None:
             novelty_converged = history["label_coverage_complete"]
-        convergence = _saturated_acquisition_convergence(
-            convergence,
-            diagnostic=diagnostic,
-            previous_signals=previous_signals,
-            selection=selection,
-            scenario_plan=json.loads(
-                context.artifacts["scenario_plan"].read_text(encoding="utf-8")
-            ),
-            selected_count=(
-                len(json.loads(context.artifacts["label_requests"].read_text())["input_ids"])
-                if "label_requests" in context.artifacts else len(selection.get("selected_ids", ()))
-                if "selected_ids" in selection else -1
-            ),
-            novelty_converged=novelty_converged,
-            production_ready=production_ready,
+        convergence = self._record_convergence(
+            context, diagnostic, selection, history,
+            novelty_converged=novelty_converged, production_ready=production_ready,
         )
         workflow_converged = bool(
             production_ready and convergence["acquisition_converged"]
         )
-        for route in history["routes"].values():
-            route["history"]["acquisition_pending"] = bool(
-                convergence["acquisition_convergence_configured"]
-                and not convergence["acquisition_converged"]
-            )
-        if not production_ready:
-            for route_id, route in history["routes"].items():
-                status = route["production_status"]
-                for temperature, coverage in status["by_temperature"].items():
-                    if coverage["coverage"] < status["minimum_coverage"]:
-                        convergence["convergence_reasons"].append(
-                            f"{route_id} / {temperature} K: historical production coverage is "
-                            f"{coverage['coverage']:.0%}; required ≥{status['minimum_coverage']:.0%}. "
-                            f"Successful replicas required per scenario: {status['minimum_successful_replicas']}."
-                        )
-        history.update(convergence)
         history["workflow_converged"] = workflow_converged
         history["workflow_stalled"] = False
         maturity_path = atomic_write_json(

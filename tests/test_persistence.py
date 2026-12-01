@@ -4,7 +4,18 @@ from pathlib import Path
 
 import pytest
 
-from NepTrain.core.persistence import atomic_write_json
+from NepTrain.core.persistence import atomic_write_json, staged_output
+
+
+def test_failed_stage_writer_preserves_previous_output(tmp_path: Path):
+    destination = tmp_path / "labels.xyz"
+    destination.write_bytes(b"previous")
+    with pytest.raises(OSError, match="interrupted"):
+        with staged_output(destination) as pending:
+            pending.write_bytes(b"incomplete")
+            raise OSError("interrupted")
+    assert destination.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [destination]
 
 
 def test_atomic_write_json_creates_parent_and_replaces_existing_file(

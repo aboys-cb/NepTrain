@@ -4,25 +4,26 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .scientific_data import optional_dataset_issue
-from .workflow import (
-    _optional_labeled_dataset_issue,
-    _resolved_config,
-    _sampling_frames,
-    _validate_labeled_dataset_for_preparation,
+from .workflow_inputs import (
+    optional_labeled_dataset_issue,
+    resolve_config_paths,
+    load_sampling_frames,
+    validate_labeled_dataset,
 )
+
 
 def check_project_inputs(
     config: Mapping[str, Any], base_dir: Path
 ) -> list[tuple[str, str]]:
     """Collect independent input problems instead of stopping at the first one."""
-    resolved = _resolved_config(config, base_dir)
+    resolved = resolve_config_paths(config, base_dir)
     checks: list[tuple[str, str]] = []
     spin = bool(config.get("md", {}).get("spin", False))
 
     def dataset(value, role, *, optional=False):
         path = Path(value) if value else None
         if optional:
-            issue = _optional_labeled_dataset_issue(path, role=role, expect_spin=spin)
+            issue = optional_labeled_dataset_issue(path, role=role, expect_spin=spin)
             checks.append(("WARN", issue) if issue else ("OK", f"{role}: {path}"))
             return
         issue = optional_dataset_issue(path, role=role)
@@ -35,7 +36,7 @@ def check_project_inputs(
             )
             return
         try:
-            _validate_labeled_dataset_for_preparation(path, role=role, expect_spin=spin)
+            validate_labeled_dataset(path, role=role, expect_spin=spin)
         except Exception as error:
             checks.append(("FAIL", f"{role}: {path}; {error}"))
         else:
@@ -70,7 +71,7 @@ def check_project_inputs(
         role = f"sampling.routes[{route['id']}]"
         required_file(route.get("template_path"), f"{role}.template_path")
         try:
-            frames = _sampling_frames({"sampling": {"routes": [route]}})
+            frames = load_sampling_frames({"sampling": {"routes": [route]}})
         except Exception as error:
             checks.append(
                 (

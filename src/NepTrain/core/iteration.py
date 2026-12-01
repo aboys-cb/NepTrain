@@ -11,6 +11,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
 
+from NepTrain import NepTrainError
 from .content_addressing import canonical_sha256, file_sha256
 from .fps import farthest_point_sampling
 from .generation_policy import (
@@ -25,8 +26,12 @@ from .persistence import atomic_write_json
 STAGES = LEGACY_STAGES
 
 
-class IterationError(RuntimeError):
+class IterationError(RuntimeError, NepTrainError):
     """Raised when a workflow plan, ledger, or artifact is inconsistent."""
+
+
+class WorkflowIterationError(RuntimeError, NepTrainError):
+    """Raised when a real workflow stage cannot satisfy the iteration contract."""
 
 
 @dataclass(frozen=True)

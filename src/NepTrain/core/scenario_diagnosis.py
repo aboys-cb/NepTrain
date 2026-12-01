@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import asdict
-from math import floor, isfinite
-
-import numpy as np
+from math import floor
 
 from .content_addressing import canonical_sha256
 from .md_policy import TrajectoryHealthPolicy
+from .prediction import NonfinitePrediction as NonfinitePrediction, metrics_with_pressure_bias
 
 
 def health_policy_hash(config):
@@ -21,33 +20,8 @@ def crossing_step(bad_step, dump_interval):
     return max(floor(1.25 * bad_step) + 1, bad_step + 2 * dump_interval)
 
 
-class NonfinitePrediction(ValueError):
-    pass
-
-
 def paired_metrics(predict, model, frames, backend):
-    evaluation = predict(model, frames, backend)
-    metrics = dict(evaluation.metrics)
-    virial = evaluation.comparisons.get("virial")
-    if virial is not None:
-        # The predictor's parity arrays contain virials in eV per atom.
-        reference = np.asarray(virial.reference).reshape(len(frames), -1)
-        predicted = np.asarray(virial.predicted).reshape(reference.shape)
-        components = predicted - reference
-        if components.shape[1] == 9:
-            trace = components[:, [0, 4, 8]].sum(axis=1)
-        elif components.shape[1] == 6:
-            trace = components[:, :3].sum(axis=1)
-        else:
-            raise ValueError("per-frame virial must have six or nine components")
-        volumes = np.array([abs(f.cell.volume) for f in frames])
-        if np.all(np.isfinite(volumes) & (volumes > 0)):
-            metrics["pressure_bias_GPa"] = float(np.mean(
-                trace * [len(f) for f in frames] / (3 * volumes)
-            ) * 160.2176634)
-    if not all(isfinite(float(v)) for v in metrics.values()):
-        raise NonfinitePrediction("model diagnostic contains nonfinite predictions")
-    return metrics
+    return metrics_with_pressure_bias(predict(model, frames, backend), frames)
 
 
 def grouped_frames(frames, key):

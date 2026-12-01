@@ -7,10 +7,11 @@ from typing import Iterable, Sequence
 
 from ase import Atoms
 
+from NepTrain import NepTrainError
 from .xyz import read_atoms
 
 
-class StructureReadError(RuntimeError):
+class StructureReadError(RuntimeError, NepTrainError):
     """Raised when an input cannot be turned into one or more structures."""
 
 

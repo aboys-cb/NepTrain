@@ -8,6 +8,7 @@ from typing import Any, Sequence
 
 import numpy as np
 from ase import Atoms
+from NepTrain import NepTrainError
 from ..xyz import read_atoms, write_extxyz
 
 from ..content_addressing import file_sha256
@@ -24,7 +25,7 @@ from ..md.health import is_structure_reasonable
 from ..persistence import atomic_write_json
 from ..reporting import build_selection_pca_report
 
-class SelectionError(RuntimeError):
+class SelectionError(RuntimeError, NepTrainError):
     """Raised when a manual selection cannot produce a valid result."""
 
 

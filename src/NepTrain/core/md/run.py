@@ -9,6 +9,7 @@ from typing import Mapping
 
 import numpy as np
 from ase import Atoms
+from NepTrain import NepTrainError
 from ..xyz import iread_extxyz, write_extxyz
 
 from ..persistence import atomic_write_json
@@ -22,7 +23,7 @@ from .health import (
 )
 
 
-class MdError(RuntimeError):
+class MdError(RuntimeError, NepTrainError):
     pass
 
 

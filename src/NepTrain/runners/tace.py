@@ -14,6 +14,7 @@ from ase.io import read as ase_read
 from ase.io import write as ase_write
 from ase.stress import voigt_6_to_full_3x3_stress
 
+from ._labeling import validated_model_path
 from ..core.xyz import read_atoms, write_extxyz
 
 
@@ -57,15 +58,11 @@ def label_frames(
 ) -> list[Atoms]:
     """Label structures with ``tace-eval`` and write canonical extxyz."""
 
-    model_path = Path(model).expanduser().resolve()
+    model_path = validated_model_path(
+        model, device, precision, backend="TACE", error_type=TaceRunnerError
+    )
     source_path = Path(source).expanduser().resolve()
     output_path = Path(output).expanduser().resolve()
-    if not model_path.is_file():
-        raise TaceRunnerError(f"TACE model does not exist: {model_path}")
-    if device not in {"cpu", "cuda"}:
-        raise TaceRunnerError("device must be cpu or cuda")
-    if precision not in {"float32", "float64"}:
-        raise TaceRunnerError("precision must be float32 or float64")
     if fidelity_index is not None and fidelity_index < 0:
         raise TaceRunnerError("fidelity index must be non-negative")
 

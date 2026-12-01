@@ -23,6 +23,8 @@ from NepTrain.core.execution import (
     ExecutionTransport,
     build_stage_task,
 )
+from NepTrain.core.content_addressing import canonical_sha256
+from NepTrain.core.manual_bundle import _manual_spec
 from NepTrain.core.iteration import GenerationPlan, StageContext
 from NepTrain.core.scientific_data import (
     labeled_input_structure_ids,
@@ -1559,7 +1561,7 @@ def test_legacy_v4_missing_result_repaired_but_unknown_replacement_preserved(tmp
     )
     old = json.loads(operation.descriptor.read_text())
     old.pop("replace_output")
-    old["spec_sha256"] = manual_module.canonical_sha256(manual_module._manual_spec(old))
+    old["spec_sha256"] = canonical_sha256(_manual_spec(old))
     operation.descriptor.write_text(json.dumps(old))
     assert submit_operation(operation)["state"] == "complete"
     owner = tmp_path / ".out.xyz.neptrain-owner"

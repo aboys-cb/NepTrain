@@ -15,6 +15,7 @@ from matplotlib.ticker import MaxNLocator
 import numpy as np
 
 from .content_addressing import file_sha256
+from .prediction import ParitySeries
 
 
 _LOSS_COLUMNS = (
@@ -65,25 +66,6 @@ class ReportArtifacts:
 
     report: Path
     chart: Path | None
-
-
-@dataclass(frozen=True)
-class ParitySeries:
-    """One reference/prediction comparison at a declared physical unit."""
-
-    reference: np.ndarray
-    predicted: np.ndarray
-    unit: str
-
-    def __post_init__(self) -> None:
-        reference = np.asarray(self.reference, dtype=np.float64).reshape(-1)
-        predicted = np.asarray(self.predicted, dtype=np.float64).reshape(-1)
-        if reference.shape != predicted.shape:
-            raise ValueError(
-                "parity reference and prediction arrays must have equal shape"
-            )
-        object.__setattr__(self, "reference", reference)
-        object.__setattr__(self, "predicted", predicted)
 
 
 def _atomic_write(path: Path, text: str) -> Path:

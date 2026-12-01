@@ -9,6 +9,7 @@ import shutil
 
 import numpy as np
 from ase import Atoms
+from NepTrain import NepTrainError
 from .xyz import read_atoms, write_extxyz
 
 from .content_addressing import file_sha256
@@ -20,7 +21,7 @@ from .spin import SpinDataError, validate_spin_dataset
 from .toy_workflow import toy_base_frame, toy_candidate_frames, toy_features
 
 
-class SmokeError(RuntimeError):
+class SmokeError(RuntimeError, NepTrainError):
     """Raised when a smoke contract fails."""
 
 

@@ -11,6 +11,7 @@ import shutil
 import tempfile
 from typing import Any, Mapping
 
+from NepTrain import NepTrainError
 from .content_addressing import canonical_sha256, file_sha256
 from .scientific_data import optional_dataset_issue
 from .generation_policy import (
@@ -45,7 +46,28 @@ _PUBLICATION_FILENAMES = (
 )
 
 
-class WorkflowLayoutError(ValueError):
+class WorkflowError(RuntimeError, NepTrainError):
+    """Raised when workflow preparation or submission is inconsistent."""
+
+
+class WorkflowConfigError(ValueError, NepTrainError):
+    """Workflow configuration cannot be adopted in the current workspace state."""
+
+
+def read_workflow_json(path: Path, *, role: str) -> dict[str, Any]:
+    """Read a workflow metadata object and identify its role in any error."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise WorkflowError(
+            f"cannot read {role} JSON at {path}: {error}"
+        ) from error
+    if not isinstance(value, Mapping):
+        raise WorkflowError(f"{role} JSON at {path} must contain an object")
+    return dict(value)
+
+
+class WorkflowLayoutError(ValueError, NepTrainError):
     """A workflow layout marker is unreadable or incompatible."""
 
 

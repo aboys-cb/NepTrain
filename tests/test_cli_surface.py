@@ -15,16 +15,15 @@ from ase.io import read as ase_read
 from ase.io import write as ase_write
 from ruamel.yaml import YAML
 
-from NepTrain.cli.cli import (
+from NepTrain.cli.cli import run_model_worker_command
+from NepTrain.cli.doctor import (
     _doctor_command_tools,
     _doctor_resource_probe,
     _doctor_target_requirements,
-    _print_manual_status,
-    run_manual_label_command,
-    run_manual_md_command,
     run_doctor,
-    run_model_worker_command,
 )
+from NepTrain.cli.output import print_manual_status
+from NepTrain.cli.tasks import run_manual_label_command, run_manual_md_command
 from NepTrain.core.execution import ExecutionTarget
 
 
@@ -83,6 +82,17 @@ def test_primary_help_only_shows_the_new_product_surface():
     assert "stage-verify" not in completed.stdout
     assert "manual-worker" not in completed.stdout
     assert "model-worker" not in completed.stdout
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [(["--num", "0"], "count must be at least 1"), ([], "structure input does not exist")],
+)
+def test_perturb_reports_input_errors_without_a_traceback(tmp_path, options, message):
+    result = _help("perturb", str(tmp_path / "missing.xyz"), *options)
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -335,7 +345,7 @@ def test_manual_status_is_human_readable_by_default(capsys):
         "errors": [],
     }
 
-    _print_manual_status(value)
+    print_manual_status(value)
 
     output = capsys.readouterr().out
     assert "Task: label (dft-abc)" in output
@@ -348,7 +358,7 @@ def test_manual_status_is_human_readable_by_default(capsys):
 def test_manual_status_json_is_opt_in(capsys):
     value = {"kind": "label", "state": "complete"}
 
-    _print_manual_status(value, json_output=True)
+    print_manual_status(value, json_output=True)
 
     assert json.loads(capsys.readouterr().out) == value
 
@@ -492,7 +502,12 @@ def test_doctor_reads_backends_and_route_targets_from_project(
 def test_manual_md_inherits_the_selected_route_and_route_target(
     tmp_path, monkeypatch, capsys
 ):
+    from unittest.mock import Mock
+    from NepTrain.core.config import load_config
+
     project = _manual_project(tmp_path)
+    load = Mock(wraps=load_config)
+    monkeypatch.setattr("NepTrain.core.config.load_config", load)
     captured = {}
 
     def fake_prepare(*args, **kwargs):
@@ -536,6 +551,7 @@ def test_manual_md_inherits_the_selected_route_and_route_target(
         )
     )
 
+    load.assert_called_once_with(project)
     assert captured["target"].name == "route-worker"
     assert captured["temperatures"] == [400, 800]
     assert captured["steps"] == 456
@@ -632,7 +648,7 @@ def test_local_toy_label_json_stdout_is_one_clean_document(tmp_path):
 
 def test_json_output_rejects_nonfinite_values_without_partial_stdout(capsys):
     with pytest.raises(SystemExit, match="stable JSON output"):
-        _print_manual_status(
+        print_manual_status(
             {"protocol": "fixture.v1", "metric": float("nan")},
             json_output=True,
         )
