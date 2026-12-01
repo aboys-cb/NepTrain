@@ -615,6 +615,7 @@ def build_stage_task(
     context: StageContext,
     stage_input: Mapping[str, Any] | None = None,
     workflow_instance_id: str | None = None,
+    accepted_input_hashes: Mapping[Path, str] | None = None,
 ) -> StageTask:
     """Build an immutable, self-contained task directory."""
 
@@ -751,6 +752,20 @@ def build_stage_task(
         _delete_dotted(portable_config, dotted)
     if not needs_routes:
         portable_config.get("sampling", {}).pop("routes", None)
+    copied_inputs: dict[Path, str] = {}
+
+    def input_path(value: str | Path) -> Path:
+        # Keep the accepted path as the checksum key even if a link changes during packaging.
+        path = Path(value)
+        if accepted_input_hashes and path in accepted_input_hashes:
+            return path
+        return _resolve_path(value, workflow_root)
+
+    def copy_input(source: Path, destination: Path) -> None:
+        _copy_input(source, destination)
+        if accepted_input_hashes and source in accepted_input_hashes:
+            copied_inputs[destination.relative_to(temporary)] = accepted_input_hashes[source]
+
     for dotted in sorted(path_fields):
         value = _get_dotted(portable_config, dotted)
         if value in {None, "", "auto"}:
@@ -760,10 +775,12 @@ def build_stage_task(
             and target.labeling_resource_path
         ):
             continue
-        source = _resolve_path(value, workflow_root)
+        source = input_path(value)
         if dotted in {"training.test_path", "evaluation.validation_path"}:
             issue = optional_dataset_issue(source, role=dotted)
             if issue:
+                if accepted_input_hashes and source in accepted_input_hashes:
+                    raise ExecutionError(f"Accepted dataset is unavailable: {source}")
                 logging.getLogger(__name__).warning(issue)
                 _delete_dotted(portable_config, dotted)
                 continue
@@ -771,7 +788,7 @@ def build_stage_task(
         destination = inputs / "config" / dotted.replace(".", "/")
         if suffix:
             destination = destination.with_suffix(suffix)
-        _copy_input(source, destination)
+        copy_input(source, destination)
         _set_dotted(
             portable_config,
             dotted,
@@ -790,17 +807,17 @@ def build_stage_task(
             / "routes"
             / f"{route_index:03d}-{route['id']}"
         )
-        source = _resolve_path(route["template_path"], workflow_root)
+        source = input_path(route["template_path"])
         destination = route_root / f"template{source.suffix}"
-        _copy_input(source, destination)
+        copy_input(source, destination)
         route["template_path"] = str(destination.relative_to(temporary))
         copied_structures = []
         for structure_index, value in enumerate(route["structures"]):
-            source = _resolve_path(value, workflow_root)
+            source = input_path(value)
             destination = route_root / "structures" / str(structure_index)
             if source.is_file():
                 destination = destination.with_suffix(source.suffix)
-            _copy_input(source, destination)
+            copy_input(source, destination)
             copied_structures.append(str(destination.relative_to(temporary)))
         route["structures"] = copied_structures
 
@@ -808,13 +825,13 @@ def build_stage_task(
     if stage == "train" and generation == 1:
         initial_destination = inputs / "initial" / initial_training.name
         if not initial_destination.exists():
-            _copy_input(initial_training, initial_destination)
+            copy_input(initial_training, initial_destination)
         initial_value = str(initial_destination.relative_to(temporary))
         portable_config.setdefault("training", {})["initial_path"] = initial_value
     if target.setup_script:
         setup_source = Path(target.setup_script).expanduser()
-        if setup_source.is_file():
-            _copy_input(setup_source.resolve(), temporary / "target-setup.sh")
+        if setup_source.is_file() or (accepted_input_hashes and setup_source in accepted_input_hashes):
+            copy_input(setup_source, temporary / "target-setup.sh")
 
     artifact_destinations: dict[Path, str] = {}
 
@@ -910,8 +927,20 @@ def build_stage_task(
             "size": path.stat().st_size,
         }
         for path in sorted(temporary.rglob("*"))
-        if path.is_file() and path.name != "task.json"
+        if path.is_file()
     ]
+    if copied_inputs:
+        hashes = {Path(record["path"]): record["sha256"] for record in records}
+        for copied, expected in copied_inputs.items():
+            digest = hashes.get(copied)
+            if digest is None:
+                digest = canonical_sha256([
+                    {"path": str(path.relative_to(copied)), "sha256": sha}
+                    for path, sha in hashes.items() if copied in path.parents
+                ])
+            if digest != expected:
+                shutil.rmtree(temporary)
+                raise ExecutionError(f"Packaged input differs from accepted workflow input: {copied}")
     descriptor["files"] = records
     spec_sha256 = canonical_sha256(_task_content_spec(descriptor))
     task_id = spec_sha256[:24]
@@ -1193,10 +1222,12 @@ def _load_stage_result_payload(
         raise ExecutionError(f"stage result does not exist: {path}")
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ExecutionError(f"stage result descriptor is unreadable: {path}") from error
-    if value.get("protocol") != "neptrain.stage-result.v3":
+    if not isinstance(value, dict) or value.get("protocol") != "neptrain.stage-result.v3":
         raise ExecutionError("unsupported stage result protocol")
+    if not isinstance(value.get("artifacts", {}), Mapping) or not isinstance(value.get("metrics", {}), Mapping):
+        raise ExecutionError(f"invalid stage result artifacts or metrics: {path}")
     expected = {
         "task_id": descriptor["task_id"],
         "task_spec_sha256": descriptor["spec_sha256"],
@@ -1214,6 +1245,9 @@ def _load_stage_result_payload(
     artifacts = {}
     for name, record in value.get("artifacts", {}).items():
         _validate_artifact_name(str(name))
+        if (not isinstance(record, Mapping) or not isinstance(record.get("path"), str)
+                or not isinstance(record.get("size"), int) or not isinstance(record.get("sha256"), str)):
+            raise ExecutionError(f"invalid stage result artifact metadata: {name}")
         artifact = _safe_relative(
             result_root, record["path"], "result artifact path"
         )
@@ -1584,6 +1618,92 @@ exec "$@"
             detail = (completed.stderr or completed.stdout).strip()
             raise ExecutionError(f"execution command failed: {detail}")
         return completed
+
+    def slurm_submission_receipt(
+        self, journal: str, name: str, mode: str, script: str = "",
+    ) -> str:
+        """Read or create one recoverable sbatch receipt on the submitting host."""
+        # Claim before sbatch. An inconclusive claim must never be submitted again.
+        body = "submission_script=" + shlex.quote(script) + "\n" + r"""set -eo pipefail
+trap '' HUP PIPE
+journal=$1
+name=$2
+mode=$3
+receipt="$journal/receipt"
+save_receipt() {
+  printf '%s\n' "$1" > "$receipt.$$"
+  mv -f -- "$receipt.$$" "$receipt"
+}
+if [ "$mode" != recover ]; then
+  mkdir -p -- "$journal"
+  if mkdir -- "$journal/claimed" 2>/dev/null; then
+    if [ "$mode" = close ]; then
+      save_receipt CLOSED
+    else
+      printf '%s' "$submission_script" > "$journal/submit.sh"
+      date '+%Y-%m-%dT%H:%M:%S' > "$journal/started"
+      unset SBATCH_ARRAY_INX
+      if output=$(cd "$journal" && sbatch --parsable --job-name="$name" submit.sh 2>sbatch.stderr); then
+        job_id=${output%%;*}
+        if [[ "$job_id" =~ ^[0-9]+$ ]]; then
+          save_receipt "JOB $job_id"
+        fi
+      else
+        detail=$(cat "$journal/sbatch.stderr")
+        detail=${detail:-$output}
+        case "$(printf '%s' "$detail" | tr '[:upper:]' '[:lower:]')" in
+          ''|*'timed out'*|*'timeout'*|*'communication'*|*'socket'*|*'connection'*|*'protocol'*)
+            ;;
+          *) save_receipt "ERROR $detail" ;;
+        esac
+      fi
+    fi
+  elif [ ! -d "$journal/claimed" ]; then
+    exit 1
+  fi
+fi
+if [ -f "$receipt" ]; then
+  cat "$receipt"
+  exit 0
+fi
+if [ ! -d "$journal/claimed" ]; then
+  printf 'UNSTARTED\n'
+  exit 0
+fi
+jobs=$({
+  squeue --noheader --name "$name" --format '%F|%j' 2>/dev/null || true
+  if [ -s "$journal/started" ]; then
+    started=$(cat "$journal/started")
+    sacct --noheader -X --parsable2 --starttime "${started%T*}" \
+      --user "$(id -un)" --format 'JobID%64,JobName%64' 2>/dev/null || true
+  fi
+} | awk -F'|' -v name="$name" '
+  { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2) }
+  $2 == name && $1 ~ /^[0-9]+(_[0-9]+|_\[[0-9,:%-]+\])?$/ {
+    split($1, id, "_"); jobs[id[1]] = 1
+  }
+  END { for (job in jobs) print job }
+')
+if [[ "$jobs" =~ ^[0-9]+$ ]]; then
+  save_receipt "JOB $jobs"
+fi
+if [ -f "$receipt" ]; then
+  cat "$receipt"
+else
+  printf 'UNKNOWN\n'
+fi
+"""
+        args = (journal, name, mode)
+        completed = (
+            self.run_script(body, *args)
+            if self.target.host
+            else self.run(["bash", "-s", "--", *args], input_text=body)
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()
+            raise ExecutionError(f"Slurm submission {name} returned no receipt: {detail}")
+        return completed.stdout.strip()
 
     def deploy(self, task: StageTask) -> str:
         if not self.remote:
@@ -2035,16 +2155,21 @@ verify_many "${destinations[@]}"
             manifest = self.run_script(
                 """set -eo pipefail
 bundle=$1
+[[ -e "$bundle/result.json" ]] || exit 44
 cat "$bundle/result.json"
 """,
                 resolved_remote,
             )
-            if manifest.returncode != 0:
+            if manifest.returncode == 44:
                 raise PermanentExecutionError(
                     "remote stage result is missing required file: result.json"
                 )
+            if manifest.returncode != 0:
+                raise ExecutionError(f"Cannot read remote stage result: {manifest.stderr.strip()}")
             try:
                 result_value = json.loads(manifest.stdout)
+                if not isinstance(result_value, Mapping):
+                    raise TypeError("result must be an object")
                 artifact_records = result_value.get("artifacts", {})
                 if not isinstance(artifact_records, Mapping):
                     raise TypeError("artifacts must be an object")
@@ -2843,92 +2968,10 @@ cat "$bundle/execution.json"
         jobs = (len(tasks) + width - 1) // width
         is_array = jobs > 1
 
-        def transact(mode: str, script: str = "") -> str:
-            # Claim before sbatch. An inconclusive claim must never be submitted again.
-            body = "submission_script=" + shlex.quote(script) + "\n" + r"""set -eo pipefail
-trap '' HUP PIPE
-journal=$1
-name=$2
-mode=$3
-receipt="$journal/receipt"
-save_receipt() {
-  printf '%s\n' "$1" > "$receipt.$$"
-  mv -f -- "$receipt.$$" "$receipt"
-}
-if [ "$mode" != recover ]; then
-  mkdir -p -- "$journal"
-  if mkdir -- "$journal/claimed" 2>/dev/null; then
-    if [ "$mode" = close ]; then
-      save_receipt CLOSED
-    else
-      printf '%s' "$submission_script" > "$journal/submit.sh"
-      date '+%Y-%m-%dT%H:%M:%S' > "$journal/started"
-      unset SBATCH_ARRAY_INX
-      if output=$(cd "$journal" && sbatch --parsable --job-name="$name" submit.sh 2>sbatch.stderr); then
-        job_id=${output%%;*}
-        if [[ "$job_id" =~ ^[0-9]+$ ]]; then
-          save_receipt "JOB $job_id"
-        fi
-      else
-        detail=$(cat "$journal/sbatch.stderr")
-        detail=${detail:-$output}
-        case "$(printf '%s' "$detail" | tr '[:upper:]' '[:lower:]')" in
-          ''|*'timed out'*|*'timeout'*|*'communication'*|*'socket'*|*'connection'*|*'protocol'*)
-            ;;
-          *) save_receipt "ERROR $detail" ;;
-        esac
-      fi
-    fi
-  elif [ ! -d "$journal/claimed" ]; then
-    exit 1
-  fi
-fi
-if [ -f "$receipt" ]; then
-  cat "$receipt"
-  exit 0
-fi
-if [ ! -d "$journal/claimed" ]; then
-  printf 'UNSTARTED\n'
-  exit 0
-fi
-jobs=$({
-  squeue --noheader --name "$name" --format '%F|%j' 2>/dev/null || true
-  if [ -s "$journal/started" ]; then
-    started=$(cat "$journal/started")
-    sacct --noheader -X --parsable2 --starttime "${started%T*}" \
-      --user "$(id -un)" --format 'JobID%64,JobName%64' 2>/dev/null || true
-  fi
-} | awk -F'|' -v name="$name" '
-  { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
-    gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2) }
-  $2 == name && $1 ~ /^[0-9]+(_[0-9]+|_\[[0-9,:%-]+\])?$/ {
-    split($1, id, "_"); jobs[id[1]] = 1
-  }
-  END { for (job in jobs) print job }
-')
-if [[ "$jobs" =~ ^[0-9]+$ ]]; then
-  save_receipt "JOB $jobs"
-fi
-if [ -f "$receipt" ]; then
-  cat "$receipt"
-else
-  printf 'UNKNOWN\n'
-fi
-"""
-            args = (journal, name, mode)
-            completed = (
-                self.transport.run_script(body, *args)
-                if self.target.host
-                else self.transport.run(["bash", "-s", "--", *args], input_text=body)
-            )
-            if completed.returncode != 0:
-                detail = (completed.stderr or completed.stdout).strip()
-                raise ExecutionError(f"Slurm submission {name} returned no receipt: {detail}")
-            return completed.stdout.strip()
 
         receipt = "UNSTARTED"
         if close_unsubmitted or recovering:
-            receipt = transact("close" if close_unsubmitted else "recover")
+            receipt = self.transport.slurm_submission_receipt(journal, name, "close" if close_unsubmitted else "recover")
         if receipt == "UNSTARTED":
             directives = self._task_directives(first)
             if any(self._task_directives(task) != directives for task in tasks[1:]):
@@ -2994,7 +3037,7 @@ fi
                 )
             )
             self.transport.deploy_many(tasks, resolved_root=root)
-            receipt = transact("submit", script)
+            receipt = self.transport.slurm_submission_receipt(journal, name, "submit", script)
         kind, _, value = receipt.partition(" ")
         if close_unsubmitted and kind in {"CLOSED", "ERROR"}:
             return ()

@@ -309,14 +309,6 @@ msgstr ""
 "`cancel` cancels the current Slurm attempt without deleting completed, "
 "verified shards."
 
-#: ../../source/command/manual.md:213 275d69500b25472daf128812010784af
-msgid ""
-"`retry` 归档旧 metadata，创建新 attempt，只提交失败、取消、缺失或损坏的 "
-"shard。"
-msgstr ""
-"`retry` archives old metadata, creates a new attempt, and submits only "
-"failed, cancelled, missing, or damaged shards."
-
 #: ../../source/command/manual.md:215 899bc79a37f2404d996cdd16298c5ac2
 msgid "`logs` 获取日志，不改变 operation 或 scheduler 状态。"
 msgstr ""
@@ -397,25 +389,6 @@ msgstr ""
 "uses `neptrain.manual-status.v1` and logs use `neptrain.manual-logs.v1`. The "
 "script-facing fields are `state`, `completed`, `failed`, `total`, `jobs`, "
 "`errors`, `result`, and `next_action`."
-
-#: ../../source/command/manual.md:259 1a80b0b3d49b42f792fe888a14c8b620
-msgid ""
-"只有全部 shard 成功后才会发布最终输出；已有输出默认拒绝覆盖，确认替换时使用 "
-"`--force`。 同一集群共享文件系统上的 array 会自动完成发布；跨平台任务由 "
-"`task status` 或 `task wait` 同步并发布。一次状态检查会把尚未完整落盘的 "
-"shard 结果合并成一个 归档传回，因此任务数增加时不会逐个建立 SSH/SCP 连接；若"
-"上次同步中断， 再次执行相同命令会自动补齐缺少的 `result.json` 和实际结果文"
-"件。`task logs` 也以一次归档传回当前作业的全部调度器日志。"
-msgstr ""
-"NepTrain publishes the final output only after every shard succeeds and "
-"refuses to overwrite an existing output unless `--force` is given. Arrays on "
-"a shared filesystem publish automatically; cross-platform tasks are "
-"synchronized and published by `task status` or `task wait`. A status check "
-"bundles every shard result that is not fully local into one archive, so "
-"increasing the task count does not create one SSH/SCP connection per shard. "
-"If synchronization is interrupted, rerunning the same command fills in "
-"missing `result.json` and result files. `task logs` likewise retrieves all "
-"current scheduler logs in one archive."
 
 #: ../../source/command/manual.md:267 39ea0f414a7e46828f8965b8b59ccb5a
 msgid ""
@@ -499,3 +472,11 @@ msgstr "Checkpoint continuation and cross-generation fine-tuning retain the exis
 
 msgid "本地和远程手动任务都会保存 setup 脚本副本。任务准备完成后修改原脚本不会改变已有任务； 使用修改后的启动环境时，请准备一个新任务。"
 msgstr "Both local and remote manual tasks save a copy of the setup script. Editing the original after preparation does not change an existing task. Prepare a new task to use the updated launch environment."
+
+#: ../../source/command/manual.md:286
+msgid "`retry` 只重提需要重算、且旧执行已确认终止的 shard。仍在排队、运行或调度器暂时无法查询时保留原作业，稍后再检查状态。若提交重试后连接中断，可对同一运行目录再执行 `task retry`；命令先核对原提交回执，确认已有作业号后继续跟踪该作业。"
+msgstr "`retry` resubmits a shard that needs recomputation only after its previous execution is confirmed terminal. A queued or running job, or one whose scheduler cannot currently be reached, is retained. Check its status again later. If the connection drops after a retry submission, repeat `task retry` on the same run directory. It checks the original submission receipt and resumes tracking the job once its ID is confirmed."
+
+#: ../../source/command/manual.md:331
+msgid "全部 shard 校验通过后才发布最终输出。输出路径已存在时，创建新任务须显式指定 `--force` 才可替换。新任务发布到同一路径后，旧任务的 `task status` 和 `task wait` 将保留新结果。当前归属任务的输出若缺失，可用已验证的 shard 重建；若路径已有内容且与已发布哈希不符，会报告冲突。同一共享文件系统上的 array 可自动发布；跨平台任务用 `task status` 或 `task wait` 归档同步缺失的 shard 结果并发布。`task logs` 批量取回当前调度器日志。"
+msgstr "The final output is published after all shards pass verification. If the output path already exists, creating a new task requires explicit `--force` to replace it. After the new task publishes there, `task status` and `task wait` on an older task leave the new result in place. A missing output can be rebuilt from the current owner’s verified shards. Existing content that differs from the published hash is reported as a conflict. Arrays on a shared filesystem can publish automatically. For cross-platform tasks, `task status` or `task wait` fetches missing shard results in an archive and publishes the output. `task logs` retrieves the current scheduler logs in a batch."

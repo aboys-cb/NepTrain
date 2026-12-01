@@ -189,6 +189,7 @@ class GenerationController:
         workflow_id: str,
         *,
         generation_protocol: str = LEGACY_GENERATION_PROTOCOL,
+        read_only_init: bool = False,
     ):
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -210,8 +211,11 @@ class GenerationController:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         self.workflow_id = workflow_id
         self.generation_protocol = generation_protocol
-        with self._lock():
-            self._ledger = self._load()
+        if read_only_init:
+            self._ledger = self._load(create=False)
+        else:
+            with self._lock():
+                self._ledger = self._load()
 
     @contextmanager
     def _lock(self):
@@ -222,10 +226,11 @@ class GenerationController:
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-    def _load(self) -> dict[str, Any]:
+    def _load(self, *, create: bool = True) -> dict[str, Any]:
         if not self.ledger_path.exists():
             ledger = {"version": 1, "workflow_id": self.workflow_id, "generations": {}}
-            self._write(ledger)
+            if create:
+                self._write(ledger)
             return ledger
         ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
         if ledger.get("workflow_id") != self.workflow_id:
@@ -466,6 +471,7 @@ class GenerationController:
             artifact_records[name] = {
                 "path": str(path),
                 "sha256": file_sha256(path),
+                "size": path.stat().st_size,
             }
             resolved_artifacts[name] = path
         stage_record = {

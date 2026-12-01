@@ -7,9 +7,11 @@ Slurm array.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,7 +23,7 @@ import sys
 import tarfile
 import time
 import traceback
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, TextIO
 
 from .xyz import read_atoms, write_extxyz
 
@@ -43,6 +45,7 @@ from .slurm import (
     FAILURE_STATES as _SLURM_FAILURE,
     SlurmScript,
     SlurmSubmissionError,
+    parse_submission_job_id,
     query_job,
     render_script,
     setup_line,
@@ -56,6 +59,7 @@ class ManualTaskError(RuntimeError):
 
 
 _SCHEDULER_MISSING_GRACE_SECONDS = 300.0
+_TERMINAL_SCHEDULER_STATES = _SLURM_FAILURE | {"COMPLETED", "LOST"}
 
 
 @dataclass(frozen=True)
@@ -96,7 +100,7 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _manual_spec(descriptor: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+    spec = {
         key: descriptor.get(key)
         for key in (
             "operation_id",
@@ -111,6 +115,17 @@ def _manual_spec(descriptor: Mapping[str, Any]) -> dict[str, Any]:
             "input_manifest",
         )
     }
+    if "replace_output" in descriptor:
+        spec["replace_output"] = descriptor["replace_output"]
+        spec["previous_output_owner"] = descriptor.get("previous_output_owner")
+    return spec
+
+
+@contextmanager
+def _locked_file(path: Path):
+    with path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield handle
 
 
 def _verify_operation_bundle(root: Path) -> dict[str, Any]:
@@ -248,6 +263,7 @@ def _write_operation(
     kind: str,
     target: ExecutionTarget,
     output: Path,
+    replace_output: bool,
     jobs: Sequence[Mapping[str, Any]],
     max_concurrent: int,
     scientific_input: Mapping[str, Any] | None = None,
@@ -259,6 +275,13 @@ def _write_operation(
         packaged = root / "inputs" / "setup.sh"
         _copy(setup, packaged)
         target = replace(target, setup_script="./inputs/setup.sh" if target.host else str(packaged.resolve()))
+    marker = output.with_name(f".{output.name}.neptrain-owner")
+    previous_owner = None
+    if marker.exists():
+        with _locked_file(marker) as handle:
+            handle.seek(0)
+            owners = handle.read().splitlines()
+            previous_owner = owners[-1] if owners else None
     value = {
         "protocol": "neptrain.manual-operation.v4",
         "operation_id": operation_id,
@@ -268,6 +291,8 @@ def _write_operation(
         "state": "prepared",
         "target": target.to_mapping(),
         "output": str(output.expanduser().resolve()),
+        "replace_output": replace_output,
+        "previous_output_owner": previous_owner,
         "max_concurrent": int(max_concurrent),
         "jobs": [dict(item) for item in jobs],
         "scientific_input": dict(scientific_input or {}),
@@ -360,6 +385,7 @@ def prepare_training(
         kind="train",
         target=target,
         output=output_path,
+        replace_output=force,
         jobs=[{"index": 0, "request": "jobs/000000/request.json"}],
         max_concurrent=1,
     )
@@ -664,6 +690,7 @@ def prepare_labeling(
         kind="label",
         target=target,
         output=output_path,
+        replace_output=force,
         jobs=jobs,
         max_concurrent=max_concurrent,
         scientific_input={
@@ -777,6 +804,7 @@ def prepare_md(
         kind="md",
         target=target,
         output=output_path,
+        replace_output=force,
         jobs=jobs,
         max_concurrent=max_concurrent,
     )
@@ -1563,8 +1591,9 @@ def _final_result_error(
     return None
 
 
-def _collect_unlocked(operation: ManualOperation) -> Path:
-    descriptor = _verify_operation_bundle(operation.root)
+def _collect_unlocked(
+    operation: ManualOperation, descriptor: dict[str, Any], owner_file: TextIO, owner: str | None
+) -> Path:
     _ensure_remote_pointer(operation, descriptor.get("remote_root"))
     output = Path(descriptor["output"])
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1620,6 +1649,12 @@ def _collect_unlocked(operation: ManualOperation) -> Path:
                 )
         else:
             write_extxyz(temporary, frames)
+    # Claim the path before replacing its contents so an interrupted publication
+    # cannot be mistaken for a missing output belonging to an earlier run.
+    if owner != operation.operation_id:
+        owner_file.write(operation.operation_id + "\n")
+        owner_file.flush()
+        os.fsync(owner_file.fileno())
     if output.exists() or output.is_symlink():
         archive = (
             operation.root
@@ -1646,24 +1681,37 @@ def _collect_unlocked(operation: ManualOperation) -> Path:
 
 
 def _collect(operation: ManualOperation) -> Path:
-    lock_path = operation.root / ".collection.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        descriptor = _read_json(operation.descriptor)
-        if descriptor.get("state") == "complete":
-            error = _final_result_error(operation, descriptor)
-            if error is None:
-                return Path(descriptor["result"]["path"])
+    descriptor = _verify_operation_bundle(operation.root)
+    output = Path(descriptor["output"])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with _locked_file(output.with_name(f".{output.name}.neptrain-owner")) as owner_file:
+        descriptor = _verify_operation_bundle(operation.root)
+        owner_file.seek(0)
+        owners = owner_file.read().splitlines()
+        owner = owners[-1] if owners else None
+        exists = output.exists() or output.is_symlink()
+        if descriptor.get("result"):
+            if owner and owner != operation.operation_id:
+                raise ManualTaskError(f"output {output} is now owned by {owner}")
+            if _final_result_error(operation, descriptor) is None:
+                return output
+            if exists:
+                raise ManualTaskError(f"the published output was replaced or changed: {output}")
+        elif owner and owner not in {descriptor.get("previous_output_owner"), operation.operation_id}:
+            raise ManualTaskError(f"output {output} is now owned by {owner}")
+        elif exists and not descriptor.get("replace_output") and owner != operation.operation_id:
+            raise ManualTaskError(f"output already exists: {output}; keeping the existing file")
         if not _all_jobs_completed(operation):
             raise ManualTaskError(
                 "cannot publish or repair an incomplete manual operation"
             )
-        return _collect_unlocked(operation)
+        return _collect_unlocked(operation, descriptor, owner_file, owner)
 
 
 def _publish_if_ready(operation: ManualOperation) -> None:
-    if _all_jobs_completed(operation):
-        _collect(operation)
+    with _locked_file(operation.root / ".control.lock"):
+        if _all_jobs_completed(operation):
+            _collect(operation)
 
 
 def _run_on_target(
@@ -1703,35 +1751,48 @@ def _run_on_target(
 def _slurm_job_state(
     operation: ManualOperation, job_id: str | None
 ) -> tuple[str | None, str | None]:
-    observation = query_job(
-        lambda command: _run_on_target(operation, command),
-        job_id,
-    )
-    return observation.state, observation.error
+    query_errors = []
+
+    def run(command):
+        result = _run_on_target(operation, command)
+        detail = (result.stderr or result.stdout or "").strip()
+        if result.returncode and "invalid job id" not in detail.lower():
+            query_errors.append(detail or f"{command[0]} exited {result.returncode}")
+        return result
+
+    observation = query_job(run, job_id)
+    if query_errors and observation.state not in _SLURM_ACTIVE:
+        return None, "; ".join(query_errors)
+    return observation.state, None
 
 
 def refresh_operation(operation: ManualOperation) -> dict[str, Any]:
+    with _locked_file(operation.root / ".control.lock"):
+        return _refresh_operation(operation)
+
+
+def _refresh_operation(operation: ManualOperation) -> dict[str, Any]:
     _sync_remote_results(operation)
     descriptor = _verify_operation_bundle(operation.root)
     _ensure_remote_pointer(operation, descriptor.get("remote_root"))
     repair_error = None
     if descriptor.get("state") == "complete" and descriptor.get("result"):
-        result_record = descriptor["result"]
-        output = Path(str(result_record.get("path", "")))
-        final_error = _final_result_error(operation, descriptor)
-        if final_error is None:
+        try:
+            output = _collect(operation)
             _ensure_visible_result(operation, output)
-        else:
-            try:
-                _collect(operation)
-                descriptor = _verify_operation_bundle(operation.root)
-            except Exception as error:
-                repair_error = f"{final_error}; automatic repair failed: {error}"
-    scheduler_state = None
+            descriptor = _verify_operation_bundle(operation.root)
+        except (ManualTaskError, OSError, ValueError) as error:
+            repair_error = str(error)
+    pending_retry = descriptor.get("pending_retry")
+    if pending_retry:
+        pending_retry = not _reconcile_manual_retry(operation, descriptor, submit=False)
+    scheduler_state = descriptor.get("terminal_scheduler_state")
     scheduler_error = None
     if (
         operation.target.executor == "slurm"
-        and descriptor.get("state") not in {"complete", "cancelled", "failed"}
+        and descriptor.get("job_id")
+        and not pending_retry and scheduler_state is None
+        and (descriptor.get("state") != "complete" or repair_error)
     ):
         scheduler_state, scheduler_error = _slurm_job_state(
             operation, descriptor.get("job_id")
@@ -1739,8 +1800,10 @@ def refresh_operation(operation: ManualOperation) -> dict[str, Any]:
     changed = False
     if (
         operation.target.executor == "slurm"
-        and descriptor.get("state") in {"submitted", "cancelling"}
+        and descriptor.get("job_id")
+        and descriptor.get("state") in {"submitted", "cancelling", "failed"}
         and scheduler_state is None
+        and scheduler_error is None
     ):
         missing_since = descriptor.get("scheduler_missing_since")
         if missing_since is None:
@@ -1760,11 +1823,18 @@ def refresh_operation(operation: ManualOperation) -> dict[str, Any]:
                 or "job remained absent from squeue and sacct beyond the "
                 "scheduler accounting grace period"
             )
-    elif scheduler_state is not None:
+    else:
         if descriptor.pop("scheduler_missing_since", None) is not None:
             changed = True
         if descriptor.pop("scheduler_missing_observations", None) is not None:
             changed = True
+
+    if (
+        scheduler_state in _TERMINAL_SCHEDULER_STATES
+        and not descriptor.get("terminal_scheduler_state")
+    ):
+        descriptor["terminal_scheduler_state"] = scheduler_state
+        changed = True
 
     states = []
     errors = []
@@ -1836,7 +1906,10 @@ def refresh_operation(operation: ManualOperation) -> dict[str, Any]:
                         "error": "job was cancelled before producing a valid result",
                     }
                 )
-    if descriptor.get("state") == "cancelled":
+    if pending_retry:
+        state = "submitting"
+        reason = "Retry receipt is unconfirmed; task retry reconciles the same submission."
+    elif descriptor.get("state") == "cancelled":
         state = "cancelled"
         reason = f"{states.count('COMPLETED')}/{operation.shard_count} jobs completed before cancellation"
     elif cancellation_requested:
@@ -1848,6 +1921,12 @@ def refresh_operation(operation: ManualOperation) -> dict[str, Any]:
     elif repair_error:
         state = "damaged"
         reason = repair_error
+    elif (
+        errors and operation.target.executor == "slurm" and descriptor.get("job_id")
+        and scheduler_state not in _TERMINAL_SCHEDULER_STATES
+    ):
+        state = "running" if scheduler_state == "RUNNING" else "submitted"
+        reason = "some shards failed; waiting for the current Slurm attempt to end"
     elif errors:
         state = "failed"
         reason = f"{len(errors)} of {operation.shard_count} jobs failed"
@@ -1893,9 +1972,11 @@ def refresh_operation(operation: ManualOperation) -> dict[str, Any]:
     if changed:
         atomic_write_json(operation.descriptor, descriptor)
     next_action = None
-    if state in {"prepared", "submitted", "running", "cancelling"}:
+    if pending_retry:
+        next_action = f"neptrain task retry {shlex.quote(str(operation.root))}"
+    elif state in {"prepared", "submitted", "running", "cancelling"}:
         next_action = f"neptrain task wait {shlex.quote(str(operation.root))}"
-    elif state in {"failed", "cancelled", "damaged"}:
+    elif state in {"failed", "cancelled", "damaged"} and states.count("COMPLETED") != operation.shard_count:
         next_action = f"neptrain task retry {shlex.quote(str(operation.root))}"
     return {
         "protocol": "neptrain.manual-status.v1",
@@ -1903,15 +1984,15 @@ def refresh_operation(operation: ManualOperation) -> dict[str, Any]:
         "kind": operation.kind,
         "state": state,
         "reason": reason,
-        "job_id": descriptor.get("job_id"),
-        "scheduler_state": scheduler_state,
+        "job_id": None if pending_retry else descriptor.get("job_id"),
+        "scheduler_state": None if pending_retry else scheduler_state,
         "scheduler_error": scheduler_error,
         "completed": states.count("COMPLETED"),
         "failed": len(errors),
         "total": operation.shard_count,
         "result": (
             descriptor.get("result", {}).get("path")
-            if isinstance(descriptor.get("result"), Mapping)
+            if state == "complete" and isinstance(descriptor.get("result"), Mapping)
             else None
         ),
         "remote_directory": descriptor.get("remote_root"),
@@ -1957,7 +2038,12 @@ def wait_operation(
 
 
 def cancel_operation(operation: ManualOperation) -> dict[str, Any]:
-    status = refresh_operation(operation)
+    with _locked_file(operation.root / ".control.lock"):
+        return _cancel_operation(operation)
+
+
+def _cancel_operation(operation: ManualOperation) -> dict[str, Any]:
+    status = _refresh_operation(operation)
     if status["state"] == "complete":
         raise ManualTaskError("operation is already complete")
     if status["state"] == "cancelled":
@@ -1968,13 +2054,13 @@ def cancel_operation(operation: ManualOperation) -> dict[str, Any]:
     ):
         raise ManualTaskError("operation has already failed; use task retry")
     descriptor = _read_json(operation.descriptor)
-    job_id = descriptor.get("job_id")
+    job_id = status["job_id"]
     if not job_id:
         raise ManualTaskError("operation has no submitted Slurm job")
     _progress(f"{operation.kind}: cancelling Slurm job {job_id}")
     completed = _run_on_target(operation, ["scancel", str(job_id)])
     if completed.returncode != 0:
-        refreshed = refresh_operation(operation)
+        refreshed = _refresh_operation(operation)
         if refreshed["state"] in {"complete", "failed", "cancelled"}:
             return refreshed
         if refreshed.get("scheduler_state") is not None:
@@ -1991,18 +2077,29 @@ def cancel_operation(operation: ManualOperation) -> dict[str, Any]:
         ).strip()
     descriptor.setdefault("cancellations", []).append(cancellation)
     atomic_write_json(operation.descriptor, descriptor)
-    return refresh_operation(operation)
+    return _refresh_operation(operation)
 
 
 def retry_failed(operation: ManualOperation) -> dict[str, Any]:
+    with _locked_file(operation.root / ".control.lock"):
+        return _retry_failed(operation)
+
+
+def _retry_failed(operation: ManualOperation) -> dict[str, Any]:
     if operation.target.executor != "slurm":
         raise ManualTaskError("retry is only needed for submitted Slurm operations")
-    status = refresh_operation(operation)
+    descriptor = _verify_operation_bundle(operation.root)
+    if descriptor.get("pending_retry"):
+        _reconcile_manual_retry(operation, descriptor, submit=True)
+        return _refresh_operation(operation)
+    status = _refresh_operation(operation)
     if status["state"] == "cancelling":
         raise ManualTaskError(
             "cancellation is not terminal yet; wait for task status to report "
             "cancelled before retrying"
         )
+    if not status["job_id"] or status["scheduler_state"] not in _TERMINAL_SCHEDULER_STATES:
+        raise ManualTaskError("cannot retry until the current Slurm attempt is confirmed terminal")
     descriptor = _verify_operation_bundle(operation.root)
     failed = [
         index
@@ -2019,7 +2116,7 @@ def retry_failed(operation: ManualOperation) -> dict[str, Any]:
             "and run task status again"
         )
     remote = descriptor.get("remote_root") or str(operation.root)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     result_entry = _result_filename(operation.kind)
     retry_entries = ["execution.json", "result.json", result_entry]
     retry_entries.append("calculation")
@@ -2056,27 +2153,54 @@ def retry_failed(operation: ManualOperation) -> dict[str, Any]:
                 shutil.move(str(path), attempt / name)
     script = operation.root / "retry.sbatch"
     script.write_text(_slurm_script(operation, remote, failed), encoding="utf-8")
-    if operation.target.host:
-        _progress(f"{operation.kind}: uploading retry submission script")
-        transport.copy(
-            script,
-            f"{operation.target.host}:{remote}/retry.sbatch",
-            check=True,
-        )
-        _progress(f"{operation.kind}: submitting failed jobs for retry")
-    job_id = _submit_slurm_script(operation, remote, "retry.sbatch")
+    descriptor["pending_retry"] = {
+        "name": "nt-retry-" + canonical_sha256([operation.operation_id, stamp])[:20],
+        "indices": failed,
+        "script_sha256": file_sha256(script),
+    }
+    atomic_write_json(operation.descriptor, descriptor)
+    _reconcile_manual_retry(operation, descriptor, submit=True)
+    return _refresh_operation(operation)
+
+
+def _reconcile_manual_retry(operation: ManualOperation, descriptor: dict, *, submit: bool) -> bool:
+    intent = descriptor["pending_retry"]
+    name = intent["name"]
+    root = descriptor.get("remote_root") or str(operation.root)
+    journal = f"{root}/.{name}"
+    script = ""
+    if submit:
+        path = operation.root / "retry.sbatch"
+        script = path.read_text(encoding="utf-8")
+        if hashlib.sha256(script.encode()).hexdigest() != intent["script_sha256"]:
+            raise ManualTaskError(f"Retry script changed after preparation: {path}")
+    receipt = ExecutionTransport(operation.target).slurm_submission_receipt(
+        journal, name, "submit" if submit else "recover", script,
+    )
+    kind, _, value = receipt.partition(" ")
+    if kind == "ERROR":
+        descriptor.pop("pending_retry")
+        atomic_write_json(operation.descriptor, descriptor)
+        raise ManualTaskError(f"Slurm rejected retry: {value}")
+    job_id = parse_submission_job_id(value) if kind == "JOB" else None
+    if job_id is None:
+        if submit:
+            raise ManualTaskError(f"Retry receipt is unconfirmed; check {journal} or repeat task retry.")
+        return False
+    descriptor.pop("pending_retry")
     _progress(f"{operation.kind}: submitted retry job {job_id}")
     descriptor["state"] = "submitted"
     descriptor["job_id"] = job_id
+    descriptor.pop("terminal_scheduler_state", None)
     descriptor.pop("cancelled_at", None)
     descriptor.pop("scheduler_missing_since", None)
     descriptor.pop("scheduler_missing_observations", None)
     descriptor.pop("collection_error", None)
     descriptor["attempts"].append(
-        {"submitted_at": _now(), "job_id": job_id, "indices": failed}
+        {"submitted_at": _now(), "job_id": job_id, "indices": intent["indices"]}
     )
     atomic_write_json(operation.descriptor, descriptor)
-    return refresh_operation(operation)
+    return True
 
 
 def operation_logs(operation: ManualOperation) -> list[str]:

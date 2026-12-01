@@ -167,9 +167,10 @@ neptrain task retry runs/label-...
 neptrain task cancel runs/label-...
 ```
 
-The final output is published only after every shard passes identity, order,
-and artifact validation. Existing output is not overwritten unless `--force`
-is given.
+Every shard must pass identity, order and artifact checks before publication.
+Use `--force` on a new task to replace an existing output. Once the new task
+publishes, checking the older task leaves the new output in place. The current
+owner can rebuild a missing output from its verified shards.
 
 ## Automated workflow
 
@@ -212,18 +213,25 @@ Inspect and control it with:
 ```bash
 neptrain workflow status workflow --jobs
 neptrain workflow status workflow --details
+neptrain workflow status workflow --verify
 neptrain workflow resume workflow
-neptrain workflow restart workflow --generation 3 --from label --dry-run
+neptrain workflow restart workflow --from label --dry-run
 neptrain workflow stop workflow
 neptrain workflow extend workflow 15
 ```
 
 Use `--json` for machine-readable control output. Stop the controller before
 extending the budget. Use `stop workflow --keep-jobs` to retain submitted jobs.
-`extend workflow 15` sets the total sampling budget to 15. Follow the printed
-next action to start or resume.
+`extend workflow 15` sets the total sampling budget to 15 and reports the
+committed increase and configuration changes. For batch scripts, `run`, `resume`
+and `restart` accept `--foreground` to wait for the controller exit code and
+`--poll-interval SECONDS` to set its polling interval (at least 0.2 seconds).
 
-Before a stage restart, NepTrain refreshes unconfirmed job states. If a cluster fault leaves a job stuck in cleanup, `workflow restart ... --force` abandons that attempt and uses a new task directory; late results are ignored. Stop the controller first. Old jobs are not cancelled by this flag and may still consume resources. Add `--dry-run` to preview without changes; see the [recovery guide](docs/source/command/workflow.md).
+For a stalled workflow, edit the run directory's `project.yaml`, then preview
+the stage restart. The preview lists pending edits, stages to rerun and tasks
+to retain, collect or resubmit. Optional `--generation N` checks the latest
+entered generation. Use `--force` only when an old attempt's exit cannot be
+confirmed. That job may continue to consume resources. See the [recovery guide](docs/source/command/workflow.md).
 
 Workflow status shows the current stage, dataset growth, training progress, and
 MD progress as a ps range with readable-trajectory counts. It shows the latest
@@ -231,7 +239,8 @@ three new-label evaluations, convergence thresholds and coverage gaps, plus plot
 paths. `--details` adds all evaluations and optional test diagnostics; `--jobs`
 groups batches by generation, stage, attempt, and target. Job observations are
 cached and have their own timestamps; reading workflow status does not query the
-scheduler. `--json` retains individual records for scripts.
+scheduler. Routine status checks file metadata. Use `--verify` to recompute
+recorded content hashes. `--json` retains individual records for scripts.
 
 NepTrain accepts only `schema_version: 8`. Unknown fields and legacy project
 formats fail explicitly instead of being migrated silently.

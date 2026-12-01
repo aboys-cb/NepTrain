@@ -186,9 +186,8 @@ neptrain label selected.xyz \
   -o labeled.xyz
 ```
 
-所有 shard 成功后才会按原输入顺序发布最终 `labeled.xyz`。失败时保留成功结果，但
-不会把部分结果伪装成完整输出。已有结果默认不会被覆盖；确认替换时显式加
-`--force`。
+所有 shard 校验通过后，才按原输入顺序发布最终 `labeled.xyz`。新任务要替换已有输出时显式加
+`--force`。新任务发布后，查询旧任务会保留新结果。当前归属任务的输出缺失时，可从已验证的 shard 重建。
 
 VASP 必须同时提供 `--potcar-manifest`，其中逐元素固定相对 `POTCAR` 路径、
 SHA256、精确 `TITEL`、势函数族和发行版本。ABACUS 使用
@@ -348,7 +347,7 @@ neptrain workflow run workflow
 输出目录默认使用 `workflow.id`，也可用 `--output` 覆盖。Controller 默认脱离终端，
 不占计算节点，也不依赖 Slurm `afterok`。
 
-阶段重启前会刷新尚未确认退出的作业状态。集群故障导致作业一直停留在清理状态时，可在停止主控制器后用 `workflow restart ... --force` 放弃旧 attempt，新任务使用独立目录，旧结果不再合并。此选项不取消旧作业，也不保证释放资源；加 `--dry-run` 可只读预览。详见[恢复指南](docs/source/command/workflow.md)。
+状态为 `stalled` 时，先排查故障。编辑运行目录的 `project.yaml` 后，使用阶段重启预览核对配置、文件，以及保留、待收集和需重提的任务。默认选择最近已开始的代次，`--generation N` 可额外核对代数。集群无法确认旧作业退出时，`--force` 可放弃该 attempt；旧作业仍可能占用资源。详见[恢复指南](docs/source/command/workflow.md)。
 
 日常控制：
 
@@ -356,13 +355,17 @@ neptrain workflow run workflow
 neptrain workflow status workflow
 neptrain workflow status workflow --jobs
 neptrain workflow status workflow --details
+neptrain workflow status workflow --verify
 neptrain workflow resume workflow
+neptrain workflow restart workflow --from label --dry-run
 neptrain workflow stop workflow
 neptrain workflow extend workflow 15
 ```
 
-上述控制命令默认输出可读摘要；脚本解析请加 `--json`。`extend workflow 15` 表示把采样总代数改成 15，
-不是再增加 15 代；随后按输出提示启动或恢复。
+日常 `status` 使用文件元数据；排查内容损坏时加 `--verify` 重算记录的哈希。脚本用 `--json` 读取结果。
+`extend workflow 15` 把采样总预算设为 15，并返回本次实际增量及同时接纳的配置变更。
+批处理脚本可给 `run`、`resume` 或 `restart` 加 `--foreground` 等待控制器退出，也可用
+`--poll-interval SECONDS` 指定本次轮询间隔（至少 0.2 秒）。
 
 `stop` 默认同时停止 workflow Controller，并取消当前排队或运行的计算任务。取消记录
 会写入 workflow 历史；以后恢复时会为该阶段创建新的可追踪 attempt。

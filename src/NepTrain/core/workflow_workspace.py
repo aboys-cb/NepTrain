@@ -45,6 +45,10 @@ _PUBLICATION_FILENAMES = (
 )
 
 
+class WorkflowLayoutError(ValueError):
+    """A workflow layout marker is unreadable or incompatible."""
+
+
 def final_check_lines(checks):
     lines = []
     for check in checks:
@@ -167,11 +171,14 @@ class WorkflowWorkspace:
                 candidate = candidate.parent.parent
         layout = candidate / ".neptrain" / "layout.json"
         if layout.is_file():
-            value = json.loads(layout.read_text(encoding="utf-8"))
-            version = int(value.get("version", 0))
-            if value.get("layout") != "neptrain.workflow" or version != _LAYOUT_VERSION:
-                raise ValueError(f"unsupported workflow layout: {layout}")
-            return cls(candidate)
+            try:
+                value = json.loads(layout.read_text(encoding="utf-8"))
+                if (isinstance(value, dict) and value.get("layout") == "neptrain.workflow"
+                        and int(value.get("version", 0)) == _LAYOUT_VERSION):
+                    return cls(candidate)
+            except (ValueError, TypeError, OverflowError) as error:
+                raise WorkflowLayoutError(f"invalid workflow layout {layout}: {error}") from error
+            raise WorkflowLayoutError(f"unsupported workflow layout: {layout}")
         raise FileNotFoundError(f"NepTrain workflow does not exist: {candidate}")
 
     @property
@@ -237,6 +244,10 @@ class WorkflowWorkspace:
     @property
     def controller_lock(self) -> Path:
         return self.internal_dir / ".controller.lock"
+
+    @property
+    def restart_checkpoint(self) -> Path:
+        return self.internal_dir / ".restart-pending"
 
     @property
     def controller_pid(self) -> Path:
@@ -703,6 +714,7 @@ class WorkflowWorkspace:
         publication: Mapping[str, Any],
         *,
         check_projection: bool,
+        verify: bool = True,
     ) -> list[str]:
         issues: list[str] = []
         directory = Path(str(publication.get("directory", "")))
@@ -744,7 +756,7 @@ class WorkflowWorkspace:
                 != int(record.get("size", -1))
                 or not path.is_file()
                 or path.stat().st_size != int(record.get("size", -1))
-                or file_sha256(path) != record.get("sha256")
+                or (verify and file_sha256(path) != record.get("sha256"))
             ):
                 issues.append(f"accepted result drifted: {name} ({path})")
         if not check_projection:

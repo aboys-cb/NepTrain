@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -31,6 +32,7 @@ from .config import (
     DEFAULT_MAX_CONCURRENT,
     DEFAULT_STRUCTURES_PER_LABEL_JOB,
     load_config,
+    validated_poll_interval,
 )
 from .execution import (
     ExecutionError,
@@ -128,6 +130,31 @@ def _record_matches(record: Mapping[str, Any]) -> bool:
     return digest == record.get("sha256")
 
 
+def _freeze_input(cache: Path, record: Mapping[str, Any]) -> Path:
+    source = Path(record["path"])
+    target = cache / record["sha256"] / source.name
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+            staged = Path(temporary) / source.name
+            if record.get("kind") == "directory":
+                shutil.copytree(source, staged)
+            else:
+                shutil.copy2(source, staged)
+            if not _record_matches({**record, "path": staged}):
+                raise ControllerError(f"Prepared input changed while copying: {source}")
+            try:
+                staged.rename(target)
+                return target
+            except OSError:
+                if not target.exists():
+                    raise
+                # Another controller may have materialized the same digest.
+    if not _record_matches({**record, "path": target}):
+        raise ControllerError(f"Accepted workflow input is damaged: {target}")
+    return target
+
+
 def _plan(path: Path) -> GenerationPlan:
     value = _read_json(path, role="generation plan")
     return GenerationPlan(**value)
@@ -167,8 +194,9 @@ def _process_matches(pid: int, project: Path) -> bool:
 
 def controller_running(project: str | Path) -> bool:
     workspace = WorkflowWorkspace.locate(project)
-    workspace.controller_lock.parent.mkdir(parents=True, exist_ok=True)
-    with workspace.controller_lock.open("a+", encoding="utf-8") as handle:
+    if not workspace.controller_lock.exists():
+        return False
+    with workspace.controller_lock.open("r+", encoding="utf-8") as handle:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -205,6 +233,7 @@ class RestartPlan:
     retried_tasks: int = 0
     force: bool = False
     unconfirmed_jobs: tuple[Mapping[str, Any], ...] = ()
+    collectable_tasks: int = 0
 
 
 class _WorkflowExecutions:
@@ -357,17 +386,21 @@ class PersistentController(_WorkflowExecutions):
         *,
         executor_factory: ExecutorFactory = executor_for,
         _sampling_restart: bool = False,
+        _allow_config_edits: bool = False,
+        _reviewed_manifest: Mapping[str, Any] | None = None,
+        freeze_inputs: bool = True,
     ):
         self.workspace = WorkflowWorkspace.locate(project)
         if self.workspace.version != 4:
             raise ControllerError(
                 "persistent controllers require workflow layout v4"
             )
-        from .workflow import WorkflowError, _normalise_manifest
+        from .workflow import WorkflowError, _normalise_manifest, _resolved_config
         from .workflow_config import WorkflowConfigError, check_finalization_policy, inspect_config, inspect_setup_changes
 
         try:
             self.manifest = _normalise_manifest(
+                _reviewed_manifest if _reviewed_manifest is not None else
                 _read_json(self.workspace.manifest, role="workflow manifest"),
                 self.workspace.manifest,
             )
@@ -379,17 +412,20 @@ class PersistentController(_WorkflowExecutions):
             )
         try:
             inspect_config(self.manifest["config"], sampling_restart=_sampling_restart)
-            if inspect_setup_changes(self.manifest) and not _sampling_restart:
+            if inspect_setup_changes(self.manifest) and not (_sampling_restart or _allow_config_edits):
                 raise WorkflowConfigError(
                     "Launch scripts have unapplied edits; use workflow resume to review and apply them."
                 )
         except WorkflowConfigError as error:
             raise ControllerError(str(error)) from error
-        if not _sampling_restart and not _record_matches(self.manifest["config"]):
+        if not (_sampling_restart or _allow_config_edits) and not _record_matches(self.manifest["config"]):
             raise ControllerError(
                 "Project has unapplied configuration edits; use workflow resume "
                 "(or workflow run for a prepared workflow) to review and apply them."
             )
+        accepted_paths: dict[str, str] = {}
+        self.accepted_input_hashes: dict[Path, str] = {}
+        skipped_optional = set()
         for record in [
             self.manifest["initial_training"],
             *self.manifest.get("plans", []),
@@ -397,20 +433,36 @@ class PersistentController(_WorkflowExecutions):
         ]:
             # Planning/reopening only; snapshots below still validate old launch inputs.
             # The public restart adopts edited inputs after discarding sampling evidence.
-            if _sampling_restart and record.get("role", "").startswith("execution_setup_"):
+            if (_sampling_restart or _allow_config_edits) and record.get("role", "").startswith("execution_setup_"):
                 continue
             if record.get("role") in {"training_test", "evaluation_validation"}:
                 issue = optional_dataset_issue(Path(record["path"]), role=record["role"])
                 if issue:
                     logging.getLogger(__name__).warning(issue)
+                    skipped_optional.add(record["role"])
                     continue
             if not _record_matches(record):
                 raise ControllerError(
                     f"prepared workflow artifact drifted: {record['path']}"
                 )
+            role = record.get("role", "")
+            science_input = record is self.manifest["initial_training"] or (role and not role.startswith("execution_setup_"))
+            if freeze_inputs and science_input:
+                frozen = _freeze_input(self.workspace.internal_dir / "accepted-inputs", record)
+                accepted_paths[str(Path(record["path"]).resolve())] = str(frozen)
+                self.accepted_input_hashes[frozen] = record["sha256"]
         self.workflow_id = str(self.manifest["workflow_id"])
         try:
-            self.config, _ = load_config(self.workspace.project_file)
+            config_path = self.workspace.project_file
+            if not (_sampling_restart or _allow_config_edits) and self.manifest["config"].get("snapshot"):
+                config_path = self.workspace.root / self.manifest["config"]["snapshot"]
+            self.config, _ = load_config(config_path)
+            if "training_test" in skipped_optional:
+                self.config.get("training", {}).pop("test_path", None)
+            if "evaluation_validation" in skipped_optional:
+                self.config.get("evaluation", {}).pop("validation_path", None)
+            if freeze_inputs:
+                self.config = _resolved_config(self.config, self.workspace.root, accepted_paths)
         except ConfigError as error:
             raise ControllerError(f"invalid project configuration: {error}") from error
         if self.manifest.get("convergence_revision"):
@@ -425,10 +477,12 @@ class PersistentController(_WorkflowExecutions):
             self.manifest.get("convergence_revision", 0)
         )
         self.plans = tuple(_plan(Path(item["path"])) for item in self.manifest["plans"])
-        self.initial_training = Path(self.manifest["initial_training"]["path"])
+        initial = self.manifest["initial_training"]["path"]
+        self.initial_training = Path(accepted_paths.get(str(Path(initial).resolve()), initial))
         self.generation_controller = GenerationController(
             self.workspace.root,
             self.workflow_id,
+            read_only_init=_allow_config_edits,
             generation_protocol=str(
                 self.manifest.get(
                     "generation_protocol", LEGACY_GENERATION_PROTOCOL
@@ -448,6 +502,7 @@ class PersistentController(_WorkflowExecutions):
                 snapshot = self.workspace.root / record["snapshot"]
                 if not snapshot.is_file() or file_sha256(snapshot) != record["sha256"]:
                     raise ControllerError(f"Saved launch script is missing or damaged: {snapshot}")
+                self.accepted_input_hashes[snapshot] = record["sha256"]
                 self.targets[name] = replace(self.targets[name], setup_script=str(snapshot))
         self.config["_diagnosis_releases"] = self.state.get("diagnosis_releases", {})
         self._check_committed_current = True
@@ -589,6 +644,7 @@ class PersistentController(_WorkflowExecutions):
             workflow_root=self.workspace.root,
             workflow_id=self.workflow_id,
             workflow_instance_id=self.manifest["instance_id"],
+            accepted_input_hashes=self.accepted_input_hashes,
             generation=generation,
             stage="select",
             attempt=new_attempt,
@@ -833,6 +889,7 @@ class PersistentController(_WorkflowExecutions):
                 initial_training=self.initial_training,
                 context=context,
                 workflow_instance_id=self.manifest["instance_id"],
+                accepted_input_hashes=self.accepted_input_hashes,
                 stage_input=stage_input,
             )
             name = (
@@ -1792,6 +1849,7 @@ class PersistentController(_WorkflowExecutions):
                     initial_training=self.initial_training,
                     context=context,
                     workflow_instance_id=self.manifest["instance_id"],
+                    accepted_input_hashes=self.accepted_input_hashes,
                     stage_input={
                         "route_id": spec["route_id"],
                         "attempt_ids": [spec["attempt_id"]],
@@ -1890,6 +1948,7 @@ class PersistentController(_WorkflowExecutions):
             initial_training=self.initial_training,
             context=context,
             workflow_instance_id=self.manifest["instance_id"],
+            accepted_input_hashes=self.accepted_input_hashes,
             stage_input=(
                 {"empty_selection": True}
                 if empty_label
@@ -2011,6 +2070,7 @@ class PersistentController(_WorkflowExecutions):
                         workflow_root=self.workspace.root,
                         workflow_id=self.workflow_id,
                         workflow_instance_id=self.manifest["instance_id"],
+                        accepted_input_hashes=self.accepted_input_hashes,
                         generation=plan.generation,
                         stage=str(current["stage"]),
                         attempt=new_attempt,
@@ -2118,7 +2178,7 @@ class PersistentController(_WorkflowExecutions):
         return current
 
     def plan_restart(
-        self, *, generation: int, from_stage: str,
+        self, *, generation: int | None = None, from_stage: str,
         task_scope: str = "failed", force: bool = False,
     ) -> RestartPlan:
         """Inspect execution state and preview a restart without writing anything."""
@@ -2130,7 +2190,7 @@ class PersistentController(_WorkflowExecutions):
     def _plan_restart(
         self,
         *,
-        generation: int,
+        generation: int | None = None,
         from_stage: str,
         task_scope: str = "failed",
         force: bool = False,
@@ -2146,6 +2206,10 @@ class PersistentController(_WorkflowExecutions):
             for key, value in records.items()
             if isinstance(value, Mapping) and value.get("stages") is not None
         )
+        if not entered:
+            raise ControllerError("no generation has started")
+        if generation is None:
+            generation = entered[-1]
         if generation not in entered:
             raise ControllerError(f"generation {generation} has not started")
         if generation != entered[-1]:
@@ -2190,6 +2254,7 @@ class PersistentController(_WorkflowExecutions):
         current = self._inspect_restart_current()
         unconfirmed = []
         preserved_tasks = 0
+        collectable_tasks = 0
         retried_tasks = 0
         if current is not None:
             current_generation = int(current.get("generation", -1))
@@ -2221,20 +2286,14 @@ class PersistentController(_WorkflowExecutions):
                         "or use --force to abandon these attempts and start in new directories. "
                         "--force does not cancel old jobs; they may still consume resources."
                     )
-            if (
-                task_scope == "failed"
-                and current_stage == from_stage
-                and current.get("kind") == "task_group"
-            ):
-                tasks = list(current.get("tasks", []))
-                preserved_tasks = sum(
-                    bool(item.get("collected_bundle")) for item in tasks
-                )
-                retried_tasks = len(tasks) - preserved_tasks
-                if retried_tasks == 0:
-                    raise ControllerError(
-                        f"{from_stage} has no failed or unfinished tasks to retry"
-                    )
+            if current_stage == from_stage and current.get("kind") == "task_group":
+                tasks = current["tasks"]
+                if task_scope == "failed":
+                    preserved_tasks = sum(bool(item.get("collected_bundle")) for item in tasks)
+                    collectable_tasks = sum(self._awaiting_collection(item) for item in tasks)
+                    if preserved_tasks == len(tasks):
+                        raise ControllerError(f"{from_stage} has no failed or unfinished tasks to retry")
+                retried_tasks = len(tasks) - preserved_tasks - collectable_tasks
 
         return RestartPlan(
             generation=generation,
@@ -2243,15 +2302,21 @@ class PersistentController(_WorkflowExecutions):
             reused_stages=tuple(sequence[:start]),
             restarted_stages=tuple(sequence[start:]),
             preserved_tasks=preserved_tasks,
+            collectable_tasks=collectable_tasks,
             retried_tasks=retried_tasks,
             force=force,
             unconfirmed_jobs=tuple(unconfirmed),
         ), current
 
+    @staticmethod
+    def _awaiting_collection(item: Mapping[str, Any]) -> bool:
+        return bool(item.get("handle") and not item.get("collected_bundle")
+                    and not item.get("terminal_failure") and item.get("observed_state") == "completed")
+
     def restart_from(
         self,
         *,
-        generation: int,
+        generation: int | None = None,
         from_stage: str,
         task_scope: str = "failed",
         force: bool = False,
@@ -2264,6 +2329,11 @@ class PersistentController(_WorkflowExecutions):
             task_scope=task_scope,
             force=force,
         )
+        return self._apply_restart(plan, current)
+
+    def _apply_restart(self, plan: RestartPlan, current: dict[str, Any] | None) -> RestartPlan:
+        """Apply the scheduler observations validated under the workflow control lock."""
+        generation, from_stage, task_scope = plan.generation, plan.from_stage, plan.task_scope
         generation_plan = next(
             item for item in self.plans if item.generation == generation
         )
@@ -2274,6 +2344,31 @@ class PersistentController(_WorkflowExecutions):
             and current.get("stage") == from_stage
             and current.get("kind") == "task_group"
         )
+
+        if retry_current_group and plan.collectable_tasks:
+            for item in current["tasks"]:
+                if not self._awaiting_collection(item):
+                    continue
+                handle = ExecutionHandle.from_mapping(item["handle"])
+                try:
+                    bundle = self.executor_factory(self._task_target(item)).collect(handle)
+                    try:
+                        result, _ = load_stage_result(bundle)
+                    except ExecutionError as error:
+                        raise PermanentExecutionError(str(error)) from error
+                    if result["task_id"] != item["task_id"]:
+                        raise PermanentExecutionError("collected result belongs to another task")
+                except PermanentExecutionError as error:
+                    item.update(failure_kind="result_validation_failure", detail=str(error))
+                    plan = replace(plan, retried_tasks=plan.retried_tasks + 1,
+                                   collectable_tasks=plan.collectable_tasks - 1)
+                    continue
+                except (ExecutionError, OSError) as error:
+                    raise ControllerError(f"Could not collect job {handle.execution_id}; retry restart: {error}") from error
+                item.update(collected_bundle=str(bundle), completed_at=_now())
+                self._publish_calculation_link(generation=generation, stage=from_stage,
+                                              bundle=Path(bundle), grouped=True,
+                                              link_name_override=item.get("display_name"))
 
         try:
             self.generation_controller.reopen_from(
@@ -2487,9 +2582,11 @@ def run_controller(project: str | Path, *, poll_interval: float | None = None) -
     interval = poll_interval
     if interval is None:
         config, _ = load_config(workspace.project_file)
-        interval = float(config.get("execution", {}).get("poll_interval", 30.0))
-    if interval < 0.2:
-        raise ControllerError("execution.poll_interval must be at least 0.2 seconds")
+        interval = config.get("execution", {}).get("poll_interval", 30.0)
+    try:
+        interval = validated_poll_interval(interval)
+    except ConfigError as error:
+        raise ControllerError(str(error)) from error
     stop_event = threading.Event()
     stop_signals: list[int] = []
 
@@ -2511,6 +2608,8 @@ def run_controller(project: str | Path, *, poll_interval: float | None = None) -
                 raise ControllerError(
                     "workflow controller is already running"
                 ) from error
+            if workspace.restart_checkpoint.exists():
+                raise ControllerError("An interrupted restart must be recovered with workflow resume or workflow restart before launching a controller.")
             workspace.controller_pid.write_text(
                 f"{os.getpid()}\n", encoding="utf-8"
             )
@@ -2655,7 +2754,7 @@ def run_controller(project: str | Path, *, poll_interval: float | None = None) -
                         "coverage_exhausted", "diagnosis_required",
                     }:
                         return 0 if tick.state == "complete" else 2
-                    stop_event.wait(interval)
+                    stop_event.wait(min(interval, threading.TIMEOUT_MAX))
                 # A stop request is recorded on disk by stop_controller(); the
                 # same SIGTERM without that marker comes from outside the
                 # workflow (site reaper, node shutdown, ...) and is reported.
@@ -2732,6 +2831,8 @@ def start_controller(
     poll_interval: float | None = None,
 ) -> int:
     workspace = WorkflowWorkspace.locate(project)
+    if workspace.restart_checkpoint.exists():
+        raise ControllerError("An interrupted restart must be recovered with workflow resume or workflow restart before launching a controller.")
     if controller_running(workspace.root):
         raise ControllerError("workflow controller is already running")
     if foreground:

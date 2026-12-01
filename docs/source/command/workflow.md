@@ -631,10 +631,7 @@ train → explore → select → label → evaluate → update
 `adaptive_v2` 目录继续保留原来的 `evaluate/diagnose/merge` stage 和路径；
 新版本按 manifest 中已经固化的 protocol 读取，不会重命名或混写旧目录。
 
-使用原始项目 YAML 和使用运行目录启动，都要求运行目录处于 `prepared` 状态。
-`workflow resume <目录>` 只用于已经启动过的暂停、失败、中断或可修复损坏状态；
-对 prepared 目录会明确要求使用 `run`。失败目录再次执行 `run` 也会被拒绝并指向
-`resume`，因此“首次启动”和“恢复”不会共享一条含糊路径。
+从项目 YAML 或运行目录首次启动都要求状态为 `prepared`。暂停、失败或中断后用 `resume`。在批处理脚本中，给 `run`、`resume` 或 `restart` 加 `--foreground` 可等待控制器退出并取得退出码。三条命令均支持用 `--poll-interval SECONDS` 覆盖本次轮询间隔（有限数，至少 0.2 秒）。只准备目录时单独使用 `--prepare-only`。
 
 ## 状态与恢复
 
@@ -648,9 +645,7 @@ neptrain workflow stop workflow
 neptrain workflow extend workflow 15
 ```
 
-`resume` 延续 Controller 当前记录的执行意图，不回退已经提交到 ledger 的科学阶段。
-需要明确重算本代某个阶段时使用 `restart`。先用 `--dry-run` 查看复用和重算范围，
-确认后去掉该选项执行：
+`resume` 从已有记录继续执行。状态为 `stalled` 时，先检查该阶段日志并修正原因，再用 `restart --from STAGE --dry-run` 检查最近已开始代次的重算范围。可选的 `--generation N` 用于核对代数；代数不符或该代已经验收时命令会拒绝执行。确认预览后去掉 `--dry-run`。
 
 ```bash
 # 保留已经成功的 DFT shard，只重试失败或未完成的 shard
@@ -664,11 +659,7 @@ neptrain workflow restart workflow \
   --generation 3 --from select --tasks all
 ```
 
-修改 `sampling.candidate_pool.health`（例如 Fe 磁矩范围）后，使用
-`workflow restart workflow --generation 1 --from explore --tasks all --dry-run`
-预览，再去掉 `--dry-run` 执行。此操作保留训练，将本代旧采样、选择及下游记录
-归档后接纳新健康阈值，并重新采样；不能从 `select` 或 `label` 重启以沿用旧候选池。
-其他科学设置仍拒绝直接修改。中断后只有本代尚无采样证据和当前任务时才可接纳阈值。
+本代已有采样证据时，修改 `sampling.candidate_pool.health`（例如 Fe 磁矩范围）后可用 `workflow restart workflow --from explore --tasks all --dry-run` 预览。正式执行将保留训练、归档该代旧采样及下游记录，并按新阈值重新采样。从 `select` 或 `label` 重启会继续使用原候选池，不能借此采用新的健康阈值。其他字段的允许范围见下文“修改运行中的项目配置”。
 
 暂停控制器（`stop --keep-jobs`）后，若当前代尚未准备任何采样任务，或上一代已完整结束，
 可修改 route 的 `progression.steps`、改用一个新路径的采样模板，并调整候选健康阈值。
@@ -684,12 +675,7 @@ neptrain workflow restart workflow \
 继承历史不表示新轨迹已验收。
 已经存在采样候选池或未登记的采样任务时拒绝接纳这些编辑。
 
-`restart` 只操作最新且尚未完成的代次。指定阶段之前的 artifact 保持权威；该阶段
-及其下游的已提交记录转入 `recovery_attempts`，当前执行转入 history，不会删除
-失败证据。若 current 是 `label` 或 `explore` task group，`--tasks failed` 保留
-已收集且校验通过的 shard，只为失败或未完成 shard 创建新 attempt；`--tasks all`
-则重建整组任务。重启前会重新查询尚未确认终止的作业，不再只依赖保存的状态。
-仍在运行、清理或查询失败时，提示具体作业及查询结果；Slurm 能返回节点时也显示节点。
+预览列出保留和重算的阶段、配置和输入文件变化，以及保留、待收集和需重提的任务数。对 `label` 或 `explore` 任务组，默认 `--tasks failed` 保留已验证结果，并尝试收集已完成但尚未取回的结果。正式重启以成功校验和收集的数量为准；需要重试的任务使用新 attempt。`--tasks all` 重建整组。重启点之前的阶段保留；旧执行记录及下游结果归档。仍在运行、清理或状态不明的作业会列出作业号和查询结果。
 
 集群故障导致取消长期停留在 `COMPLETING`，或无法确认旧任务退出时，可以显式使用 `--force` 放弃旧 attempt。旧任务记录和文件保留用于排查，新任务使用递增的 attempt、新任务标识和独立目录，旧任务迟到的结果不再用于当前流程。`--tasks failed` 仍保留已经收集的成功结果。
 
@@ -708,7 +694,7 @@ neptrain workflow restart workflow --generation 3 --from train --tasks all --for
 `diagnose`。CLI 不对这个有歧义的名称做猜测或静默转换，`--dry-run` 会列出实际
 复用和重算的阶段。
 
-默认状态页显示当前代次、阶段进展、数据集增长、最近三次采样评估和已有图片路径；未开始的未来代次及无数据的磁力列不展开。以下是采样部分的输出示意：
+日常查看用 `workflow status workflow`。默认核对记录的路径、已有大小信息及发布链接，读取小型配置和清单；历史训练集、模型和科学产物按元数据检查。怀疑文件被替换或内容损坏时，运行 `workflow status workflow --verify` 重新计算已记录的文件和目录依赖哈希。JSON 字段 `integrity_check` 分别为 `metadata` 和 `sha256`。状态页显示当前代次、数据集增长、近期采样评估及图片路径。以下为采样部分示意。
 
 ```text
 NepTrain · Fe-spin
@@ -731,13 +717,7 @@ Sampling progress:
 
 `--jobs` 按“代次 + 阶段 + attempt + 执行目标”压缩同一批任务，显示执行完成、运行、等待和失败计数。历史失败可能已由后续重试恢复；逐任务结构和检查时间保留在 `--json` 中。
 
-`workflow status --json` 的 stdout 使用
-`neptrain.workflow-status.v1`；run/resume、restart、stop 和 extend 分别使用稳定的
-`workflow-control.v1`、`workflow-restart.v1`、`workflow-stop.v1` 和
-`workflow-extend.v1`。诊断不混入
-JSON stdout。`workflow-control.v1` 始终包含 `workflow_id`、`project`、
-`manifest` 和 `action`；`action` 明确区分 `prepare`、`start`、`resume`、
-`repair` 与 `noop`，不再另写一份重复的 `started` 布尔状态。
+`--json` 的 stdout 包含一个对象。状态使用 `neptrain.workflow-status.v1`。运行与恢复使用 `neptrain.workflow-control.v1`，包含 `workflow_id`、`project`、`manifest` 和 `action`。重启、停止、扩代分别使用 `neptrain.workflow-restart.v1`、`neptrain.workflow-stop.v1`、`neptrain.workflow-extend.v1`。命令或参数被拒绝时返回码为 2，错误对象 `neptrain.workflow-error.v1` 包含 `command` 和 `error`。前台控制器已经运行并到达终态时，控制对象通过 `controller_exit_code` 报告控制器退出码。
 
 Controller 不依赖 Slurm `afterok`。失败后只重跑 ledger 中未完成的阶段；已完成
 workflow 使用 `resume` 是安全 no-op。`workflow run` 接受项目 YAML 或 workflow
@@ -760,6 +740,7 @@ workflow 使用 `resume` 是安全 no-op。`workflow run` 接受项目 YAML 或 
 - `diagnosis_required`：有条件暂停待诊断，其余可调度任务已耗尽。
 - `stalled`：当前执行不能通过普通 `resume` 继续；检查原因后可用
   `workflow restart --from ...` 明确选择重算位置，或者修改策略后新建 workflow。
+- `restarting` 表示阶段重启正在进行；若显示 `restart_interrupted`，按状态页给出的原重启命令恢复检查点并重试。
 - `complete`：采样精度和生产覆盖判据已通过，并完成最终训练与模型检查。
 
 `workflow.max_model_generations` 是采样代预算，不包含自动预留的最终训练代，也不是
@@ -816,9 +797,7 @@ neptrain workflow status workflow
 neptrain workflow resume workflow
 ```
 
-`status` 只读展示待生效的字段变化；`resume` 校验后自动接受受支持的修改，打印
-旧值、新值及生效范围，无需手动更新哈希。注释、空行等不改变配置含义的编辑也允许。
-必须修改本次运行目录的 `project.yaml`，修改最初用于 prepare 的源配置不会影响已有流程。
+编辑运行目录内的 `project.yaml`，再用 `status` 查看待生效字段。未接纳的编辑不改变当前运行参数；配置写错时仍可查看已接受设置和作业记录，JSON 的 `config_error` 给出原因。`resume`、`restart` 和 `extend` 预检本次允许接纳的变更，并报告旧值、新值和生效范围。处于 `stalled` 状态时直接预览阶段重启，确认后用同一命令去掉 `--dry-run` 接纳修改和重启。
 
 `workflow.convergence` 的 RMSE、R²、有效标签数、连续代数和生产覆盖判据也可按此流程调整，
 但须在下一次精度 `evaluate`（旧协议为 `diagnose`）任务准备前停止 Controller。
@@ -952,6 +931,6 @@ ledger 缺失、publication 唯一副本损坏或 artifact 路径逃出 workflow
 
 `workflow run/resume/restart/stop/extend` 默认输出可读摘要；自动化脚本请显式加 `--json`，保持一个完整 JSON 文档。`status` 完成时列出实际存在的模型和训练集路径；尚未收敛时显示的是当前结果，不应视为验收通过。
 
-`workflow extend workflow 15` 将采样总预算设为 15；原预算为 12 时只增加 3 代，不是增加 15 代。最终训练预留代不算采样预算。扩代前先停止控制器；`workflow stop workflow --keep-jobs` 可保留已提交的作业。扩代和恢复采用相同的配置与文件校验。命令显示变更前后预算及下一步提示。
+`workflow extend workflow 15` 将采样总预算设为 15。原预算为 12 时新增 3 代；最终训练预留代单独计算。先停止控制器，要保留排队或运行的任务时使用 `workflow stop workflow --keep-jobs`。扩代 JSON 的 `previous_model_generations`、`total_model_generations` 和 `added_generations` 来自本次提交的预算变更，`config_changes` 包含同时接纳的其他修改。
 
-失败时先查看状态给出的日志、任务目录和失败原因；修复环境或后端问题后再 resume。若需要更改已经固定的结构、模板或采样策略，应修改原始项目 YAML 并选择新的输出目录；保留旧目录的科学证据。stalled 或 coverage_exhausted 不意味着无限重试可以解决问题，需先检查阈值、标签证据和采样覆盖。
+失败时先查看状态页指出的日志和任务目录。环境故障修复后可用 `resume`；停滞时用阶段重启预览核对保留和重算范围。生产覆盖耗尽时，核对覆盖缺口与收敛阈值。需要改变已固定的初始结构或温度路径时，用新的输出目录准备流程并保留原目录的科学记录。

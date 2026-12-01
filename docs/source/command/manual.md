@@ -283,8 +283,7 @@ neptrain task cancel runs/label-...
 - `status` 只做一次有界查询和收集，不会永久等待。
 - `wait` 持续轮询到终态，并在状态变化时把进度写到 stderr。
 - `cancel` 取消当前 Slurm attempt，不删除已完成且校验通过的 shard。
-- `retry` 归档旧 metadata，创建新 attempt，只提交失败、取消、缺失或损坏的
-  shard。
+- `retry` 只重提需要重算、且旧执行已确认终止的 shard。仍在排队、运行或调度器暂时无法查询时保留原作业，稍后再检查状态。若提交重试后连接中断，可对同一运行目录再执行 `task retry`；命令先核对原提交回执，确认已有作业号后继续跟踪该作业。
 - `logs` 获取日志，不改变 operation 或 scheduler 状态。
 
 作业从 `prepared/submitted/running/cancelling` 进入
@@ -329,13 +328,7 @@ neptrain task status runs/label-... --json
 `neptrain.manual-logs.v1`。字段 `state`、`completed`、`failed`、`total`、
 `jobs`、`errors`、`result` 和 `next_action` 是面向脚本的接口。
 
-只有全部 shard 成功后才会发布最终输出；已有输出默认拒绝覆盖，确认替换时使用
-`--force`。
-同一集群共享文件系统上的 array 会自动完成发布；跨平台任务由 `task status` 或
-`task wait` 同步并发布。一次状态检查会把尚未完整落盘的 shard 结果合并成一个
-归档传回，因此任务数增加时不会逐个建立 SSH/SCP 连接；若上次同步中断，
-再次执行相同命令会自动补齐缺少的 `result.json` 和实际结果文件。`task logs`
-也以一次归档传回当前作业的全部调度器日志。
+全部 shard 校验通过后才发布最终输出。输出路径已存在时，创建新任务须显式指定 `--force` 才可替换。新任务发布到同一路径后，旧任务的 `task status` 和 `task wait` 将保留新结果。当前归属任务的输出若缺失，可用已验证的 shard 重建；若路径已有内容且与已发布哈希不符，会报告冲突。同一共享文件系统上的 array 可自动发布；跨平台任务用 `task status` 或 `task wait` 归档同步缺失的 shard 结果并发布。`task logs` 批量取回当前调度器日志。
 
 平台程序默认从 `PATH` 查找。若平台要求 `srun vasp_std` 等命令，把
 `NEPTRAIN_VASP_COMMAND`（或对应的 `NEPTRAIN_ABACUS_COMMAND`、

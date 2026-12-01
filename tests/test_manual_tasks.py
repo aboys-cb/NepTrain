@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import hashlib
 from pathlib import Path
 import shutil
@@ -1203,6 +1204,11 @@ def test_retry_archives_failed_metadata_and_submits_only_failed_indices(
 
     monkeypatch.setattr("NepTrain.core.manual.subprocess.run", fake_run)
 
+    receipts = []
+    def submit(transport, journal, name, mode, script):
+        receipts.append((mode, script))
+        return "JOB 701235"
+    monkeypatch.setattr(manual_module.ExecutionTransport, "slurm_submission_receipt", submit)
     status = retry_failed(operation)
 
     assert status["job_id"] == "701235"
@@ -1214,7 +1220,7 @@ def test_retry_archives_failed_metadata_and_submits_only_failed_indices(
             "*/execution.json"
         )
     )
-    assert ["sbatch", "--parsable", "retry.sbatch"] in calls
+    assert receipts == [("submit", (operation.root / "retry.sbatch").read_text())]
 
 
 def test_manual_dft_rejects_a_hash_consistent_but_duplicated_result(
@@ -1345,6 +1351,7 @@ def test_cancel_preserves_completed_jobs_and_retry_selects_only_unfinished(
     ).hexdigest()
 
     cancelled = False
+    monkeypatch.setattr(manual_module.ExecutionTransport, "slurm_submission_receipt", lambda *args: "JOB 701235")
     retried = retry_failed(operation)
     assert retried["job_id"] == "701235"
     assert "#SBATCH --array=1" in (
@@ -1494,3 +1501,171 @@ def test_local_manual_operation_keeps_a_verified_setup_copy(tmp_path):
     packaged.write_text('damaged\n')
     with pytest.raises(ManualTaskError, match='drift|hash|changed|checksum'):
         load_operation(saved.root)
+
+
+@pytest.mark.parametrize("replacement_size", [1, 2])
+def test_old_status_preserves_replacement_and_only_latest_run_repairs(tmp_path, replacement_size):
+    output = tmp_path / "labels.xyz"
+    operations = []
+    for index, count in enumerate((1, replacement_size)):
+        operation = prepare_labeling(
+            _structures(tmp_path / f"input-{index}.xyz", count=count),
+            backend="toy", output=output, workdir=tmp_path / f"run-{index}",
+            target=ExecutionTarget("local", "process"), force=index == 1,
+        )
+        assert submit_operation(operation)["state"] == "complete"
+        operations.append(operation)
+    expected = output.read_bytes()
+    for exists in (True, False):
+        if not exists:
+            output.unlink()
+        status = refresh_operation(operations[0])
+        assert status["state"] == "damaged"
+        assert status["result"] is None and status["next_action"] is None
+        assert "owned by" in status["reason"]
+        assert output.exists() == exists
+        if exists:
+            assert output.read_bytes() == expected
+    assert refresh_operation(operations[1])["state"] == "complete"
+    assert output.read_bytes() == expected
+
+
+def test_simultaneous_preparations_cannot_publish_over_each_other(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    output = tmp_path / "labels.xyz"
+    operations = [
+        prepare_labeling(
+            _structures(tmp_path / f"input-{n}.xyz", count=n),
+            backend="toy", output=output, workdir=tmp_path / f"run-{n}", structures_per_job=2,
+            target=ExecutionTarget("local", "process"),
+        )
+        for n in (1, 2)
+    ]
+    with ThreadPoolExecutor(2) as pool:
+        workers = [pool.submit(run_manual_worker, op.root, 0) for op in operations]
+        assert all(worker.result() == 0 for worker in workers)
+    statuses = [refresh_operation(op) for op in operations]
+    assert sorted(status["state"] for status in statuses) == ["complete", "failed"]
+    winner = next(i for i, status in enumerate(statuses) if status["state"] == "complete")
+    assert len(read(output, index=":")) == winner + 1
+
+
+def test_legacy_v4_missing_result_repaired_but_unknown_replacement_preserved(tmp_path):
+    output = tmp_path / "out.xyz"
+    operation = prepare_labeling(
+        _structures(tmp_path / "input.xyz", count=1), backend="toy",
+        output=output, workdir=tmp_path / "run", target=ExecutionTarget("local", "process"),
+    )
+    old = json.loads(operation.descriptor.read_text())
+    old.pop("replace_output")
+    old["spec_sha256"] = manual_module.canonical_sha256(manual_module._manual_spec(old))
+    operation.descriptor.write_text(json.dumps(old))
+    assert submit_operation(operation)["state"] == "complete"
+    owner = tmp_path / ".out.xyz.neptrain-owner"
+    owner.unlink()
+    expected = output.read_bytes()
+    output.write_bytes(b"external replacement")
+    assert refresh_operation(operation)["state"] == "damaged"
+    assert output.read_bytes() == b"external replacement"
+    output.unlink()
+    assert refresh_operation(operation)["state"] == "complete"
+    assert output.read_bytes() == expected
+
+
+@pytest.mark.parametrize("state", ["PENDING", "RUNNING", "COMPLETING", None, "UNKNOWN"])
+def test_manual_retry_leaves_live_or_unknown_shards_intact(tmp_path, monkeypatch, state):
+    op = prepare_labeling(
+        _structures(tmp_path / "input.xyz", count=2), backend="toy",
+        output=tmp_path / "out.xyz", workdir=tmp_path / "run",
+        target=ExecutionTarget("dft", "slurm", partition="cpu"), structures_per_job=1,
+    )
+    descriptor = json.loads(op.descriptor.read_text())
+    descriptor.update(state="failed", job_id="101")  # older versions set failed after one shard
+    op.descriptor.write_text(json.dumps(descriptor))
+    (op.jobs_root / "000000" / "execution.json").write_text('{"state":"FAILED"}')
+    calculation = op.jobs_root / "000001" / "calculation"
+    calculation.mkdir()
+    monkeypatch.setattr(manual_module, "_slurm_job_state", lambda *args: (state, None))
+    monkeypatch.setattr(manual_module, "_submit_slurm_script", lambda *args: pytest.fail("resubmission"))
+    with pytest.raises(ManualTaskError, match="confirmed terminal"):
+        retry_failed(op)
+    assert calculation.is_dir()
+    assert not list(op.jobs_root.glob("*/attempts"))
+    assert json.loads(op.descriptor.read_text())["job_id"] == "101"
+
+
+def test_unreachable_scheduler_is_not_a_lost_job(tmp_path, monkeypatch):
+    op = prepare_labeling(
+        _structures(tmp_path / "in.xyz"), backend="toy", output=tmp_path / "out.xyz",
+        workdir=tmp_path / "run", target=ExecutionTarget("dft", "slurm", partition="cpu"),
+    )
+    descriptor = json.loads(op.descriptor.read_text())
+    descriptor.update(state="submitted", job_id="101", scheduler_missing_since=0)
+    op.descriptor.write_text(json.dumps(descriptor))
+    monkeypatch.setattr(
+        manual_module, "_run_on_target",
+        lambda op, args: subprocess.CompletedProcess(args, 124, "", "request timed out"),
+    )
+    assert "timed out" in refresh_operation(op)["scheduler_error"]
+    with pytest.raises(ManualTaskError, match="confirmed terminal"):
+        retry_failed(op)
+    assert "scheduler_missing_since" not in json.loads(op.descriptor.read_text())
+
+
+def test_simultaneous_manual_retries_only_submit_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    op = prepare_labeling(
+        _structures(tmp_path / "in.xyz"), backend="toy", output=tmp_path / "out.xyz",
+        workdir=tmp_path / "run", target=ExecutionTarget("dft", "slurm", partition="cpu"),
+    )
+    descriptor = json.loads(op.descriptor.read_text())
+    descriptor.update(state="failed", job_id="101")
+    op.descriptor.write_text(json.dumps(descriptor))
+    monkeypatch.setattr(
+        manual_module, "_slurm_job_state",
+        lambda op, job: ("FAILED" if job == "101" else "PENDING", None),
+    )
+    submissions = []
+    def submit(*args):
+        submissions.append(args)
+        return "JOB 102"
+
+    monkeypatch.setattr(manual_module.ExecutionTransport, "slurm_submission_receipt", submit)
+    with ThreadPoolExecutor(2) as pool:
+        attempts = [pool.submit(retry_failed, op) for _ in range(2)]
+        assert sum(a.exception() is None for a in attempts) == 1
+    assert len(submissions) == 1
+    assert json.loads(op.descriptor.read_text())["job_id"] == "102"
+
+
+def test_manual_retry_recovers_lost_reply_without_resubmitting(tmp_path, monkeypatch):
+    op = prepare_labeling(
+        _structures(tmp_path / "input.xyz"), backend="toy", output=tmp_path / "out.xyz",
+        workdir=tmp_path / "run", target=ExecutionTarget("dft", "slurm", partition="cpu"),
+    )
+    descriptor = json.loads(op.descriptor.read_text())
+    descriptor.update(state="failed", job_id="401", terminal_scheduler_state="FAILED")
+    op.descriptor.write_text(json.dumps(descriptor))
+    monkeypatch.setattr(manual_module, "_slurm_job_state", lambda *args: ("RUNNING", None))
+    sbatch = tmp_path / "sbatch"
+    calls = tmp_path / "submission-count"
+    sbatch.write_text(f'#!/bin/sh\necho submit >> "{calls}"\necho 402\n')
+    sbatch.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    transact = manual_module.ExecutionTransport.slurm_submission_receipt
+    def lose_first_reply(transport, journal, name, mode, script):
+        receipt = transact(transport, journal, name, mode, script)
+        if mode == "submit":
+            raise manual_module.ExecutionError("lost submit reply")
+        return receipt
+    monkeypatch.setattr(manual_module.ExecutionTransport, "slurm_submission_receipt", lose_first_reply)
+    with pytest.raises(manual_module.ExecutionError, match="lost submit reply"):
+        retry_failed(op)
+    status = refresh_operation(op)
+    assert status["job_id"] == "402" and status["state"] == "running"
+    assert "pending_retry" not in json.loads(op.descriptor.read_text())
+    with pytest.raises(ManualTaskError, match="confirmed terminal"):
+        retry_failed(op)
+    assert calls.read_text().splitlines() == ["submit"]

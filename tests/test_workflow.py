@@ -1093,30 +1093,35 @@ def test_run_directory_rejects_project_creation_options(tmp_path: Path):
         )
 
 
-def test_resume_command_uses_existing_workflow_interface(
-    tmp_path: Path, monkeypatch, capsys
-):
+@pytest.mark.parametrize("foreground", [False, True])
+def test_resume_command_uses_existing_workflow_interface(tmp_path: Path, monkeypatch, capsys, foreground):
     config, initial = _inputs(tmp_path)
     preparation = prepare_workflow(config, initial, tmp_path / "workflow")
     expected = WorkflowResume(
         preparation.workflow_id,
         "resume",
         preparation.manifest,
-        controller_pid=123,
+        controller_pid=None if foreground else 123,
+        controller_exit_code=2 if foreground else None,
     )
 
-    def fake_resume(path):
+    def fake_resume(path, *, release_scenarios, foreground, poll_interval):
         assert Path(path) == preparation.output_dir
+        assert release_scenarios == ("hot",)
+        assert foreground == (expected.controller_exit_code is not None) and poll_interval == 0.5
         return expected
 
     monkeypatch.setattr("NepTrain.core.workflow.resume_workflow", fake_resume)
-    run_resume_command(SimpleNamespace(json=True, project=str(preparation.output_dir)))
+    code = run_resume_command(SimpleNamespace(json=True, project=str(preparation.output_dir),
+                              foreground=foreground, poll_interval=0.5, release_scenario=["hot"]))
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["protocol"] == "neptrain.workflow-control.v1"
     assert payload["action"] == "resume"
     assert payload["project"] == str(preparation.output_dir)
-    assert payload["controller_pid"] == 123
+    assert code == (2 if foreground else 0)
+    assert payload.get("controller_pid") == expected.controller_pid
+    assert payload.get("controller_exit_code") == expected.controller_exit_code
     assert "job_ids" not in payload
 
 
@@ -1252,7 +1257,7 @@ def test_resume_completed_workflow_is_an_idempotent_noop(
     preparation = prepare_workflow(config, initial, tmp_path / "workflow")
     monkeypatch.setattr(
         "NepTrain.core.workflow.workflow_status",
-        lambda _path: SimpleNamespace(state="complete"),
+        lambda _path, **_: SimpleNamespace(state="complete"),
     )
 
     result = resume_workflow(preparation.output_dir)
@@ -1277,7 +1282,7 @@ def test_run_rejects_a_recovery_state_and_points_to_resume(
     preparation = prepare_workflow(config, initial, tmp_path / "workflow")
     monkeypatch.setattr(
         "NepTrain.core.workflow.workflow_status",
-        lambda _path: SimpleNamespace(state="failed"),
+        lambda _path, **_: SimpleNamespace(state="failed"),
     )
 
     with pytest.raises(
@@ -1456,6 +1461,35 @@ def test_prepare_and_extend_print_human_actions_and_total_budget(tmp_path, capsy
     assert "3 → 5 (+2)" in text
     assert "Next: neptrain workflow run" in text
     assert workflow_status(output).convergence_configured is False
+
+
+def test_prepare_without_workflow_settings_and_report_authoritative_extension(tmp_path, monkeypatch, capsys):
+    from NepTrain.cli.cli import main
+    from NepTrain.core.config import load_config, save_config
+
+    source, _ = _inputs(tmp_path)
+    config, _ = load_config(source)
+    del config["workflow"]
+    save_config(config, source)
+    output = tmp_path / "run"
+
+    def run(*args):
+        monkeypatch.setattr("sys.argv", ["neptrain", "workflow", *map(str, args), "--json"])
+        assert main() in (None, 0)
+        return json.loads(capsys.readouterr().out)
+
+    result = run("run", source, "--output", output, "--prepare-only")
+    assert not result["initial_sampling"]["convergence_enabled"]
+    result = run("extend", output, 3)
+    assert (result["previous_model_generations"], result["added_generations"]) == (1, 2)
+    config, _ = load_config(output / "project.yaml")
+    config["workflow"]["max_model_generations"] = 5
+    config["execution"]["poll_interval"] = 10
+    save_config(config, output / "project.yaml")
+    result = run("extend", output, 5)
+    assert (result["previous_model_generations"], result["total_model_generations"], result["added_generations"]) == (3, 5, 2)
+    changes = {c["field"]: (c["before"], c["after"]) for c in result["config_changes"]}
+    assert changes == {"execution.poll_interval": (0.2, 10), "workflow.max_model_generations": (3, 5)}
 
 
 @pytest.mark.parametrize("configured_file_exists", [True, False])
@@ -2562,7 +2596,8 @@ def test_sampling_schedule_edit_boundary_retains_existing_training(tmp_path, cur
     assert not accept_config_changes(prep.output_dir)
 
 
-def test_sampling_schedule_refuses_untracked_bundle_and_old_pool(tmp_path):
+@pytest.mark.parametrize("nested_identity", [False, True])
+def test_sampling_schedule_refuses_untracked_bundle_and_old_pool(tmp_path, nested_identity):
     from NepTrain.core.config import load_config, save_config
     from NepTrain.core.workflow_config import accept_config_changes
     config, initial = _inputs(tmp_path)
@@ -2571,7 +2606,8 @@ def test_sampling_schedule_refuses_untracked_bundle_and_old_pool(tmp_path):
     (state/'controller.json').write_text(json.dumps({'state':'stopped','current':None}))
     (state/'ledger.json').write_text(json.dumps({'generations':{'1':{'stages':{}}}}))
     b=state/'jobs'/'orphan-md';b.mkdir(parents=True)
-    (b/'task.json').write_text(json.dumps({'generation':1,'stage':'explore'}))
+    identity = {'generation': 1, 'stage': 'explore'}
+    (b/'task.json').write_text(json.dumps({'identity': identity} if nested_identity else identity))
     edited,_=load_config(prep.config_file)
     edited['sampling']['routes'][0]['progression']['steps']['smoke_passed']=5
     save_config(edited,prep.config_file)
@@ -2630,7 +2666,9 @@ def test_template_restart_adopts_only_after_archiving_sampling(tmp_path, monkeyp
     record = controller._ledger()["generations"]["1"]
     assert record["stages"] == {k: old[k] for k in ("train", "evaluate")}
     assert record["recovery_attempts"][-1]["stages"] == {k: old[k] for k in ("explore", "select")}
-    assert controller.config["sampling"]["routes"][0]["template_path"] == str(replacement)
+    accepted = Path(controller.config["sampling"]["routes"][0]["template_path"])
+    assert accepted.is_relative_to(ws.internal_dir / "accepted-inputs")
+    assert accepted.read_bytes() == replacement.read_bytes()
     manifest = json.loads(prep.manifest.read_text())
     assert any(r["path"] == str(replacement) for r in manifest["dependencies"])
 

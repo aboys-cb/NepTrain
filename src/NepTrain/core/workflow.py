@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from functools import wraps
 import fcntl
 import hashlib
 import json
@@ -34,6 +35,8 @@ from .scientific_data import STRUCTURE_ID_VERSION
 from .workflow_config import (
     WorkflowConfigError,
     accept_config_changes,
+    _update_config_locked,
+    stopped_workflow_lock,
     check_finalization_policy,
     inspect_config,
     inspect_setup_changes,
@@ -54,6 +57,7 @@ class WorkflowPreparation:
     initial_training: Path
     plans: tuple[Path, ...]
     manifest: Path
+    config_changes: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,8 @@ class WorkflowRestart:
     unconfirmed_jobs: tuple[Mapping[str, Any], ...] = ()
     controller_pid: int | None = None
     controller_exit_code: int | None = None
+    collectable_tasks: int = 0
+    config_changes: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -106,6 +112,8 @@ class WorkflowStatus:
     training_progress: Mapping[str, Any] | None = None
     pending_config_changes: tuple[Mapping[str, Any], ...] = ()
     convergence_revision: int = 0
+    integrity_check: str = "sha256"
+    config_error: str | None = None
 
 
 _STAGES = (
@@ -136,6 +144,95 @@ def _workflow_lock(output_dir: Path):
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _serialize_controller_action(action):
+    """Serialize competing launches through worker startup, including foreground runs."""
+    @wraps(action)
+    def guarded(output_dir, *args, **kwargs):
+        from .config import ConfigError, validated_poll_interval
+
+        try:
+            if kwargs.get("poll_interval") is not None:
+                kwargs["poll_interval"] = validated_poll_interval(kwargs["poll_interval"])
+            try:
+                workspace = WorkflowWorkspace.locate(output_dir)
+            except FileNotFoundError as error:
+                manifest = Path(output_dir).expanduser().resolve() / ".neptrain/manifest.json"
+                raise WorkflowError(f"prepared workflow manifest does not exist: {manifest}") from error
+            path = workspace.internal_dir / ".control.lock"
+            preview = kwargs.get("dry_run", False)
+            if preview and not path.exists():
+                return action(output_dir, *args, **kwargs)
+            with path.open("r+" if preview else "a+") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise WorkflowError("workflow is already running or another controller action is in progress") from error
+                return action(output_dir, *args, **kwargs)
+        except (ConfigError, WorkflowConfigError) as error:
+            raise WorkflowError(str(error)) from error
+    return guarded
+
+
+def _copy_restart_metadata(source: Path, target: Path) -> None:
+    try:
+        target.hardlink_to(source)  # These three files are replaced atomically by their writers.
+    except OSError:
+        shutil.copy2(source, target)
+
+
+def _recover_restart_checkpoint(workspace: WorkflowWorkspace, *, preview: bool = False) -> None:
+    """Restore before launch, leaving the original backups intact until all replacements succeed."""
+    pending = workspace.restart_checkpoint
+    staging = pending.with_name(".restart-staging")
+    if pending.exists():
+        if preview:
+            raise WorkflowError("An interrupted restart must be recovered. Run workflow resume or repeat the restart without --dry-run.")
+        paths = (workspace.manifest, workspace.ledger, workspace.controller_file)
+        for path in paths:
+            backup = pending / path.name
+            if backup.is_file() == (pending / (path.name + ".absent")).is_file():
+                raise WorkflowError(f"Restart checkpoint is incomplete: {backup}. Restore it before continuing.")
+        staging.mkdir(mode=0o700, exist_ok=True)
+        scratch = staging / "restore.tmp"
+        for path in paths:
+            backup = pending / path.name
+            if backup.is_file():
+                scratch.unlink(missing_ok=True)
+                _copy_restart_metadata(backup, scratch)
+                scratch.replace(path)
+            else:
+                path.unlink(missing_ok=True)
+        pending.rename(staging / "before")
+    if not preview and staging.exists():
+        shutil.rmtree(staging)
+
+
+@contextmanager
+def _restart_checkpoint(workspace: WorkflowWorkspace, plan):
+    """The directory rename commits all three metadata files before any worker starts."""
+    pending = workspace.restart_checkpoint
+    staging = pending.with_name(".restart-staging")
+    staging.mkdir(mode=0o700)
+    before = staging / "before"
+    before.mkdir(mode=0o700)
+    try:
+        for path in (workspace.manifest, workspace.ledger, workspace.controller_file):
+            if path.is_file():
+                _copy_restart_metadata(path, before / path.name)
+            else:
+                (before / (path.name + ".absent")).touch()
+        atomic_write_json(before / "restart.json", {
+            "generation": plan.generation, "from_stage": plan.from_stage, "task_scope": plan.task_scope,
+        })
+        before.rename(pending)
+        yield
+        pending.rename(before)
+    except BaseException:
+        _recover_restart_checkpoint(workspace)
+        raise
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 def _read_json(path: Path, *, role: str) -> dict[str, Any]:
@@ -216,6 +313,7 @@ def _path_record(role: str, path: Path) -> dict[str, Any]:
             "kind": "file",
             "path": str(path),
             "sha256": file_sha256(path),
+            "size": path.stat().st_size,
         }
     if path.is_dir():
         files = sorted(item for item in path.rglob("*") if item.is_file())
@@ -233,10 +331,16 @@ def _path_record(role: str, path: Path) -> dict[str, Any]:
     raise WorkflowError(f"workflow dependency does not exist: {path}")
 
 
-def _record_matches(record: Mapping[str, Any]) -> bool:
+def _record_matches(record: Mapping[str, Any], *, verify: bool = True) -> bool:
     path = Path(record["path"])
     if record.get("kind", "file") == "file":
-        return path.is_file() and file_sha256(path) == record["sha256"]
+        return (
+            path.is_file()
+            and ("size" not in record or path.stat().st_size == record["size"])
+            and (not verify or file_sha256(path) == record["sha256"])
+        )
+    if not verify:
+        return path.is_dir()
     if not path.is_dir():
         return False
     current = _path_record(str(record.get("role", "dependency")), path)
@@ -258,21 +362,29 @@ def _absolute_path(value: Any, base_dir: Path) -> str | None:
     return str((base_dir / path).resolve() if not path.is_absolute() else path.resolve())
 
 
-def _resolved_config(config: Mapping[str, Any], base_dir: Path) -> dict[str, Any]:
+def _resolved_config(
+    config: Mapping[str, Any], base_dir: Path, accepted: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    def resolve(value):
+        if accepted is not None and value == "auto":
+            return value
+        absolute = _absolute_path(value, base_dir)
+        return accepted.get(absolute, absolute) if accepted else absolute
+
     resolved = json.loads(json.dumps(config))
     training = resolved.get("training", {})
+    if accepted is not None and training.get("initial_path"):
+        training["initial_path"] = resolve(training["initial_path"])
     for key in ("config_path", "test_path", "response_path", "supplement_path"):
         if training.get(key):
-            training[key] = _absolute_path(training[key], base_dir)
+            training[key] = resolve(training[key])
     for route in resolved.get("sampling", {}).get("routes", []):
         route["structures"] = [
-            _absolute_path(value, base_dir)
+            resolve(value)
             for value in route.get("structures", [])
         ]
         if route.get("template_path"):
-            route["template_path"] = _absolute_path(
-                route["template_path"], base_dir
-            )
+            route["template_path"] = resolve(route["template_path"])
     labeling = resolved.get("labeling", {})
     for key in (
         "input_path",
@@ -282,17 +394,13 @@ def _resolved_config(config: Mapping[str, Any], base_dir: Path) -> dict[str, Any
         "model_path",
     ):
         if labeling.get(key):
-            labeling[key] = _absolute_path(labeling[key], base_dir)
+            labeling[key] = resolve(labeling[key])
     evaluation = resolved.get("evaluation", {})
     if evaluation.get("validation_path"):
-        evaluation["validation_path"] = _absolute_path(
-            evaluation["validation_path"], base_dir
-        )
+        evaluation["validation_path"] = resolve(evaluation["validation_path"])
     for profile in resolved.get("execution", {}).get("targets", {}).values():
         if profile.get("setup_script"):
-            profile["setup_script"] = _absolute_path(
-                profile["setup_script"], base_dir
-            )
+            profile["setup_script"] = resolve(profile["setup_script"])
     return resolved
 
 
@@ -562,7 +670,7 @@ def _dependencies(config: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [_path_record(role, path) for role, path in paths]
 
 
-def _preparation_from_manifest(path: Path) -> WorkflowPreparation:
+def _preparation_from_manifest(path: Path, *, config_changes=()) -> WorkflowPreparation:
     manifest = _normalise_manifest(
         _read_json(path, role="workflow manifest"),
         path,
@@ -575,6 +683,7 @@ def _preparation_from_manifest(path: Path) -> WorkflowPreparation:
         initial_training=Path(manifest["initial_training"]["path"]),
         plans=tuple(Path(record["path"]) for record in manifest["plans"]),
         manifest=path,
+        config_changes=config_changes,
     )
 
 
@@ -693,6 +802,10 @@ def prepare_workflow(
         or (output / ".neptrain" / "layout.json").is_file()
     ):
         existing_workspace = WorkflowWorkspace.locate(output)
+        if existing_workspace.restart_checkpoint.exists():
+            # A run started from its source YAML checks the prepared manifest before start_workflow.
+            with stopped_workflow_lock(output):
+                pass
         if existing_workspace.manifest.is_file():
             generation_protocol = str(
                 _normalise_manifest(
@@ -712,6 +825,9 @@ def prepare_workflow(
     plans = _plans(settings, config["sampling"])
     command = "neptrain"
     source_dependencies = _dependencies(config)
+    # Size is advisory metadata added after v7; retain the original preparation identity.
+    for record in source_dependencies:
+        record.pop("size", None)
     spec = {
         "workflow_id": selected_id,
         "generation_protocol": generation_protocol,
@@ -751,22 +867,9 @@ def prepare_workflow(
                 "workflow preparation changed; choose a new output directory or "
                 "restore the original inputs"
             )
-        for record in [
-            existing["config"],
-            existing["initial_training"],
-            *existing["plans"],
-            *existing.get("dependencies", []),
-        ]:
-            if record.get("role") in {"training_test", "evaluation_validation"}:
-                issue = optional_dataset_issue(Path(record["path"]), role=record["role"])
-                if issue:
-                    logging.getLogger(__name__).warning(issue)
-                    continue
-            if not _record_matches(record):
-                raise WorkflowError(
-                    f"prepared workflow artifact drifted: {record['path']}"
-                )
-        return _preparation_from_manifest(manifest_path)
+        preparation = _preparation_from_manifest(manifest_path)
+        _validated_manifest(preparation)
+        return preparation
 
     resolved_config = workspace.project_file
     portable_config, initial_snapshot = workspace.snapshot_inputs(config, initial)
@@ -807,6 +910,7 @@ def prepare_workflow(
         "initial_training": {
             "path": str(initial_snapshot),
             "sha256": file_sha256(initial_snapshot),
+            "size": initial_snapshot.stat().st_size,
         },
         "plans": [
             {"path": str(path), "sha256": file_sha256(path)} for path in plan_paths
@@ -850,7 +954,7 @@ def initial_sampling_summary(preparation: WorkflowPreparation) -> dict[str, Any]
     return {
         "routes": routes, "max_selected": plan.max_selected,
         "max_extra_selected": plan.max_extra_selected,
-        "convergence_enabled": bool(config["workflow"].get("convergence")),
+        "convergence_enabled": bool(config.get("workflow", {}).get("convergence")),
     }
 
 
@@ -862,14 +966,14 @@ def extend_workflow(
 
     preparation = _coerce_preparation(preparation)
     try:
-        accept_config_changes(preparation.output_dir, total_generations=total_generations)
+        changes = accept_config_changes(preparation.output_dir, total_generations=total_generations)
     except WorkflowConfigError as error:
         raise WorkflowError(str(error)) from error
-    return _preparation_from_manifest(preparation.manifest)
+    return _preparation_from_manifest(preparation.manifest, config_changes=changes)
 
 
 def _append_generation_plans(
-    workspace: WorkflowWorkspace, manifest: dict[str, Any], config: Mapping[str, Any]
+    workspace: WorkflowWorkspace, manifest: dict[str, Any], config: Mapping[str, Any], *, preview: bool = False
 ) -> None:
     """Keep the committed prefix, including a reserve for final training when enabled."""
     plans = _plans(config["workflow"], config["sampling"])
@@ -878,6 +982,8 @@ def _append_generation_plans(
         value = _read_json(Path(record["path"]), role="generation plan")
         if canonical_sha256(plan.to_dict()) != canonical_sha256(value):
             raise WorkflowError("workflow extension changed an existing generation plan")
+    if preview:
+        return
     for plan in plans[len(existing):]:
         path = workspace.plans_dir / f"generation-{plan.generation}.json"
         atomic_write_json(path, plan.to_dict())
@@ -885,7 +991,8 @@ def _append_generation_plans(
 
 
 def _validated_manifest(
-    preparation: WorkflowPreparation, *, extension_total: int | None = None
+    preparation: WorkflowPreparation, *, extension_total: int | None = None,
+    sampling_restart: bool = False, verify: bool = True, check_config: bool = True,
 ) -> dict[str, Any]:
     manifest = _normalise_manifest(
         _read_json(preparation.manifest, role="workflow manifest"),
@@ -899,10 +1006,12 @@ def _validated_manifest(
         if extension_total is not None and not manifest["config"].get("snapshot"):
             # An interrupted extension of an older run can leave only its hash-named snapshot.
             manifest["config"] = snapshot_config(manifest["config"], recover_existing=True)
-        inspect_config(manifest["config"], extension_total=extension_total)
-        inspect_setup_changes(manifest)
+        if check_config:
+            inspect_config(manifest["config"], extension_total=extension_total, sampling_restart=sampling_restart)
+            inspect_setup_changes(manifest)
     except WorkflowConfigError as error:
         raise WorkflowError(str(error)) from error
+    plan_paths = {record["path"] for record in manifest["plans"]}
     for record in [
         manifest["initial_training"],
         *manifest["plans"],
@@ -915,7 +1024,7 @@ def _validated_manifest(
             if issue:
                 logging.getLogger(__name__).warning(issue)
                 continue
-        if not _record_matches(record):
+        if not _record_matches(record, verify=verify or record["path"] in plan_paths):
             raise WorkflowError(
                 f"prepared workflow artifact drifted: {record['path']}"
             )
@@ -950,6 +1059,7 @@ def _workflow_progress(
     manifest: Mapping[str, Any],
     *,
     ledger: Mapping[str, Any] | None | object = _LEDGER_UNSET,
+    verify: bool = True,
 ) -> _WorkflowProgress:
     plans = [
         _read_json(Path(record["path"]), role="generation plan")
@@ -993,7 +1103,7 @@ def _workflow_progress(
             )
         issues = workspace.publication_issues(
             publication,
-            check_projection=True,
+            check_projection=True, verify=verify,
         )
         if issues:
             return damaged(generation, None, "; ".join(issues))
@@ -1068,7 +1178,8 @@ def _workflow_progress(
                         )
                     if (
                         not path.is_file()
-                        or file_sha256(path) != artifact_record.get("sha256")
+                        or ("size" in artifact_record and path.stat().st_size != artifact_record["size"])
+                        or (verify and file_sha256(path) != artifact_record.get("sha256"))
                     ):
                         return damaged(
                             generation,
@@ -1114,7 +1225,7 @@ def _workflow_progress(
         if isinstance(publication, Mapping):
             issues = workspace.publication_issues(
                 publication,
-                check_projection=False,
+                check_projection=False, verify=verify,
             )
             if issues:
                 return damaged(generation, None, "; ".join(issues))
@@ -1429,6 +1540,7 @@ def _scientific_progress(
     manifest: Mapping[str, Any],
     *,
     ledger: Mapping[str, Any] | None | object = _LEDGER_UNSET,
+    verify: bool = True,
 ) -> tuple[Mapping[str, Any], ...]:
     plans = [
         _read_json(Path(record["path"]), role="generation plan")
@@ -1466,9 +1578,7 @@ def _scientific_progress(
                     continue
                 try:
                     path.resolve().relative_to(preparation.output_dir.resolve())
-                    if not path.is_file() or file_sha256(path) != artifact.get(
-                        "sha256"
-                    ):
+                    if not _record_matches(artifact, verify=verify):
                         continue
                     if name == "scenario_plan":
                         summary["scenarios"]["routes"] = _read_json(
@@ -1488,8 +1598,15 @@ def _scientific_progress(
                         token in path.name
                         for token in ("parity", "selection-pca", "training-report")
                     ):
-                        report = _read_json(path, role=name)
-                        chart = path.parent / str(report.get("chart") or "")
+                        # The PCA JSON includes coordinates for the entire candidate pool.
+                        chart = path.with_name("selection-pca.png")
+                        published_pca = stage["artifacts"].get("selection_pca", {})
+                        if (not verify and name == "selection_pca_report"
+                                and published_pca.get("path") == str(chart) and chart.is_file()):
+                            report = {"status": "ready", "chart": chart.name}
+                        else:
+                            report = _read_json(path, role=name)
+                            chart = path.parent / str(report.get("chart") or "")
                         summary["reports"].append(
                             {
                                 "report": str(path),
@@ -1896,15 +2013,77 @@ def _training_progress(
     return None
 
 
-def workflow_status(output_dir: str | Path) -> WorkflowStatus:
-    """Return the controller ledger and execution summary for one workflow."""
+def _restart_status(workspace: WorkflowWorkspace) -> WorkflowStatus | None:
+    """While publication is in flight, only report the previously committed generation prefix."""
+    from .controller import controller_running
+
+    pending = workspace.restart_checkpoint
+    if not pending.is_dir():
+        return None
+    try:
+        intent = _read_json(pending / "restart.json", role="restart checkpoint")
+        original = _read_json(pending / "manifest.json", role="committed workflow manifest")
+    except WorkflowError:
+        if not pending.exists():  # Publication finished during this read.
+            return None
+        raise
+    generation = intent["generation"]
+    active = controller_running(workspace.root)
+    path = shlex.quote(str(workspace.root))
+    return WorkflowStatus(
+        workflow_id=original["workflow_id"], project_path=str(workspace.root),
+        state="restarting" if active else "restart_interrupted",
+        generation=generation, stage=intent["from_stage"], total_generations=len(original["plans"]),
+        completed_generations=generation - 1, jobs=(), generations=(), notifications=None,
+        updated_at=None, sampling_routes=(), precision_basis=None, integrity_check="restart_checkpoint",
+        reason=("A stage restart is in progress." if active else
+                "The previous restart stopped before the new state was committed. Repeat the restart to restore the checkpoint and retry."),
+        next_action=(f"neptrain workflow status {path}" if active else
+                     f"neptrain workflow restart {path} --generation {generation} "
+                     f"--from {intent['from_stage']} --tasks {intent['task_scope']}"),
+    )
+
+
+def workflow_status(
+    output_dir: str | Path, *, verify: bool = True,
+    report_config_errors: bool = False, _controller_active: bool | None = None,
+) -> WorkflowStatus:
+    """Summarize committed evidence; the CLI may report pending edits independently."""
+    from .config import ConfigError, load_config
+
+    try:
+        workspace = WorkflowWorkspace.locate(output_dir)
+    except FileNotFoundError:
+        workspace = None
+    if workspace and (checkpoint_status := _restart_status(workspace)) is not None:
+        return checkpoint_status
 
     preparation = _coerce_preparation(output_dir)
-    manifest = _validated_manifest(preparation)
-    pending_config_changes = (*inspect_config(manifest["config"]), *inspect_setup_changes(manifest))
+    manifest = _validated_manifest(preparation, verify=verify, check_config=False)
     ledger = _read_workflow_ledger(preparation)
-    progress = _workflow_progress(preparation, manifest, ledger=ledger)
-    generations = _scientific_progress(preparation, manifest, ledger=ledger)
+    config_record = manifest["config"]
+    project = Path(config_record["path"])
+    config: Mapping[str, Any] = {}
+    pending_config_changes = ()
+    config_error = None
+    try:
+        baseline = project.parent / config_record["snapshot"] if config_record.get("snapshot") else project
+        if not baseline.is_file() or file_sha256(baseline) != config_record["sha256"]:
+            inspect_config(config_record)  # Retain migration guidance for older workflows.
+            raise WorkflowConfigError(f"Configuration baseline is missing or damaged: {baseline}")
+        config, _ = load_config(baseline)
+        pending_config_changes = (*inspect_config(config_record), *inspect_setup_changes(manifest))
+        reviewed_config = load_config(project)[0] if pending_config_changes else config
+        check_finalization_policy(manifest, ledger, reviewed_config)
+    except (ConfigError, WorkflowConfigError, OSError) as error:
+        if not report_config_errors:
+            raise WorkflowError(str(error)) from error
+        # YAML parser diagnostics include source lines which can contain credentials.
+        config_error = str(error).splitlines()[0]
+        pending_config_changes = ()
+
+    progress = _workflow_progress(preparation, manifest, ledger=ledger, verify=verify)
+    generations = _scientific_progress(preparation, manifest, ledger=ledger, verify=verify)
     from .controller import controller_running
 
     workspace = WorkflowWorkspace.locate(preparation.output_dir)
@@ -1924,18 +2103,6 @@ def workflow_status(output_dir: str | Path) -> WorkflowStatus:
         raise WorkflowError(
             f"controller state is malformed: {workspace.controller_file}"
         )
-    config: Mapping[str, Any] = {}
-    try:
-        from .config import load_config
-
-        config, _ = load_config(workspace.project_file)
-    except Exception:
-        pass
-    if config:
-        try:
-            check_finalization_policy(manifest, ledger, config)
-        except WorkflowConfigError as error:
-            raise WorkflowError(str(error)) from error
     if ledger is None:
         generation_evidence = any(
             item.is_file() or item.is_symlink()
@@ -1953,7 +2120,7 @@ def workflow_status(output_dir: str | Path) -> WorkflowStatus:
                 "scientific ledger is missing while workflow result or "
                 "execution evidence still exists",
             )
-    active = controller_running(workspace.root)
+    active = controller_running(workspace.root) if _controller_active is None else _controller_active
     controller_state = str(controller.get("state", "prepared"))
     jobs = []
     for item in history:
@@ -2163,6 +2330,8 @@ def workflow_status(output_dir: str | Path) -> WorkflowStatus:
         reason = "workflow is prepared and controller has not started"
         next_action = f"neptrain workflow run {workflow_path}"
 
+    if config_error and not active and state != "complete":
+        next_action = f"Resolve the configuration error in {project} before continuing."
     notification_summary = None
     settings = config.get("notifications", {}).get("feishu", {})
     if settings or workspace.notification_state.is_file():
@@ -2171,7 +2340,9 @@ def workflow_status(output_dir: str | Path) -> WorkflowStatus:
 
     return WorkflowStatus(
         workflow_id=preparation.workflow_id,
-        convergence_configured=bool(config.get("workflow", {}).get("convergence")),
+        convergence_configured=bool(config.get("workflow", {}).get("convergence")) if config else None,
+        integrity_check="sha256" if verify else "metadata",
+        config_error=config_error,
         project_path=str(preparation.output_dir),
         state=state,
         completed_generations=progress.completed_generations,
@@ -2356,6 +2527,7 @@ def _release_paused_scenarios(controller, requested):
     return any(releases.get(sid, -1) >= item["paused_generation"] for sid, item in paused.items())
 
 
+@_serialize_controller_action
 def resume_workflow(
     output_dir: str | Path,
     *,
@@ -2366,77 +2538,65 @@ def resume_workflow(
     """Recover one workflow that has already been started."""
 
     output = Path(output_dir).expanduser().resolve()
-    preparation = _coerce_preparation(output)
     from .controller import (
         PersistentController,
         controller_running,
         start_controller,
     )
 
-    status = workflow_status(output)
-    if status.state == "complete":
-        if release_scenarios:
-            raise WorkflowError("The completed workflow has no paused scenario to release")
-        return WorkflowResume(
-            preparation.workflow_id,
-            "complete",
-            preparation.manifest,
-        )
-    if status.state == "prepared":
-        raise WorkflowError(
-            "workflow has not been started; use "
-            f"neptrain workflow run {shlex.quote(str(output))}"
-        )
-    if status.state == "budget_exhausted":
-        raise WorkflowError(
-            "workflow exhausted its model-generation budget; use "
-            f"neptrain workflow extend {shlex.quote(str(output))} "
-            f"{len(preparation.plans) + 1}"
-        )
-    if status.state == "stalled":
-        raise WorkflowError(
-            "workflow is scientifically stalled; unchanged execution cannot "
-            "make progress. Inspect the accepted generation and revise the "
-            "sampling or evaluation policy before creating a new workflow"
-        )
     if controller_running(output):
         raise WorkflowError("workflow is already running")
-    try:
-        config_changes = accept_config_changes(output)
-    except WorkflowConfigError as error:
-        raise WorkflowError(str(error)) from error
-    if status.state == "damaged":
-        repair_error = None
-        try:
-            _repair_damaged_workflow(preparation)
-        except Exception as error:
-            repair_error = str(error)
-        repaired_status = workflow_status(output)
-        if repaired_status.state == "damaged":
-            detail = repaired_status.reason
-            if repair_error:
-                detail += f"; repair attempt failed: {repair_error}"
-            raise WorkflowError(
-                "workflow has authoritative damage and resume was refused "
-                f"before launching work: {detail}. Restore the missing files "
-                "from backup or create a new workflow"
-            )
-        status = repaired_status
+    with stopped_workflow_lock(output) as workspace:
+        preparation = _coerce_preparation(output)
+        status = workflow_status(output, _controller_active=False)
         if status.state == "complete":
+            if release_scenarios:
+                raise WorkflowError("The completed workflow has no paused scenario to release")
             return WorkflowResume(
                 preparation.workflow_id,
-                "repair",
+                "complete",
                 preparation.manifest,
             )
-    with ExitStack() as locks:
-        diagnosing = bool(release_scenarios or status.state == "diagnosis_required")
-        if diagnosing:
-            locks.enter_context(_workflow_lock(output))
-            lock = locks.enter_context(WorkflowWorkspace.locate(output).controller_lock.open("a+"))
+        if status.state == "prepared":
+            raise WorkflowError(
+                "workflow has not been started; use "
+                f"neptrain workflow run {shlex.quote(str(output))}"
+            )
+        if status.state == "budget_exhausted":
+            raise WorkflowError(
+                "workflow exhausted its model-generation budget; use "
+                f"neptrain workflow extend {shlex.quote(str(output))} "
+                f"{len(preparation.plans) + 1}"
+            )
+        if status.state == "stalled":
+            raise WorkflowError(
+                f"workflow is scientifically stalled. {status.next_action}"
+            )
+        config_changes = _update_config_locked(workspace)
+        if status.state == "damaged":
+            repair_error = None
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise WorkflowError("workflow is already running") from error
+                _repair_damaged_workflow(preparation)
+            except Exception as error:
+                repair_error = str(error)
+            repaired_status = workflow_status(output, _controller_active=False)
+            if repaired_status.state == "damaged":
+                detail = repaired_status.reason
+                if repair_error:
+                    detail += f"; repair attempt failed: {repair_error}"
+                raise WorkflowError(
+                    "workflow has authoritative damage and resume was refused "
+                    f"before launching work: {detail}. Restore the missing files "
+                    "from backup or create a new workflow"
+                )
+            status = repaired_status
+            if status.state == "complete":
+                return WorkflowResume(
+                    preparation.workflow_id,
+                    "repair",
+                    preparation.manifest,
+                )
+        diagnosing = bool(release_scenarios or status.state == "diagnosis_required")
         controller = PersistentController(output)
         blocked_generation = controller.state.get("activation_diagnosis_generation") if diagnosing else None
         if blocked_generation:
@@ -2495,10 +2655,11 @@ def resume_workflow(
     )
 
 
+@_serialize_controller_action
 def restart_workflow(
     output_dir: str | Path,
     *,
-    generation: int,
+    generation: int | None = None,
     from_stage: str,
     task_scope: str = "failed",
     dry_run: bool = False,
@@ -2509,7 +2670,6 @@ def restart_workflow(
     """Restart the latest unfinished generation from an explicit stage."""
 
     output = Path(output_dir).expanduser().resolve()
-    preparation = _coerce_preparation(output)
     from .controller import (
         ControllerError,
         PersistentController,
@@ -2518,53 +2678,41 @@ def restart_workflow(
     )
 
     sampling_restart = from_stage == "explore" and task_scope == "all"
-    with _workflow_lock(output):
-        if controller_running(output):
-            raise WorkflowError(
-                "workflow is running; stop it before choosing a restart stage"
-            )
+    if controller_running(output):
+        raise WorkflowError("workflow is running; stop it before choosing a restart stage")
+    options = dict(generation=generation, from_stage=from_stage, task_scope=task_scope, force=force)
+    with stopped_workflow_lock(output, preview=dry_run) as workspace:
+        preparation = _coerce_preparation(output)
         try:
-            controller = (PersistentController(output, _sampling_restart=True)
-                          if sampling_restart else PersistentController(output))
-            if dry_run:
-                plan = controller.plan_restart(
-                    generation=generation, from_stage=from_stage,
-                    task_scope=task_scope, force=force,
-                )
-                controller_result = None
-                action = "restart_preview"
-            else:
-                plan = controller.restart_from(
-                    generation=generation,
-                    from_stage=from_stage,
-                    task_scope=task_scope,
-                    force=force,
-                )
+            planner = PersistentController(output, _allow_config_edits=True,
+                                           _sampling_restart=sampling_restart, freeze_inputs=False)
+            plan, current = planner._plan_restart(**options)
+            progress = _workflow_progress(preparation, planner.manifest)
+            if progress.state == "damaged":
+                raise WorkflowError(f"Restart requires valid workflow artifacts: {progress.reason}. Use workflow resume to repair.")
+
+            def reopen(manifest):
+                nonlocal plan
+                # Construct new attempts from the validated revision. Publish that revision only after rollback succeeds.
+                controller = PersistentController(output, _reviewed_manifest=manifest)
+                plan = controller._apply_restart(plan, current)
                 controller.state["notification_start"] = {
-                    "kind": "restarted", "generation": generation, "stage": from_stage,
-                    "detail": f"Restarting from G{generation} / {from_stage}; task scope: {task_scope}. Completed earlier stages are retained.",
+                    "kind": "restarted", "generation": plan.generation, "stage": from_stage,
+                    "detail": f"Restarting from G{plan.generation} / {from_stage}; task scope: {task_scope}. Completed earlier stages are retained.",
                 }
                 controller._save()
-                controller_result = None
-                action = "restart"
+
+            with nullcontext() if dry_run else _restart_checkpoint(workspace, plan):
+                changes = _update_config_locked(workspace, sampling_restart=sampling_restart,
+                                                preview=dry_run, before_commit=None if dry_run else reopen)
         except ControllerError as error:
             raise WorkflowError(str(error)) from error
 
+    controller_result = None
+    action = "restart_preview" if dry_run else "restart"
     if not dry_run:
-        # Reopening archives the old sampling pool and all downstream evidence first.
-        # A crash here remains recoverable: resume can adopt health edits only while
-        # the latest generation has no current execution or sampling evidence.
-        if sampling_restart:
-            try:
-                accept_config_changes(output)
-            except WorkflowConfigError as error:
-                raise WorkflowError(str(error)) from error
         try:
-            controller_result = start_controller(
-                output,
-                foreground=foreground,
-                poll_interval=poll_interval,
-            )
+            controller_result = start_controller(output, foreground=foreground, poll_interval=poll_interval)
         except ControllerError as error:
             raise WorkflowError(str(error)) from error
 
@@ -2579,6 +2727,8 @@ def restart_workflow(
         restarted_stages=plan.restarted_stages,
         preserved_tasks=plan.preserved_tasks,
         retried_tasks=plan.retried_tasks,
+        collectable_tasks=plan.collectable_tasks,
+        config_changes=changes,
         force=plan.force,
         unconfirmed_jobs=plan.unconfirmed_jobs,
         controller_pid=(
@@ -2590,6 +2740,7 @@ def restart_workflow(
     )
 
 
+@_serialize_controller_action
 def start_workflow(
     output_dir: str | Path,
     *,
@@ -2599,30 +2750,28 @@ def start_workflow(
     """Start exactly one prepared workflow and reject recovery states."""
 
     output = Path(output_dir).expanduser().resolve()
-    preparation = _coerce_preparation(output)
-    status = workflow_status(output)
-    if status.state != "prepared":
-        if status.state == "complete":
-            next_action = f"neptrain workflow status {shlex.quote(str(output))}"
-        elif status.state == "budget_exhausted":
-            next_action = (
-                f"neptrain workflow extend {shlex.quote(str(output))} "
-                f"{len(preparation.plans) + 1}"
-            )
-        else:
-            next_action = f"neptrain workflow resume {shlex.quote(str(output))}"
-        raise WorkflowError(
-            f"workflow run only starts a prepared workflow; current state is "
-            f"{status.state}. Use {next_action}"
-        )
     from .controller import controller_running, start_controller
 
     if controller_running(output):
         raise WorkflowError("workflow is already running")
-    try:
-        config_changes = accept_config_changes(output)
-    except WorkflowConfigError as error:
-        raise WorkflowError(str(error)) from error
+    with stopped_workflow_lock(output) as workspace:
+        preparation = _coerce_preparation(output)
+        status = workflow_status(output, _controller_active=False)
+        if status.state != "prepared":
+            if status.state == "complete":
+                next_action = f"neptrain workflow status {shlex.quote(str(output))}"
+            elif status.state == "budget_exhausted":
+                next_action = (
+                    f"neptrain workflow extend {shlex.quote(str(output))} "
+                    f"{len(preparation.plans) + 1}"
+                )
+            else:
+                next_action = f"neptrain workflow resume {shlex.quote(str(output))}"
+            raise WorkflowError(
+                f"workflow run only starts a prepared workflow; current state is "
+                f"{status.state}. Use {next_action}"
+            )
+        config_changes = _update_config_locked(workspace)
     try:
         controller_result = start_controller(
             output,

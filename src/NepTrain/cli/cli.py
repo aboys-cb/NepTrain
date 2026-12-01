@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sys
 import unicodedata
 from NepTrain import __version__
 from NepTrain.core.config import (
@@ -94,6 +95,8 @@ _STATE_LABELS = {
     "failed": "Failed",
     "rejected": "Acceptance criteria not met",
     "stalled": "Stalled",
+    "restarting": "Stage restart in progress",
+    "restart_interrupted": "Stage restart interrupted",
     "budget_exhausted": "Sampling budget exhausted",
     "diagnosis_required": "Scenario diagnosis required",
     "coverage_exhausted": "Sampling coverage exhausted",
@@ -540,10 +543,10 @@ def _print_current_progress(status, generation):
                 label = (
                     _generation_state(record, status)
                     if record["state"] != "not_started"
-                    else label + "Pending"
+                    else label + ": Pending"
                 )
             else:
-                label += "Pending"
+                label += ": Pending"
             cells.append(label)
         line = ""
         for cell in cells:
@@ -757,6 +760,32 @@ def _print_workflow_status(status, *, show_jobs: bool = True, details: bool = Fa
     print(f"NepTrain · {status.workflow_id}")
     print(f"Path: {status.project_path}")
     print(f"Status: {state} | {location}")
+    if status.state in {
+        "degraded",
+        "paused",
+        "failed",
+        "rejected",
+        "stalled",
+        "restarting",
+        "restart_interrupted",
+        "budget_exhausted",
+        "coverage_exhausted", "diagnosis_required",
+        "damaged",
+    }:
+        print(f"Reason: {status.reason}")
+
+    if getattr(status, "config_error", None):
+        print(f"Configuration error: {status.config_error}")
+    if status.next_action:
+        print(f"Next: {status.next_action}")
+    if getattr(status, "integrity_check", None) == "restart_checkpoint":
+        return
+    pending = getattr(status, "pending_config_changes", ())
+    if pending:
+        print(f"Pending edits in {Path(status.project_path) / 'project.yaml'}; current settings use the accepted configuration.")
+        _print_config_changes(pending, pending=True)
+    if getattr(status, "integrity_check", None) == "metadata":
+        print("Integrity: metadata checked (use --verify for content hashes).")
     print(
         f"Controller heartbeat: {_updated_text(status.updated_at)} (not a job progress timestamp)"
     )
@@ -770,18 +799,6 @@ def _print_workflow_status(status, *, show_jobs: bool = True, details: bool = Fa
         print(
             "Convergence checks are disabled. Coverage or budget exhaustion does not establish accuracy."
         )
-    if status.state in {
-        "degraded",
-        "paused",
-        "failed",
-        "rejected",
-        "stalled",
-        "budget_exhausted",
-        "coverage_exhausted", "diagnosis_required",
-        "damaged",
-    }:
-        print(f"Reason: {status.reason}")
-
     _print_current_progress(status, generation)
     if status.sampling_routes:
         print()
@@ -869,7 +886,6 @@ def _print_workflow_status(status, *, show_jobs: bool = True, details: bool = Fa
                 "  Full convergence details: neptrain workflow status "
                 f"{shlex.quote(str(status.project_path))} --details"
             )
-    _print_config_changes(getattr(status, "pending_config_changes", ()), pending=True)
     _print_reports(status, details=details)
     if show_jobs:
         print(
@@ -908,7 +924,7 @@ def _print_workflow_status(status, *, show_jobs: bool = True, details: bool = Fa
                 print(f"  {job.get('stage', '')} / Job {job.get('job_id')}: {job['detail']}")
             if job.get("bundle"):
                 print(f"  Job directory (stdout.log / output): {job['bundle']}")
-        if status.state in {"failed", "rejected"}:
+        if status.state in {"failed", "rejected"} and not getattr(status, "config_error", None):
             print(
                 "Resolve the error shown in the logs, then resume to retry unfinished stages."
             )
@@ -927,24 +943,21 @@ def _print_workflow_status(status, *, show_jobs: bool = True, details: bool = Fa
         for path in available_results:
             print(f"  {path}")
         print(f"Generation reports: {Path(status.project_path) / 'generations'}")
-    if status.next_action and status.state not in {"running", "waiting", "degraded"}:
-        print(f"Next: {status.next_action}")
 
 
-def _print_config_changes(changes, *, pending=False):
+def _print_config_changes(changes, *, pending=False, preview=False):
     if not changes:
         return
-    print("Pending configuration changes:" if pending else "Configuration changes applied:")
+    print("Pending configuration changes:" if pending or preview else "Configuration changes applied:")
     for change in changes:
         old = json.dumps(change["before"], ensure_ascii=False)
         new = json.dumps(change["after"], ensure_ascii=False)
         print(f"  {change['field']}: {old} -> {new}")
+        if change.get("path"):
+            print(f"    File: {change['path']}")
         print(f"    Applies to: {change['applies_to']}")
         if change.get("warning"):
             print(f"    Note: {change['warning']}")
-    print("Submitted jobs are not resubmitted. Check any launch-script notes above.")
-    if pending:
-        print("Stop the controller with --keep-jobs, then resume to apply these changes.")
 
 
 def _print_workflow_control(payload, *, json_output=False):
@@ -969,7 +982,7 @@ def _print_workflow_control(payload, *, json_output=False):
     root = payload.get("project")
     if root:
         print(f"Path: {root}")
-    _print_config_changes(payload.get("config_changes", ()))
+    _print_config_changes(payload.get("config_changes", ()), preview=action == "restart_preview")
     if payload.get("config_warning"):
         print(f"Note: {payload['config_warning']}")
     if "total_model_generations" in payload:
@@ -1000,8 +1013,10 @@ def _print_workflow_control(payload, *, json_output=False):
         for job in payload["unconfirmed_jobs"]:
             print(f"  Job {job['execution_id']} / {job['target']}: {job['detail']}")
     if "retried_tasks" in payload:
+        collection = "to collect" if action == "restart_preview" else "collected"
         print(
-            f"Tasks: preserved {payload.get('preserved_tasks', 0)}, retried {payload['retried_tasks']}"
+            f"Tasks: {payload.get('preserved_tasks', 0)} preserved, "
+            f"{payload.get('collectable_tasks', 0)} {collection}, {payload['retried_tasks']} to resubmit"
         )
     if isinstance(payload.get("current_execution"), dict):
         execution = payload["current_execution"]
@@ -1029,6 +1044,8 @@ def run_project_command(args):
     )
 
     project = Path(args.project).expanduser()
+    if args.prepare_only and (getattr(args, "foreground", False) or getattr(args, "poll_interval", None) is not None):
+        raise WorkflowError("--prepare-only cannot be combined with --foreground or --poll-interval")
     if project.is_dir():
         invalid = [
             option
@@ -1066,9 +1083,7 @@ def run_project_command(args):
                     else path.resolve()
                 )
             if not output:
-                workflow_id = str(
-                    config.get("workflow", {}).get("id", "")
-                ).strip()
+                workflow_id = str(config.get("workflow", {}).get("id") or args.workflow_id or "").strip()
                 if workflow_id:
                     output = str((project.parent / workflow_id).resolve())
         if not initial_training or not output:
@@ -1110,12 +1125,11 @@ def run_project_command(args):
 
 def run_status_command(args):
     from dataclasses import asdict
-    from NepTrain.core.workflow import WorkflowError, workflow_status
+    from NepTrain.core.workflow import workflow_status
 
-    try:
-        status = workflow_status(args.project)
-    except WorkflowError as error:
-        raise SystemExit(f"NepTrain: error: {error}") from error
+    status = workflow_status(
+        args.project, verify=getattr(args, "verify", False), report_config_errors=True
+    )
     if args.json:
         _print_json(
             {
@@ -1130,36 +1144,33 @@ def run_status_command(args):
 
 
 def run_resume_command(args):
-    from NepTrain.core.workflow import WorkflowError, resume_workflow
+    from NepTrain.core.workflow import resume_workflow
 
-    try:
-        scenarios = tuple(getattr(args, "release_scenario", ()))
-        result = resume_workflow(args.project, release_scenarios=scenarios) if scenarios else resume_workflow(args.project)
-    except WorkflowError as error:
-        raise SystemExit(f"NepTrain: error: {error}") from error
+    result = resume_workflow(
+        args.project, release_scenarios=tuple(args.release_scenario),
+        foreground=args.foreground, poll_interval=args.poll_interval,
+    )
     payload = _workflow_resume_payload(result)
     _print_workflow_control(payload, json_output=getattr(args, "json", False))
+    return result.controller_exit_code or 0
 
 
 def run_restart_command(args):
     from dataclasses import asdict
 
-    from NepTrain.core.workflow import WorkflowError, restart_workflow
+    from NepTrain.core.workflow import restart_workflow
     from NepTrain.core.workflow_workspace import WorkflowWorkspace
 
-    try:
-        result = restart_workflow(
-            args.project,
-            generation=args.generation,
-            from_stage=args.from_stage,
-            task_scope=args.tasks,
-            dry_run=args.dry_run,
-            force=getattr(args, "force", False),
-            foreground=args.foreground,
-            poll_interval=args.poll_interval,
-        )
-    except WorkflowError as error:
-        raise SystemExit(f"NepTrain: error: {error}") from error
+    result = restart_workflow(
+        args.project,
+        generation=args.generation,
+        from_stage=args.from_stage,
+        task_scope=args.tasks,
+        dry_run=args.dry_run,
+        force=args.force,
+        foreground=args.foreground,
+        poll_interval=args.poll_interval,
+    )
     payload = asdict(result)
     payload["protocol"] = "neptrain.workflow-restart.v1"
     payload["manifest"] = str(result.manifest)
@@ -1191,20 +1202,12 @@ def _workflow_resume_payload(result):
 
 
 def run_extend_command(args):
-    from NepTrain.core.workflow import WorkflowError, extend_workflow, workflow_status
-    from NepTrain.core.workflow_workspace import WorkflowWorkspace
-    from NepTrain.core.config import load_config
+    from NepTrain.core.workflow import extend_workflow, workflow_status
 
-    try:
-        workspace = WorkflowWorkspace.locate(args.project)
-        previous_config, _ = load_config(workspace.project_file)
-        previous_total = int(previous_config["workflow"]["max_model_generations"])
-        preparation = extend_workflow(args.project, args.generations)
-    except WorkflowError as error:
-        raise SystemExit(f"NepTrain: error: {error}") from error
-    from NepTrain.core.config import load_config
-    config, _ = load_config(preparation.config_file)
-    total = int(config["workflow"]["max_model_generations"])
+    preparation = extend_workflow(args.project, args.generations)
+    budget_change = next(change for change in preparation.config_changes
+                         if change["field"] == "workflow.max_model_generations")
+    previous_total, total = budget_change["before"], budget_change["after"]
     _print_workflow_control(
         {
             "protocol": "neptrain.workflow-extend.v1",
@@ -1212,6 +1215,7 @@ def run_extend_command(args):
             "total_model_generations": total,
             "previous_model_generations": previous_total,
             "added_generations": total - previous_total,
+            "config_changes": preparation.config_changes,
             "project": str(preparation.output_dir),
             "next_action": workflow_status(preparation.output_dir).next_action,
         },
@@ -1220,14 +1224,9 @@ def run_extend_command(args):
 
 
 def run_stop_command(args):
-    from NepTrain.core.controller import ControllerError, stop_workflow
+    from NepTrain.core.controller import stop_workflow
 
-    try:
-        result = stop_workflow(
-            args.project, cancel_jobs=bool(args.cancel_jobs)
-        )
-    except ControllerError as error:
-        raise SystemExit(f"NepTrain: error: {error}") from error
+    result = stop_workflow(args.project, cancel_jobs=bool(args.cancel_jobs))
     _print_workflow_control(
         {
             "protocol": "neptrain.workflow-stop.v1",
@@ -2684,8 +2683,6 @@ def build_workflow_commands(subparsers):
     run.add_argument("--output")
     run.add_argument("--workflow-id")
     run.add_argument("--prepare-only", action="store_true")
-    run.add_argument("--foreground", action="store_true")
-    run.add_argument("--poll-interval", type=float)
 
     status = actions.add_parser(
         "status", help="Show scientific progress and current execution state."
@@ -2693,6 +2690,8 @@ def build_workflow_commands(subparsers):
     status.set_defaults(func=run_status_command)
     status.add_argument("project")
     status.add_argument("--json", action="store_true")
+    status.add_argument("--verify", action="store_true",
+                        help="Verify workflow input and artifact integrity when reporting status.")
     status.add_argument(
         "--details",
         action="store_true",
@@ -2705,7 +2704,7 @@ def build_workflow_commands(subparsers):
     )
 
     resume = actions.add_parser(
-        "resume", help="Start or restart an existing workflow controller."
+        "resume", help="Continue a previously started workflow."
     )
     resume.set_defaults(func=run_resume_command)
     resume.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
@@ -2720,7 +2719,8 @@ def build_workflow_commands(subparsers):
     restart.set_defaults(func=run_restart_command)
     restart.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     restart.add_argument("project")
-    restart.add_argument("--generation", type=int, required=True)
+    restart.add_argument("--generation", type=int,
+                         help="Check that the latest unfinished generation has this number (default: use the latest).")
     restart.add_argument(
         "--from",
         dest="from_stage",
@@ -2745,8 +2745,11 @@ def build_workflow_commands(subparsers):
         "--force", action="store_true",
         help="Abandon attempts whose exit is unconfirmed and use new task directories. Does not cancel old jobs; they may still consume resources.",
     )
-    restart.add_argument("--foreground", action="store_true")
-    restart.add_argument("--poll-interval", type=float)
+    for command in (run, resume, restart):
+        command.add_argument("--foreground", action="store_true",
+                             help="Wait for the controller and return its exit code.")
+        command.add_argument("--poll-interval", type=float, metavar="SECONDS",
+                             help="Override the controller poll interval (finite, at least 0.2 seconds).")
 
     extend = actions.add_parser(
         "extend", help="Increase the maximum model-generation budget."
@@ -2821,8 +2824,24 @@ def build_internal_commands(subparsers):
     )
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        argv = sys.argv[1:]
+        options = argv[:argv.index("--")] if "--" in argv else argv
+        if options[:1] == ["workflow"] and "--json" in options:
+            command = options[1] if len(options) >= 2 and not options[1].startswith("-") else "workflow"
+            _workflow_json_error(command, message)
+            self.exit(2)
+        super().error(message)
+
+
+def _workflow_json_error(command, message):
+    _print_json({"protocol": "neptrain.workflow-error.v1", "command": command, "error": message})
+    return 2
+
+
 def main():
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="neptrain",
         description=(
             "Run individual NEP training, MD, labeling and sampling steps, "
@@ -2856,10 +2875,18 @@ def main():
         pass
     args = parser.parse_args()
     try:
+        if args.command == "workflow" and getattr(args, "poll_interval", None) is not None:
+            from NepTrain.core.config import validated_poll_interval
+            args.poll_interval = validated_poll_interval(args.poll_interval)
         result = args.func(args)
         return result if type(result) is int else None
+    except SystemExit as error:
+        if args.command == "workflow" and getattr(args, "json", False) and isinstance(error.code, str):
+            return _workflow_json_error(args.workflow_action, error.code.removeprefix("NepTrain: error: "))
+        raise
     except Exception as error:
         from NepTrain.core.workflow import WorkflowError
+        from NepTrain.core.workflow_workspace import WorkflowLayoutError
         from NepTrain.core.config import ConfigError
         from NepTrain.core.controller import ControllerError
         from NepTrain.core.execution import ExecutionError
@@ -2868,6 +2895,7 @@ def main():
 
         lightweight_errors = (
             WorkflowError,
+            WorkflowLayoutError,
             ConfigError,
             ControllerError,
             ExecutionError,
@@ -2889,6 +2917,8 @@ def main():
             and type(error).__name__ in scientific_error_names
         )
         if isinstance(error, lightweight_errors) or is_scientific_error:
+            if args.command == "workflow" and getattr(args, "json", False):
+                return _workflow_json_error(args.workflow_action, str(error))
             parser.exit(2, f"NepTrain: error: {error}\n")
         raise
 

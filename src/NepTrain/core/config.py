@@ -24,6 +24,18 @@ class ConfigError(ValueError):
     """Raised when a project configuration is incomplete or inconsistent."""
 
 
+def validated_poll_interval(value) -> float:
+    if isinstance(value, bool):
+        raise ConfigError("execution.poll_interval must be numeric")
+    try:
+        interval = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ConfigError("execution.poll_interval must be numeric") from error
+    if not math.isfinite(interval) or interval < 0.2:
+        raise ConfigError("execution.poll_interval must be finite and at least 0.2 seconds")
+    return interval
+
+
 _FIELDS: dict[str, set[str]] = {
     "training": {
         "backend",
@@ -859,12 +871,7 @@ def validate_config(config: Mapping[str, Any]) -> None:
                 "0.2 and 30 seconds"
             )
 
-    try:
-        interval = float(execution.get("poll_interval", 30))
-    except (TypeError, ValueError) as error:
-        raise ConfigError("execution.poll_interval must be numeric") from error
-    if interval < 0.2:
-        raise ConfigError("execution.poll_interval must be at least 0.2 seconds")
+    validated_poll_interval(execution.get("poll_interval", 30))
     targets = _mapping(execution, "targets")
     routes = _mapping(execution, "stage_targets")
     required_routes = {"training", "sampling", "labeling", "analysis"}

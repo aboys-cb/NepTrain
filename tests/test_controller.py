@@ -3496,7 +3496,7 @@ def test_failed_labels_are_skipped_without_blocking_successful_siblings(
 
 
 @pytest.mark.usefixtures("legacy_workflow_protocol")
-def test_controller_stalls_when_every_label_fails(tmp_path):
+def test_controller_stalls_when_every_label_fails(tmp_path, monkeypatch):
     config, initial = _controller_inputs(tmp_path)
     _write(tmp_path / "INCAR", "IBRION = -1\nNSW = 0\nISPIN = 1\n")
     _write_vasp_resources(tmp_path)
@@ -3575,6 +3575,30 @@ def test_controller_stalls_when_every_label_fails(tmp_path):
     status = workflow_status(preparation.output_dir)
     assert status.state == "stalled"
     assert [job["state"] for job in status.jobs].count("SKIPPED") == 3
+
+
+    # Repair the launcher in place and rebuild only failed label shards.
+    from NepTrain.core.workflow import restart_workflow
+    from test_workflow import _edit_runtime_project
+
+    _edit_runtime_project(preparation, {"execution.targets.label.command": "corrected-neptrain"})
+    before = [path.read_bytes() for path in (preparation.manifest, controller.workspace.ledger,
+                                               controller.workspace.controller_file)]
+    preview = restart_workflow(preparation.output_dir, from_stage="label", dry_run=True)
+    assert (preview.generation, preview.retried_tasks) == (1, 3)
+    assert [change["field"] for change in preview.config_changes] == ["execution.targets.label.command"]
+    assert before == [path.read_bytes() for path in (preparation.manifest, controller.workspace.ledger,
+                                                      controller.workspace.controller_file)]
+    monkeypatch.setattr("NepTrain.core.controller.start_controller", lambda *args, **kwargs: 123)
+    result = restart_workflow(preparation.output_dir, from_stage="label")
+    assert result.config_changes == preview.config_changes
+    assert result.retried_tasks == preview.retried_tasks
+    pending = json.loads(controller.workspace.controller_file.read_text())["current"]
+    assert len(pending["tasks"]) == 3 and pending["attempt"] == 2
+    for task in pending["tasks"]:
+        assert task["handle"] is None
+        descriptor = json.loads((Path(task["bundle"]) / "task.json").read_text())
+        assert descriptor["target"]["command"] == "corrected-neptrain"
 
 
 @pytest.mark.usefixtures("legacy_workflow_protocol")
@@ -6335,7 +6359,7 @@ def test_diagnosis_terminal_and_targeted_resume_persist_across_controller_restar
     }}}
     monkeypatch.setattr(PersistentController, "_ledger", lambda self: ledger)
     assert controller._next() is None and controller.state["state"] == "diagnosis_required"
-    monkeypatch.setattr(workflow, "workflow_status", lambda path: SimpleNamespace(state="diagnosis_required"))
+    monkeypatch.setattr(workflow, "workflow_status", lambda path, **kwargs: SimpleNamespace(state="diagnosis_required"))
     monkeypatch.setattr("NepTrain.core.controller.start_controller", lambda *args, **kwargs: 1)
     assert workflow.resume_workflow(prepared.output_dir).action == "diagnosis_required"
     with pytest.raises(workflow.WorkflowError, match="Unknown paused scenario"):
@@ -6524,3 +6548,92 @@ def test_preselected_dft_group_resumes_without_replacement(tmp_path):
         and label["metrics"]["labeled_count"] == 2
     )
     assert sum(stage == "label" for stage, _ in launches) == 3
+
+
+def test_active_controller_packages_only_accepted_inputs(tmp_path, monkeypatch):
+    project, initial = _controller_inputs(tmp_path)
+    prepared = prepare_workflow(project, initial, tmp_path / "workflow")
+    launches = []
+    controller = PersistentController(prepared.output_dir, executor_factory=lambda t: ImmediateExecutor(t, launches))
+    manifest = json.loads(prepared.manifest.read_text())
+    template = next(row for row in manifest["dependencies"] if row["role"] == "training_config")
+    Path(template["path"]).write_text("edited during active run\n")
+    controller.tick()
+    bundle = Path(controller.state["current"]["bundle"])
+    descriptor = json.loads((bundle / "task.json").read_text())
+    assert _sha256(bundle / descriptor["config"]["training"]["config_path"]) == template["sha256"]
+    assert len(launches) == 1
+
+    frozen = Path(controller.config["training"]["config_path"])
+    copy_input = execution_module._copy_input
+
+    def damaged_copy(source, target):
+        copy_input(source, target)
+        if source == frozen:
+            target.write_text("bad bytes in packaged task\n")
+
+    monkeypatch.setattr(execution_module, "_copy_input", damaged_copy)
+    tasks = tmp_path / "copy-test"
+    with pytest.raises(ExecutionError, match="differs from accepted"):
+        build_stage_task(tasks, workflow_root=prepared.output_dir, workflow_id=prepared.workflow_id,
+                         generation=1, stage="train", attempt=2, target=controller.targets["gpu"],
+                         plan=controller.plans[0], config=controller.config,
+                         initial_training=controller.initial_training, context=StageContext(
+                             generation=1, generation_dir=tasks, plan=controller.plans[0], artifacts={}, previous_artifacts={},
+                         ), accepted_input_hashes=controller.accepted_input_hashes)
+    assert not list(tasks.iterdir())
+
+
+@pytest.mark.parametrize("outcome", ["valid", "invalid", "disconnected"])
+def test_group_restart_collects_finished_results_before_retry(tmp_path, monkeypatch, outcome):
+    project, initial = _controller_inputs(tmp_path)
+    project.write_text(project.read_text().replace("smoke_passed: 1\n", "smoke_passed: 2\n"))
+    prepared = prepare_workflow(project, initial, tmp_path / "workflow")
+    executor = ImmediateExecutor(None, [])
+    controller = PersistentController(prepared.output_dir, executor_factory=lambda _: executor)
+    for _ in range(6):
+        controller.tick()
+        if (controller.state.get("current") or {}).get("stage") == "explore":
+            break
+    current = controller.state["current"]
+    assert current["stage"] == "explore" and len(current["tasks"]) == 2
+    original = [item["task_id"] for item in current["tasks"]]
+    assert all(load_stage_result(item["bundle"])[0]["task_id"] == item["task_id"]
+               and not item.get("collected_bundle") for item in current["tasks"])
+    files = [controller.workspace.ledger, controller.workspace.controller_file]
+    before = [p.read_bytes() for p in files]
+    preview = controller.plan_restart(from_stage="explore")
+    assert (preview.generation, preview.collectable_tasks, preview.retried_tasks) == (1, 2, 0)
+    assert [p.read_bytes() for p in files] == before
+    if outcome == "disconnected":
+        def disconnected(handle):
+            raise ExecutionError("connection lost")
+        monkeypatch.setattr(executor, "collect", disconnected)
+        with pytest.raises(ControllerError, match="connection lost"):
+            controller.restart_from(from_stage="explore")
+        assert [p.read_bytes() for p in files] == before
+        return
+    if outcome == "invalid":
+        (Path(current["tasks"][1]["bundle"]) / "result.json").write_text("{}")
+    plan = controller.restart_from(from_stage="explore")
+    current = controller.state["current"]
+    valid_count = 1 if outcome == "invalid" else 2
+    assert (plan.collectable_tasks, plan.retried_tasks) == (valid_count, 2 - valid_count)
+    assert [item["task_id"] for item in current["tasks"][:valid_count]] == original[:valid_count]
+    previous_launches = executor.launches.count(("explore", "md"))
+    controller.tick()
+    assert executor.launches.count(("explore", "md")) == previous_launches + 2 - valid_count
+
+
+@pytest.mark.parametrize("exit_code,permanent", [(44, True), (255, False)])
+def test_remote_collect_distinguishes_missing_result_from_lost_connection(tmp_path, exit_code, permanent):
+    controller, executor = _restart_probe(tmp_path)
+    task = executor.tasks[0]
+    handle = ExecutionHandle(task.task_id, task.target, "slurm", "701", str(task.bundle), "/work/task")
+    def ssh(command, **kwargs):
+        return subprocess.CompletedProcess(command, exit_code, "", "remote read failed")
+    transport = ExecutionTransport(ExecutionTarget("md", "slurm", host="fixture"), runner=ssh)
+    with pytest.raises(ExecutionError) as captured:
+        transport.collect(handle)
+    assert isinstance(captured.value, PermanentExecutionError) == permanent
+    assert not list(controller.workspace.tasks_dir.glob(".*.collecting-*"))

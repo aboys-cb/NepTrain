@@ -776,12 +776,55 @@ def test_workflow_control_human_summary_keeps_restart_details(capsys):
     from NepTrain.cli.cli import _print_workflow_control
     value = {"workflow_id": "case", "action": "restart_preview", "project": "/tmp/a b",
              "reused_stages": ["train", "explore"], "restarted_stages": ["label"],
-             "preserved_tasks": 4, "retried_tasks": 1}
+             "preserved_tasks": 4, "collectable_tasks": 2, "retried_tasks": 1,
+             "config_changes": [{"field": "execution.targets.gpu.setup_script.contents",
+                                 "path": "gpu.sh", "before": "old", "after": "new", "applies_to": "new jobs"}]}
     _print_workflow_control(value)
     out = capsys.readouterr().out
     assert (
-        "Restart preview (no changes made)" in out and "preserved 4, retried 1" in out
+        "Restart preview (no changes made)" in out and "4 preserved, 2 to collect, 1 to resubmit" in out
     )
     assert "'/tmp/a b'" in out and not out.startswith("{")
+    assert "Pending configuration changes" in out and "gpu.sh" in out
     _print_workflow_control(value, json_output=True)
     assert json.loads(capsys.readouterr().out) == value
+
+
+@pytest.mark.parametrize("action,extra", [
+    ("run", ["--poll-interval", "nan"]),
+    ("resume", ["--foreground", "--poll-interval", "inf"]),
+    ("restart", ["--from", "train", "--poll-interval", "0"]),
+])
+def test_workflow_json_rejects_invalid_interval_before_opening_project(tmp_path, action, extra):
+    result = _help("workflow", action, str(tmp_path / "missing"), *extra, "--json")
+    payload = json.loads(result.stdout)
+    assert result.returncode == 2 and not result.stderr
+    assert payload["protocol"] == "neptrain.workflow-error.v1" and payload["command"] == action
+    assert "0.2" in payload["error"]
+
+
+@pytest.mark.parametrize("action,extra", [("run", []), ("resume", []), ("restart", ["--from", "label"]),
+                                           ("extend", ["4"]), ("stop", []), ("status", [])])
+def test_workflow_invalid_directory_is_a_single_json_error(tmp_path, action, extra):
+    result = _help("workflow", action, str(tmp_path), *extra, "--json")
+    assert result.returncode == 2 and not result.stderr
+    assert json.loads(result.stdout)["command"] == action
+
+
+def test_workflow_argument_and_layout_errors(tmp_path):
+    result = _help("workflow", "restart", str(tmp_path), "--json")
+    assert result.returncode == 2 and not result.stderr
+    assert "--from" in json.loads(result.stdout)["error"]
+    marker = tmp_path / ".neptrain/layout.json"
+    marker.parent.mkdir()
+    marker.write_text('{"layout":"neptrain.workflow","version":99}')
+    result = _help("workflow", "stop", str(tmp_path))
+    assert result.returncode == 2 and not result.stdout
+    assert "unsupported workflow layout" in result.stderr and "Traceback" not in result.stderr
+
+
+def test_prepare_only_rejects_controller_options_before_creating_output(tmp_path):
+    result = _help("workflow", "run", str(tmp_path / "project.yaml"), "--output", str(tmp_path / "out"),
+                   "--prepare-only", "--foreground", "--json")
+    assert result.returncode == 2 and "--prepare-only" in json.loads(result.stdout)["error"]
+    assert not (tmp_path / "out").exists()
