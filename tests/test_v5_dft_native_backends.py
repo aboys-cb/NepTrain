@@ -19,9 +19,11 @@ from NepTrain.backends.labeling.abacus.native import (
 from NepTrain.backends.labeling.vasp import deltaspin
 from NepTrain.backends.labeling.vasp.hubbard import configure_hubbard, validate_hubbard
 from NepTrain.backends.labeling.vasp.io import VaspInput, read_vasp_input
+from NepTrain.backends.labeling.vasp.native import NativeVaspError, NativeVaspRequest, run_native_vasp
 from NepTrain.backends.labeling.vasp.resources import VaspResourceError, validate_vasp_resources
 from NepTrain.cli.resources import pin_vasp_resources
 from NepTrain.scientific.structures import read_structures
+from NepTrain.scientific.spin import write_spin_extxyz
 
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -44,6 +46,55 @@ def test_vasp_deltaspin_parse_full_outcar_fixture():
     assert np.allclose(res.spin[0], [0.3500000809, -0.0000000002, 2.6769999639], atol=1e-9)
     assert np.allclose(res.mforce[0], [0.0072313466, 0.0000003270, 0.0494295373], atol=1e-9)
     assert np.allclose(res.mforce[1], [-0.0072396120, 0.0000004429, 0.0494380481], atol=1e-9)
+
+
+@pytest.mark.parametrize(("printed", "free_energy", "expected"), [
+    ("-18.6513695053390620", -18.65136951, -18.6513695053390620),
+    (None, -12.34567890, -12.34567890),
+    ("********", -12.34567890, -12.34567890),
+    ("NaN", -12.34567890, -12.34567890),
+    (None, None, None),
+    (None, float("nan"), None),
+])
+def test_vasp_deltaspin_energy_label(tmp_path, monkeypatch, printed, free_energy, expected):
+    atoms = ase_read(VASP_DS_DIR / "POSCAR", format="vasp")
+    atoms.set_array("spin", np.array([[0.35, 0, 2.677], [-0.35, 0, 2.677]]))
+    sigma0 = -12.34
+
+    def calculate(calc, atoms, properties):
+        outcar = "  free energy    TOTEN  =       -18.65136951 eV\n"
+        outcar += (VASP_DS_DIR / "OUTCAR.final.txt").read_text()
+        outcar += "  FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\n"
+        outcar += "  ---------------------------------------------------\n"
+        if printed is not None:
+            outcar += f"  free  energy   TOTEN  =         {printed} eV\n"
+        outcar += " DeltaSpin high precision TOTEN = -1.80000000000000000E+01 eV\n"
+        (Path(calc.directory) / "OUTCAR").write_text(outcar)
+        calc.results = dict(energy=sigma0, forces=np.zeros((len(atoms), 3)), stress=np.zeros(6))
+        if free_energy is not None:
+            calc.results["free_energy"] = free_energy
+        calc.converged = True
+
+    monkeypatch.setattr(VaspInput, "calculate", calculate)
+    monkeypatch.setattr("NepTrain.backends.labeling.vasp.native.validate_vasp_resources",
+                        lambda *_: {"ase_setups": {}, "combined_sha256": "test"})
+    request = NativeVaspRequest(
+        work_dir=tmp_path, resource_dir=tmp_path, resource_manifest=tmp_path / "resources.json",
+        command="vasp_ncl", input_file=VASP_DS_DIR / "INCAR", use_gamma=True,
+        kpoint_mode="explicit", kspacing=None, ka=(4, 4, 4),
+    )
+    if expected is None:
+        with pytest.raises(NativeVaspError, match="free_energy"):
+            run_native_vasp(atoms, request, case_index=0)
+        return
+    frame = run_native_vasp(atoms, request, case_index=0)
+    output = tmp_path / "labeled.xyz"
+    write_spin_extxyz(output, [frame])
+    restored = ase_read(output)
+    assert restored.get_potential_energy() == expected
+    assert restored.info["energy_sigma0"] == sigma0
+    manifest = json.loads(next(tmp_path.rglob("vasp-result.json")).read_text())
+    assert manifest["result"]["energy_eV"] == expected
 
 
 def test_vasp_deltaspin_parse_partial_atom_outcar_fixture():

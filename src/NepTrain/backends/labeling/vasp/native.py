@@ -153,6 +153,15 @@ def run_native_vasp(
             calculator.results, len(atoms), atoms.get_volume(),
             virial=magnetic_result.virial if magnetic_result is not None else None,
         )
+        if magnetic_result is not None:
+            energy_sigma0 = energy
+            energy = magnetic_result.free_energy
+            if energy is None:
+                if calculator.results.get("free_energy") is None:
+                    raise NativeVaspError("VASP DeltaSpin result is missing free_energy")
+                energy = float(calculator.results["free_energy"])
+                if not np.isfinite(energy):
+                    raise NativeVaspError("VASP DeltaSpin free_energy is non-finite")
         forces = forces[resort]
     except Exception as error:
         _write_manifest(
@@ -172,6 +181,7 @@ def run_native_vasp(
     frame.info["virial"] = virial
     frame.info["dft_electronic_mode"] = electronic_mode
     if magnetic_result is not None:
+        frame.info["energy_sigma0"] = energy_sigma0
         frame.set_array("spin", magnetic_result.projected[resort])
         frame.set_array("mforce", magnetic_result.mforce[resort])
         frame.set_array(

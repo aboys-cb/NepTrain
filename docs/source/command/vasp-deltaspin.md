@@ -84,7 +84,9 @@ neptrain label selected-spin.xyz --backend vasp --project project.yaml --wait --
 
 OUTCAR 必须包含一次 `DeltaSpin final status`，其中 `SCF convergence` 和 `Moment constraint` 都为 `reached`，并满足报告的误差容限。新版磁矩表与磁力表都须覆盖所有原子，约束标记须与实际写出的 `DELTASPIN_ATOMS` 一致。缺失、非有限、分量约束不匹配或原子顺序错误均拒收，输入中残留的旧 `mforce` 不能代替新结果。
 
-输出 `spin` 来自实际收敛磁矩表，单位 μB；`mforce` 来自 `Magnetic force (eV/uB)` 表，按 `spin_lambda` 原符号保存，对应 `L=E+lambda.(M-M_target)`。能量和原子力沿用 ASE 的 VASP 读取路径。`vasp-result.json` 保存输入/输出哈希、磁矩定义、误差和单位。
+训练标签 `energy` 优先取 OUTCAR 最终能量汇总（`FREE ENERGIE OF THE ION-ELECTRON SYSTEM`）中的 `free  energy   TOTEN`，缺失或无有效数值时取 ASE 的 `free_energy`。ASE 的 σ→0 外推能量保存在每帧的 `info["energy_sigma0"]`。两项单位均为 eV/晶胞。
+
+输出 `spin` 来自实际收敛磁矩表，单位 μB；`mforce` 来自 `Magnetic force (eV/uB)` 表，按 `spin_lambda` 原符号保存，对应 `L=E+lambda.(M-M_target)`。原子力由 ASE 读取。`vasp-result.json` 保存输入/输出哈希、磁矩定义、误差和单位。
 
 DeltaSpin 优先从 OUTCAR 的 `Virial tensor (eV/cell)` 表读取并转置为位置方向在前的 virial，保留九个分量及原符号。标注文件按 GPUMD 行序 `xx xy xz yx yy yz zx zy zz` 写出。旧版 OUTCAR 缺少完整表时，沿用 ASE 应力换算。六分量应力只能还原对称张量。若完整表存在但数据有误，该结构标注失败。
 

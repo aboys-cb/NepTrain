@@ -115,6 +115,20 @@ class DeltaSpinResult:
     projected: np.ndarray
     virial: np.ndarray | None = None
     unconstrained_moment_print_precision: float | None = None
+    free_energy: float | None = None
+
+
+def _read_free_energy(text: str) -> float | None:
+    match = re.search(
+        r"^[ \t]*FREE ENERGIE OF THE ION-ELECTRON SYSTEM \(eV\)[ \t]*\n"
+        r"[ \t]*-+[ \t]*\n[ \t]*free[ \t]+energy[ \t]+TOTEN[ \t]*=[ \t]*"
+        r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?)[ \t]+eV[ \t]*$",
+        text, re.MULTILINE,
+    )
+    if match is None:
+        return None
+    value = float(match[1].upper().replace("D", "E"))
+    return value if np.isfinite(value) else None
 
 
 def _read_virial(text: str) -> np.ndarray | None:
@@ -250,4 +264,5 @@ def read_result(path: Path, symbols: list[str], targets: np.ndarray, *, active=N
     return DeltaSpinResult(
         spin, mforce, moment_def, max_error, tolerance, active, projected,
         virial=_read_virial(text), unconstrained_moment_print_precision=precision,
+        free_energy=_read_free_energy(text),
     )
