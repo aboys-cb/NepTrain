@@ -198,3 +198,79 @@ def test_gpumd_keyword_replacement_and_duplicate_rejection():
     dup_lines = ["generation 100\n", "generation 200\n"]
     with pytest.raises(TrainingError, match="more than once"):
         _replace_gpumd_keyword(dup_lines, "generation", "50")
+
+
+def test_run_lammps_strips_nep_forces_and_removes_raw_dump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import subprocess
+    from NepTrain.backends.md.lammps import run_lammps
+    from NepTrain.scientific.structures import read_structures
+
+    fe = Atoms("Fe2", positions=[[0.0, 0.0, 0.0], [1.4, 1.4, 1.4]], cell=[2.8, 2.8, 2.8], pbc=True)
+    fe.arrays["spin"] = np.array([[0.0, 0.0, 2.2], [0.0, 0.0, 2.2]], dtype=float)
+    model_file = tmp_path / "nep.txt"
+    model_file.write_text("nep4 1 Fe\n", encoding="utf-8")
+
+    class _FakeModelInfo:
+        elements = ("Fe",)
+
+        def supports(self, cap: str) -> bool:
+            return cap == "spin"
+
+    monkeypatch.setattr("nep_adapters.inspect_model", lambda *a, **k: _FakeModelInfo())
+    monkeypatch.setattr("NepTrain.backends.md.lammps.resolve_backend", lambda *a, **k: "cpu")
+
+    def _fake_run(cmd, cwd, **kwargs):
+        out_dir = Path(cwd)
+        _make_dump(
+            out_dir / "dump.lammpstrj",
+            [
+                (
+                    10,
+                    np.diag([2.8, 2.8, 2.8]),
+                    np.array([[0.0, 0.0, 0.0], [1.4, 1.4, 1.4]]),
+                    ["sp", "spx", "spy", "spz", "fmx", "fmy", "fmz", "fx", "fy", "fz"],
+                    np.array(
+                        [
+                            [2.2, 0.0, 0.0, 1.0, 0.01, 0.02, 0.03, 0.1, 0.2, 0.3],
+                            [2.2, 0.0, 0.0, 1.0, -0.01, -0.02, -0.03, -0.1, -0.2, -0.3],
+                        ]
+                    ),
+                )
+            ],
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("NepTrain.backends.md.lammps.subprocess.run", _fake_run)
+
+    run_dir = tmp_path / "md_run"
+    traj_out = tmp_path / "trajectory.xyz"
+    res = run_lammps(
+        atoms=fe,
+        model_file=model_file,
+        output_dir=run_dir,
+        output_file=traj_out,
+        template="units metal\nread_data {{ structure_file }}\ndump trajectory all custom {{ dump_interval }} {{ trajectory_file }} id type x y z sp spx spy spz fmx fmy fmz fx fy fz\nrun {{ steps }}\n",
+        variables={"steps": 10, "dump_interval": 10},
+        inference_backend="cpu",
+        lmp_command="lmp",
+        mpiexec="mpirun",
+        mpi_ranks=1,
+        spin=True,
+    )
+    assert res.completed is True
+    assert traj_out.is_file()
+    # Raw LAMMPS dump must be cleaned up once trajectory.xyz is persisted
+    assert not (run_dir / "dump.lammpstrj").exists()
+    # Model file symlinked instead of duplicated
+    assert (run_dir / "nep.txt").is_symlink()
+    # Persisted trajectory.xyz preserves spin/pos and strips nep_force / nep_mforce
+    saved = read_structures(traj_out)
+    assert len(saved) == 1
+    assert "spin" in saved[0].arrays
+    assert "nep_force" not in saved[0].arrays
+    assert "nep_mforce" not in saved[0].arrays
+    assert "force" not in saved[0].arrays
+    assert "forces" not in saved[0].arrays
+    assert saved[0].calc is None

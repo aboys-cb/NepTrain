@@ -427,7 +427,11 @@ def run_lammps(
     output_dir.mkdir(parents=True, exist_ok=True)
     local_model = output_dir / "nep.txt"
     if model_file.resolve() != local_model.resolve():
-        local_model.write_bytes(model_file.read_bytes())
+        local_model.unlink(missing_ok=True)
+        try:
+            local_model.symlink_to(model_file.resolve())
+        except OSError:
+            local_model.write_bytes(model_file.read_bytes())
     data_file = output_dir / "structure.data"
     prism = write_lammps_data(data_file, atoms, info.elements, spin=spin)
     dump_file = output_dir / "dump.lammpstrj"
@@ -539,6 +543,12 @@ def run_lammps(
         bad_tail_frames=bad_tail_frames,
     )
     for frame, window in zip(frames, health.windows):
+        # MD model forces/mforces are already checked by classify_trajectory and
+        # recorded in trajectory-health.json; drop them before writing extxyz so
+        # trajectory.xyz and candidates.xyz stay compact and fast to parse.
+        for drop_key in ("nep_force", "nep_mforce", "force", "forces"):
+            frame.arrays.pop(drop_key, None)
+        frame.calc = None
         frame.info.update(
             md_window=window,
             md_completed=health.trajectory_completed,
@@ -570,6 +580,9 @@ def run_lammps(
         result_failure_reason = failure_reason
     output_file.parent.mkdir(parents=True, exist_ok=True)
     write_extxyz(output_file, frames)
+    # Remove redundant raw LAMMPS dump once canonical trajectory.xyz is persisted.
+    if dump_file.resolve() != output_file.resolve():
+        dump_file.unlink(missing_ok=True)
     return LammpsRunResult(
         output_file,
         input_file,

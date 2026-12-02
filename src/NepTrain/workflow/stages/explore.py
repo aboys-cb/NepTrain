@@ -158,6 +158,9 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
                     continue
                 if excluded_comp and reduced_composition(frame.get_chemical_symbols()) in excluded_comp:
                     continue
+                for drop_key in ("nep_force", "nep_mforce", "force", "forces"):
+                    frame.arrays.pop(drop_key, None)
+                frame.calc = None
                 frame.info["route_id"] = attempt.route_id
                 if attempt.route_fingerprint and not frame.info.get("route_fingerprint"):
                     frame.info["route_fingerprint"] = attempt.route_fingerprint

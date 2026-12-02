@@ -245,6 +245,9 @@ def _run_gpumd(
     except TrajectoryHealthError as error:
         raise MdError(str(error)) from error
     for frame, window in zip(frames, health.windows):
+        for drop_key in ("nep_force", "nep_mforce", "force", "forces"):
+            frame.arrays.pop(drop_key, None)
+        frame.calc = None
         frame.info.update(
             md_window=window,
             md_completed=health.trajectory_completed,
@@ -270,6 +273,9 @@ def _run_gpumd(
         failure_reason = process_failure
     request.output_file.parent.mkdir(parents=True, exist_ok=True)
     write_extxyz(request.output_file, frames)
+    # Remove redundant raw GPUMD dump.xyz once canonical trajectory.xyz is persisted.
+    if dump.resolve() != request.output_file.resolve():
+        dump.unlink(missing_ok=True)
     return MdResult(
         backend="gpumd",
         trajectory=request.output_file,
