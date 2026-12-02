@@ -77,6 +77,10 @@ def read_vasp_input(calculator, filename):
             if key in seen:
                 raise ValueError(f"duplicate INCAR key: {key.upper()}")
             seen.add(key)
+            if key == "system":
+                # ASE 3.30 read_incar interprets multi-word titles as numeric lists.
+                calculator.set(system=value.strip())
+                continue
             # VASP defines NLSPLINE as logical, but ASE registers it as an integer.
             if key in {"ldeltaspin", "m_deltaspin", "ediff_rho", "nlspline"} or key.startswith(
                 ("deltaspin_", "scf_cuda_")

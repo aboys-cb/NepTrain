@@ -33,7 +33,7 @@ labeling:
 
 以下是内置完整模板。数值设置参考 Fe2 示例；混合参数、ENCUT、展宽和 k 点密度需要针对材料验证。模板默认保留 SOC，可按物理问题将 `LSORBIT` 改为 `.FALSE.`。
 
-```{literalinclude} ../../../src/NepTrain/core/dft/vasp/INCAR.deltaspin
+```{literalinclude} ../../../src/NepTrain/backends/labeling/vasp/INCAR.deltaspin
 :language: text
 ```
 

@@ -145,6 +145,7 @@ def test_vasp_deltaspin_rejects_unconverged_and_invalid_inputs(tmp_path: Path):
     atoms.arrays["spin"] = np.array([[0, 0, 2.5], [0, 0, 0.0], [0, 0, -2.5]], dtype=float)
     calc = VaspInput(pp_path=tmp_path)
     read_vasp_input(calc, VASP_DS_DIR / "INCAR")
+    assert calc.string_params["system"] == "Fe2 canted noncollinear DeltaSpin example"
     # Remove 2-atom DELTASPIN_ATOMS from Fe2 fixture INCAR so prepare_input auto-generates 3-atom mask
     params = deltaspin.custom_parameters(calc)
     params.pop("deltaspin_atoms", None)
