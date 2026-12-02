@@ -1,0 +1,223 @@
+"""Unit tests for scientific core modules: FPS, coverage, prediction diagnostics, spin, perturb, composition."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.build import bulk
+from ase.calculators.singlepoint import SinglePointCalculator
+
+from NepTrain.scientific.composition import reduced_composition
+from NepTrain.scientific.coverage import TrajectoryCoverage, build_coverage
+from NepTrain.scientific.data import structure_id
+from NepTrain.scientific.fps import adaptive_novelty_threshold, element_set
+from NepTrain.scientific.select import select_structures
+from NepTrain.scientific.perturb import PerturbError, perturb
+from NepTrain.scientific.prediction import (
+    NonfinitePrediction,
+    compare_predictions,
+    evaluation_quality,
+    metrics_with_pressure_bias,
+)
+from NepTrain.scientific.spin import (
+    SpinDataError,
+    canonicalize_spin_arrays,
+    migrate_spin_dataset,
+    validate_spin_dataset,
+    validate_spin_structure,
+    write_spin_extxyz,
+)
+from NepTrain.scientific.structures import StructureReadError, read_structures
+from NepTrain.scientific.xyz import write_extxyz
+
+
+def _labeled_frame(atoms: Atoms, *, energy: float = -10.0, force_scale: float = 0.1) -> Atoms:
+    f = atoms.copy()
+    forces = np.arange(len(f) * 3, dtype=float).reshape(len(f), 3) * force_scale
+    f.calc = SinglePointCalculator(f, energy=energy, forces=forces)
+    f.info["virial"] = np.eye(3, dtype=float) * (-0.5 * len(f))
+    return f
+
+
+def test_fps_adaptive_threshold_element_groups_and_extra_missing():
+    al = bulk("Al", "fcc", a=4.05)
+    cu = bulk("Cu", "fcc", a=3.61)
+    assert element_set(al) == ("Al",)
+    assert reduced_composition(["Al", "Al", "O", "O", "O"]) == "Al2O3"
+    assert reduced_composition("Fe4O6") == "Fe2O3"
+
+    refs = [al.copy(), al.copy()]
+    ref_desc = np.array([[0.0, 0.0], [1.0, 0.0]])
+    cands = [al.copy(), al.copy(), cu.copy(), cu.copy()]
+    cands[1].positions[0, 0] += 0.2
+    cands[3].positions[0, 0] += 0.2
+    cand_desc = np.array([[0.05, 0.0], [5.0, 0.0], [0.0, 0.0], [2.0, 0.0]])
+    thresh = adaptive_novelty_threshold(cands, cand_desc, refs, ref_desc)
+    assert thresh > 0.0
+    res = select_structures(
+        cands,
+        references=refs,
+        candidate_descriptors=cand_desc,
+        reference_descriptors=ref_desc,
+        max_selected=2,
+        novelty=0.5,
+    )
+    # One far Al (idx 1) and one Cu from the unseen element group (idx 2 or 3); near Al (0) skipped
+    assert 0 not in res.selected_indices
+    assert 1 in res.selected_indices
+    assert any(i in res.selected_indices for i in (2, 3))
+
+    # Even a single-candidate unseen element group at its centroid is seeded when novelty=0.0
+    res_zero = select_structures(
+        cands[:3],
+        references=refs,
+        candidate_descriptors=cand_desc[:3],
+        reference_descriptors=ref_desc,
+        max_selected=2,
+        novelty=0.0,
+    )
+    assert 2 in res_zero.selected_indices
+
+
+def test_coverage_credit_and_summary(tmp_path: Path):
+    base = bulk("Al", "fcc", a=4.05).repeat((2, 2, 2))
+    ref = _labeled_frame(base)
+    ref.info.update(
+        {
+            "neptrain_label_origin": "dft",
+            "neptrain_label_backend": "vasp",
+            "neptrain_dft_protocol_sha256": "proto1",
+            "phase": "fcc",
+            "scenario_attempt_id": "seed_src",
+        }
+    )
+    cand = base.copy()
+    cand.positions[0, 0] += 0.1
+    cand.info.update(
+        {
+            "attempt_id": "att_1",
+            "scenario_attempt_id": "att_1",
+            "phase": "fcc",
+            "md_step": 100,
+            "frame_step": 100,
+        }
+    )
+    cid = structure_id(cand)
+    cov_path = tmp_path / "cov.npz"
+    build_coverage(
+        cov_path,
+        [cand],
+        [cid],
+        {cid: np.array([10.0, 0.0])},
+        [ref],
+        np.array([[0.0, 0.0]]),
+        seeds={},
+        model="m1",
+        threshold=0.5,
+        backend="vasp",
+        protocol="proto1",
+        reference_protocols=("proto1",),
+    )
+    cov = TrajectoryCoverage(cov_path, model="m1")
+    assert cov.summary(cov.attempts["att_1"])["covered"] is False
+
+    # Crediting the newly labeled candidate marks the attempt covered!
+    cov.credit({cid: "att_1"})
+    assert cov.summary(cov.attempts["att_1"])["covered"] is True
+
+    # Loading with mismatched model signature raises ValueError
+    with pytest.raises(ValueError, match="different sampling model"):
+        TrajectoryCoverage(cov_path, model="wrong_model")
+
+
+def test_prediction_diagnostics_pressure_bias_and_nonfinite():
+    f1 = _labeled_frame(bulk("Al", "fcc", a=4.05).repeat((2, 2, 2)), energy=-20.0)
+    f2 = _labeled_frame(bulk("Al", "fcc", a=4.10).repeat((2, 2, 2)), energy=-19.0)
+    frames = [f1, f2]
+    pred_e = [float(f.get_potential_energy()) + 0.01 * len(f) for f in frames]
+    pred_f = [np.asarray(f.get_forces(), dtype=float) for f in frames]
+    pred_v = [np.asarray(f.info["virial"], dtype=float) / len(f) for f in frames]
+
+    ev = compare_predictions(frames, energy=pred_e, forces=pred_f, virial_per_atom=pred_v)
+    qual = evaluation_quality(ev, frames)
+    assert qual["r2"]["force_r2"] == pytest.approx(1.0)
+    assert qual["element_force_r2"]["Al"] == pytest.approx(1.0)
+    assert qual["outlier_fraction"]["force"] == pytest.approx(0.0)
+
+    pb = metrics_with_pressure_bias(ev, frames)
+    assert "pressure_bias_GPa" in pb
+    assert pb["pressure_bias_GPa"] == pytest.approx(0.0, abs=1e-9)
+
+    bad_ev = compare_predictions(
+        frames, energy=[float("nan"), -19.0], forces=pred_f, virial_per_atom=pred_v
+    )
+    with pytest.raises(NonfinitePrediction):
+        metrics_with_pressure_bias(bad_ev, frames)
+
+
+def test_spin_validation_full_precision_roundtrip_and_migration(tmp_path: Path):
+    fe = Atoms("Fe2", positions=[[0, 0, 0], [1.4, 1.4, 1.4]], cell=[2.8, 2.8, 2.8], pbc=True)
+    spin_val = np.array([[0.123456789012345, 0.0, 2.2], [0.0, -2.2, 0.0]], dtype=float)
+    mforce_val = np.array([[0.01, -0.02, 0.03], [-0.01, 0.02, -0.03]], dtype=float)
+    fe.arrays["spin"] = spin_val
+    fe.arrays["mforce"] = mforce_val
+    fe = _labeled_frame(fe)
+    fe.arrays["spin"] = spin_val
+    fe.arrays["mforce"] = mforce_val
+
+    validate_spin_structure(fe, require_mforce=True)
+    validate_spin_dataset([fe], require_mforce=True)
+
+    # Full %.17g precision preserved across write_spin_extxyz -> read_structures
+    spin_xyz = tmp_path / "spin.xyz"
+    write_spin_extxyz(spin_xyz, [fe])
+    reread = read_structures(spin_xyz)[0]
+    assert reread.arrays["spin"][0, 0] == pytest.approx(0.123456789012345, rel=1e-13, abs=1e-13)
+
+    # Legacy alias migration (`spins` / `magnetic_forces` -> `spin` / `mforce`)
+    legacy = _labeled_frame(Atoms("Fe", positions=[[0, 0, 0]], cell=[3, 3, 3], pbc=True))
+    legacy.arrays["spins"] = np.array([[0.0, 0.0, 2.5]], dtype=float)
+    legacy.arrays["magnetic_forces"] = np.array([[0.0, 0.0, 0.05]], dtype=float)
+    with pytest.raises(SpinDataError):
+        validate_spin_structure(legacy, require_mforce=True)
+
+    legacy_in = tmp_path / "legacy.xyz"
+    write_extxyz(legacy_in, [legacy])
+    migrated_out = tmp_path / "migrated.xyz"
+    summary = migrate_spin_dataset(legacy_in, migrated_out)
+    assert isinstance(summary, dict)
+    migrated_frames = read_structures(migrated_out)
+    assert len(migrated_frames) == 1
+    migrated_frame = migrated_frames[0]
+    assert "spin" in migrated_frame.arrays and "mforce" in migrated_frame.arrays
+    assert "spins" not in migrated_frame.arrays
+
+    # In-memory canonicalization works identically
+    canonicalize_spin_arrays(legacy)
+    validate_spin_structure(legacy, require_mforce=True)
+
+
+def test_perturb_determinism_exclude_output_and_structure_errors(tmp_path: Path):
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    write_extxyz(in_dir / "al.xyz", [bulk("Al", "fcc", a=4.05)])
+    out_file = in_dir / "perturbed.xyz"
+    write_extxyz(out_file, [bulk("Cu", "fcc", a=3.61)])  # existing output in same dir
+
+    p1 = perturb(in_dir, count=4, seed=123, exclude_output=out_file)
+    p2 = perturb(in_dir, count=4, seed=123, exclude_output=out_file)
+    assert len(p1) == 4
+    assert all(f.get_chemical_symbols() == ["Al"] for f in p1)
+    assert np.allclose(p1[0].positions, p2[0].positions)
+    assert np.allclose(p1[0].cell, p2[0].cell)
+
+    with pytest.raises(PerturbError):
+        perturb(in_dir, count=0)
+
+    empty_xyz = tmp_path / "empty.xyz"
+    empty_xyz.write_text("", encoding="utf-8")
+    with pytest.raises(StructureReadError):
+        read_structures(empty_xyz, allow_empty=False)

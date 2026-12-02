@@ -1,8 +1,5 @@
-# MANIFEST.in file
-
-
 recursive-include src *
-prune **/__pycache__
+global-exclude __pycache__ *.py[cod]
 prune docs
 prune examples
 prune .idea

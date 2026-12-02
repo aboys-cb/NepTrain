@@ -1,0 +1,127 @@
+"""Pure read-only workflow status projection (never mutates state or queries Slurm)."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from NepTrain.config.loader import load_project_config
+from .daemon import read_controller_pid
+from .state import StageName
+from .workspace import WorkflowWorkspace
+
+
+@dataclass(frozen=True)
+class WorkflowStatusReport:
+    workflow_id: str
+    root: str
+    run_state: str
+    pause_reason: str | None
+    reason: str
+    generation: int
+    sampling_budget: int
+    current_stage: str | None
+    controller_pid: int | None
+    completed_generations: int
+    latest_model: str | None
+    latest_train: str | None
+    spin: bool = False
+    muted_scenarios: list[str] = field(default_factory=list)
+    recent_evaluations: list[dict[str, Any]] = field(default_factory=list)
+    active_jobs: list[dict[str, Any]] = field(default_factory=list)
+    next_actions: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def inspect_workflow_status(
+    workflow_dir: str | Path, *, include_jobs: bool = False
+) -> WorkflowStatusReport:
+    ws = WorkflowWorkspace.locate(workflow_dir)
+    cfg = load_project_config(ws.project_file, resolve_paths=True)
+    state = ws.state_store.load_state()
+    ledger = ws.state_store.load_ledger()
+    pid = read_controller_pid(ws)
+
+    evals: list[dict[str, Any]] = []
+    completed = 0
+    for gen_num, rec in sorted(ledger.generations.items()):
+        if rec.complete:
+            completed += 1
+        ev = rec.stages.get(StageName.EVALUATE.value)
+        ds = rec.stages.get(StageName.DATASET.value)
+        if ev or ds:
+            evals.append(
+                {
+                    "generation": gen_num,
+                    "kind": rec.kind,
+                    "dataset_count": (ds.metrics.get("dataset_count") if ds else None),
+                    "added_count": (ds.metrics.get("added_count") if ds else None),
+                    "metrics": (ev.metrics.get("metrics") if ev else {}),
+                    "streak": (ev.metrics.get("streak") if ev else None),
+                    "production_ready": (ev.metrics.get("production_ready") if ev else None),
+                }
+            )
+
+    latest_model = ws.latest_dir / "nep.txt"
+    latest_train = ws.latest_dir / "train.xyz"
+
+    actions: list[str] = []
+    if state.run_state == "paused":
+        if state.pause_reason == "activation_regression":
+            actions.append(f"neptrain workflow accept {ws.root}")
+            actions.append(f"Edit {ws.project_file} and run: neptrain workflow restart {ws.root} --from train")
+        elif state.pause_reason == "budget_exhausted":
+            actions.append(
+                f"neptrain workflow extend {ws.root} {cfg.workflow.max_model_generations + 1}"
+            )
+            actions.append(f"neptrain workflow resume {ws.root}")
+        elif state.pause_reason == "md_repeated_failure":
+            actions.append(f"neptrain workflow mute-scenario {ws.root} <scenario_id>")
+            actions.append(f"neptrain workflow resume {ws.root}")
+        else:
+            actions.append(f"Edit {ws.project_file} and run: neptrain workflow resume {ws.root}")
+    elif state.run_state in {"prepared", "stopped", "failed"}:
+        actions.append(f"neptrain workflow resume {ws.root}")
+
+    active_jobs: list[dict[str, Any]] = []
+    if include_jobs and state.active_run is not None:
+        for item in state.active_run.tasks:
+            h = item.handle or {}
+            active_jobs.append(
+                {
+                    "generation": state.active_run.generation,
+                    "stage": state.active_run.stage,
+                    "item_id": item.item_id,
+                    "display_name": item.display_name,
+                    "target": item.target_name,
+                    "job_id": h.get("job_id") or h.get("pid"),
+                    "status": item.status,
+                    "collected": item.collected,
+                    "memory_tier": item.memory_tier,
+                    "attempts": item.attempts,
+                    "detail": item.detail,
+                }
+            )
+
+    return WorkflowStatusReport(
+        workflow_id=state.workflow_id,
+        root=str(ws.root),
+        run_state=state.run_state,
+        pause_reason=state.pause_reason,
+        reason=state.reason,
+        generation=state.current_generation,
+        sampling_budget=cfg.workflow.max_model_generations,
+        current_stage=state.current_stage,
+        controller_pid=pid,
+        completed_generations=completed,
+        latest_model=str(latest_model) if latest_model.exists() else None,
+        latest_train=str(latest_train) if latest_train.exists() else None,
+        spin=bool(cfg.md.spin),
+        muted_scenarios=list(state.muted_scenarios),
+        recent_evaluations=evals[-5:],
+        active_jobs=active_jobs,
+        next_actions=actions,
+    )

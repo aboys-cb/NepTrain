@@ -75,7 +75,7 @@ neptrain md structures/ \
   --model nep.txt \
   --temperature 300 500 700 \
   --ensemble npt \
-  --pressure 0 \
+  --pressure-gpa 0 \
   --steps 100000 \
   --seed 20260727 \
   -o trajectories.xyz

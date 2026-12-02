@@ -1,792 +1,666 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-# @Time    : 2024/10/24 14:33
-# @Author  : 兵
-# @email    : 1747193328@qq.com
+"""Unified, consistent CLI entry point for NepTrain."""
+
+from __future__ import annotations
+
 import argparse
+import json
 from pathlib import Path
 import sys
+from typing import Any, Sequence
 
 from NepTrain import NepTrainError, __version__
-from .doctor import build_doctor, run_doctor as run_doctor
-from .output import (
-    print_json as _print_json,
-    print_workflow_control as _print_workflow_control,
-    print_workflow_status as _print_workflow_status,
+from NepTrain.config.loader import load_project_config
+from NepTrain.config.schema import ExecutionTarget, validated_poll_interval
+from NepTrain.manual.runner import (
+    cancel_manual_operation,
+    inspect_manual_operation,
+    manual_operation_logs,
+    run_manual_label,
+    run_manual_md,
+    run_manual_train,
+    run_manual_worker,
+    wait_manual_operation,
 )
-from .tasks import (
-    build_manual_label,
-    build_manual_md,
-    build_manual_train,
-    build_task_commands,
-    run_manual_label_command as run_manual_label_command,
-    run_manual_md_command as run_manual_md_command,
-    run_manual_train_command as run_manual_train_command,
-    run_manual_worker_command,
-    run_task_command as run_task_command,
+from NepTrain.scientific.perturb import perturb
+from NepTrain.scientific.select import select_from_files
+from NepTrain.scientific.spin import migrate_spin_dataset
+from NepTrain.scientific.xyz import write_extxyz
+from NepTrain.workflow.daemon import run_controller_foreground
+from NepTrain.workflow.lifecycle import (
+    accept_workflow_candidate,
+    extend_workflow,
+    mute_workflow_scenario,
+    restart_workflow,
+    resume_workflow,
+    start_workflow,
+    stop_workflow,
 )
-
-
-def init_template(args):
-    from NepTrain.core.template import init_template as implementation
-    return implementation(args)
-
-
-def run_perturb(args):
-    from NepTrain.core.perturb import run_perturb as implementation
-    return implementation(args)
-
-
-def run_select(args):
-    from NepTrain.core.select import run_select as implementation
-    return implementation(args)
-
-
-def run_smoke_command(args):
-    from dataclasses import asdict
-
-    from NepTrain.core.smoke import run_smoke
-
-    report = run_smoke(
-        args.output,
-        profile=args.profile,
-        seed=args.seed,
-        max_selected=args.max_selected,
-        force=args.force,
-    )
-    result = {"protocol": "neptrain.smoke.v1", "smoke": asdict(report)}
-    if args.iterations:
-        from NepTrain.core.toy_iteration import run_toy_iteration_smoke
-
-        iteration = run_toy_iteration_smoke(
-            Path(args.output) / "iteration",
-            profile="spin" if args.profile == "recovery" else args.profile,
-            generations=args.iterations,
-            seed=args.seed,
-            max_selected=args.max_selected,
-            force=args.force,
-        )
-        result["iteration"] = asdict(iteration)
-    if args.workflow:
-        from NepTrain.core.workflow_smoke import run_workflow_smoke
-
-        result["workflow"] = run_workflow_smoke(
-            Path(args.output) / "workflow",
-            profile="spin" if args.profile == "recovery" else args.profile,
-            seed=args.seed,
-        )
-    _print_json(result)
-
-
-def run_project_command(args):
-    """Start from either a project YAML file or a prepared workflow."""
-
-    from NepTrain.core.workflow import (
-        WorkflowError,
-        initial_sampling_summary,
-        prepare_workflow,
-        start_workflow,
-        workflow_status,
-    )
-
-    project = Path(args.project).expanduser()
-    if args.prepare_only and (getattr(args, "foreground", False) or getattr(args, "poll_interval", None) is not None):
-        raise WorkflowError("--prepare-only cannot be combined with --foreground or --poll-interval")
-    if project.is_dir():
-        invalid = [
-            option
-            for option, value in (
-                ("--initial-training", args.initial_training),
-                ("--output", args.output),
-                ("--workflow-id", args.workflow_id),
-                ("--prepare-only", args.prepare_only),
-            )
-            if value
-        ]
-        if invalid:
-            raise WorkflowError(
-                f"{', '.join(invalid)} can only be used with a project "
-                "YAML file"
-            )
-    else:
-        initial_training = args.initial_training
-        output = args.output
-        if not initial_training or not output:
-            from NepTrain.core.config import ConfigError, load_config
-
-            try:
-                config, _ = load_config(project)
-            except ConfigError as error:
-                raise WorkflowError(
-                    f"invalid project configuration: {error}"
-                ) from error
-            value = config.get("training", {}).get("initial_path")
-            if value and not initial_training:
-                path = Path(value).expanduser()
-                initial_training = str(
-                    (project.parent / path).resolve()
-                    if not path.is_absolute()
-                    else path.resolve()
-                )
-            if not output:
-                workflow_id = str(config.get("workflow", {}).get("id") or args.workflow_id or "").strip()
-                if workflow_id:
-                    output = str((project.parent / workflow_id).resolve())
-        if not initial_training or not output:
-            raise WorkflowError(
-                "starting from a project file requires "
-                "training.initial_path (or --initial-training) and "
-                "workflow.id (or --output)"
-            )
-        preparation = prepare_workflow(
-            project,
-            initial_training,
-            output,
-            workflow_id=args.workflow_id,
-        )
-        project = preparation.output_dir
-        if args.prepare_only:
-            status = workflow_status(project)
-            payload = {
-                "protocol": "neptrain.workflow-control.v1",
-                "workflow_id": preparation.workflow_id,
-                "project": str(project),
-                "manifest": str(preparation.manifest),
-                "action": "prepare" if status.state == "prepared" else "noop",
-                "state": status.state,
-                "next_action": status.next_action,
-            }
-            if status.state == "prepared":
-                payload["initial_sampling"] = initial_sampling_summary(preparation)
-            _print_workflow_control(payload, json_output=getattr(args, "json", False))
-            return 0
-    result = start_workflow(
-        project, foreground=getattr(args, "foreground", False),
-        poll_interval=getattr(args, "poll_interval", None),
-    )
-    payload = _workflow_resume_payload(result)
-    _print_workflow_control(payload, json_output=getattr(args, "json", False))
-    return payload.get("controller_exit_code", 0)
-
-
-def run_status_command(args):
-    from dataclasses import asdict
-    from NepTrain.core.workflow import workflow_status
-
-    status = workflow_status(
-        args.project, verify=getattr(args, "verify", False), report_config_errors=True
-    )
-    if args.json:
-        _print_json(
-            {
-                "protocol": "neptrain.workflow-status.v1",
-                **asdict(status),
-            }
-        )
-    else:
-        _print_workflow_status(
-            status, show_jobs=args.jobs, details=getattr(args, "details", False)
-        )
-
-
-def run_resume_command(args):
-    from NepTrain.core.workflow import resume_workflow
-
-    result = resume_workflow(
-        args.project, release_scenarios=tuple(args.release_scenario),
-        foreground=args.foreground, poll_interval=args.poll_interval,
-    )
-    payload = _workflow_resume_payload(result)
-    _print_workflow_control(payload, json_output=getattr(args, "json", False))
-    return result.controller_exit_code or 0
-
-
-def run_restart_command(args):
-    from dataclasses import asdict
-
-    from NepTrain.core.workflow import restart_workflow
-    from NepTrain.core.workflow_workspace import WorkflowWorkspace
-
-    result = restart_workflow(
-        args.project,
-        generation=args.generation,
-        from_stage=args.from_stage,
-        task_scope=args.tasks,
-        dry_run=args.dry_run,
-        force=args.force,
-        foreground=args.foreground,
-        poll_interval=args.poll_interval,
-    )
-    payload = asdict(result)
-    payload["protocol"] = "neptrain.workflow-restart.v1"
-    payload["manifest"] = str(result.manifest)
-    payload["project"] = str(WorkflowWorkspace.locate(result.manifest).root)
-    if result.controller_pid is None:
-        payload.pop("controller_pid")
-    if result.controller_exit_code is None:
-        payload.pop("controller_exit_code")
-    _print_workflow_control(payload, json_output=getattr(args, "json", False))
-    return result.controller_exit_code or 0
-
-
-def _workflow_resume_payload(result):
-    from dataclasses import asdict
-    from NepTrain.core.workflow_workspace import WorkflowWorkspace
-
-    payload = asdict(result)
-    payload["protocol"] = "neptrain.workflow-control.v1"
-    payload["manifest"] = str(result.manifest)
-    payload["project"] = str(WorkflowWorkspace.locate(result.manifest).root)
-    if result.controller_pid is not None:
-        payload.pop("controller_exit_code", None)
-    elif result.controller_exit_code is not None:
-        payload.pop("controller_pid", None)
-    else:
-        payload.pop("controller_pid", None)
-        payload.pop("controller_exit_code", None)
-    return payload
-
-
-def run_extend_command(args):
-    from NepTrain.core.workflow import extend_workflow, workflow_status
-
-    preparation = extend_workflow(args.project, args.generations)
-    budget_change = next(change for change in preparation.config_changes
-                         if change["field"] == "workflow.max_model_generations")
-    previous_total, total = budget_change["before"], budget_change["after"]
-    _print_workflow_control(
-        {
-            "protocol": "neptrain.workflow-extend.v1",
-            "workflow_id": preparation.workflow_id,
-            "total_model_generations": total,
-            "previous_model_generations": previous_total,
-            "added_generations": total - previous_total,
-            "config_changes": preparation.config_changes,
-            "project": str(preparation.output_dir),
-            "next_action": workflow_status(preparation.output_dir).next_action,
-        },
-        json_output=getattr(args, "json", False),
-    )
-
-
-def run_stop_command(args):
-    from NepTrain.core.controller import stop_workflow
-
-    result = stop_workflow(args.project, cancel_jobs=bool(args.cancel_jobs))
-    _print_workflow_control(
-        {
-            "protocol": "neptrain.workflow-stop.v1",
-            **result,
-            "action": "stop",
-        },
-        json_output=getattr(args, "json", False),
-    )
-
-
-def run_controller_command(args):
-    from NepTrain.core.controller import run_controller
-
-    return run_controller(args.project, poll_interval=args.poll_interval)
-
-
-def run_stage_worker_command(args):
-    from NepTrain.core.execution import run_stage_worker
-
-    return run_stage_worker(args.bundle)
-
-
-def run_stage_verify_command(args):
-    from NepTrain.core.execution import verify_stage_task
-
-    verify_stage_task(args.bundle)
-    return 0
-
-
-def run_stage_verify_many_command(args):
-    from NepTrain.core.execution import verify_stage_tasks
-
-    verify_stage_tasks(args.bundles)
-    return 0
-
-
-def build_perturb(subparsers):
-    parser = subparsers.add_parser(
-        "perturb",
-        help="Generate perturbed structures.",
-    )
-    parser.set_defaults(func=run_perturb)
-    parser.add_argument(
-        "model_path",
-        help="Structure file or directory containing XYZ/VASP structures.",
-    )
-    parser.add_argument(
-        "--num",
-        "-n",
-        type=int,
-        default=20,
-        help="Number of perturbations generated per input structure.",
-    )
-    parser.add_argument(
-        "--cell-perturbation",
-        "--cell",
-        "-c",
-        dest="cell_pert_fraction",
-        type=float,
-        default=0.03,
-        help="Maximum cell deformation fraction, default 0.03.",
-    )
-    parser.add_argument(
-        "--max-displacement",
-        "--distance",
-        "-d",
-        type=float,
-        dest="max_displacement",
-        default=0.1,
-        help="Maximum Cartesian displacement amplitude in Å, default 0.1.",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed for reproducible perturbations, default 42.",
-    )
-    parser.add_argument(
-        "--out",
-        "-o",
-        dest="out_file_path",
-        default="./perturb.xyz",
-        help="Output extxyz path, default ./perturb.xyz.",
-    )
-    parser.add_argument(
-        "--append",
-        "-a",
-        action="store_true",
-        help="Append to an existing output file.",
-    )
-
-def build_smoke(subparsers):
-    parser = subparsers.add_parser(
-        "smoke",
-        help="Run the deterministic Toy Teacher workflow-development smoke.",
-    )
-    parser.set_defaults(func=run_smoke_command)
-    parser.add_argument(
-        "--profile", choices=["ordinary", "spin", "recovery"], default="ordinary"
-    )
-    parser.add_argument("--output", default="./outputs/smoke")
-    parser.add_argument("--seed", type=int, default=20260721)
-    parser.add_argument("--max-selected", type=int, default=8)
-    parser.add_argument(
-        "--iterations",
-        type=int,
-        default=0,
-        help="Also run a resumable progressive Toy workflow for this many generations.",
-    )
-    parser.add_argument(
-        "--workflow",
-        action="store_true",
-        help="Also run the fixed active-learning decision/recovery suite with deterministic backend doubles (no real MD or DFT).",
-    )
-    parser.add_argument("--force", action="store_true")
-
-
-def build_select(subparsers):
-    parser_select = subparsers.add_parser(
-        "select",
-        help="Select structures manually with the production FPS policy.",
-    )
-    parser_select.set_defaults(func=run_select)
-
-    parser_select.add_argument(
-        "trajectory_paths",
-        nargs="+",
-        help="Candidate extxyz trajectory files.",
-    )
-    parser_select.add_argument(
-        "--base",
-        "-base",
-        help="Optional reference extxyz dataset used to warm-start FPS.",
-    )
-    parser_select.add_argument(
-        "--nep",
-        "-nep",
-        help="NEP model used for descriptors; without it SOAP is used.",
-    )
-    parser_select.add_argument(
-        "--backend",
-        choices=("auto", "cpu", "cuda"),
-        default="auto",
-        help="NEPAdapters descriptor backend, default auto.",
-    )
-    parser_select.add_argument(
-        "--descriptor-reduction",
-        choices=("global_mean", "elementwise_mean_std"),
-        default="global_mean",
-        help=(
-            "Structure descriptor reduction: historical global_mean or "
-            "element-preserving elementwise_mean_std."
-        ),
-    )
-    parser_select.add_argument(
-        "--max-selected",
-        "-max",
-        type=int,
-        default=20,
-        help="Maximum number of selected structures, default 20.",
-    )
-    parser_select.add_argument(
-        "--min-novelty",
-        "--min-distance",
-        "--min_distance",
-        "-d",
-        type=float,
-        dest="min_novelty",
-        default=0.01,
-        help="Strict normalized descriptor novelty threshold, default 0.01.",
-    )
-    parser_select.add_argument(
-        "--filter",
-        "-f",
-        type=float,
-        const=0.6,
-        nargs="?",
-        default=False,
-        help="Reject short bonds using this covalent-radius coefficient.",
-    )
-    parser_select.add_argument(
-        "--rejected-out",
-        help="Optional extxyz output for structures rejected by --filter.",
-    )
-    parser_select.add_argument(
-        "--out",
-        "-o",
-        dest="out_file_path",
-        default="./selected.xyz",
-        help="Selected extxyz output, default ./selected.xyz.",
-    )
-    parser_select.add_argument(
-        "--report",
-        help="Selection JSON report; defaults beside --out.",
-    )
-
-    group = parser_select.add_argument_group("SOAP parameters")
-    group.add_argument("--r-cut", "--r_cut", "-r", type=float, default=6.0)
-    group.add_argument("--n-max", "--n_max", "-n", type=int, default=8)
-    group.add_argument("--l-max", "--l_max", "-l", type=int, default=6)
-
-def run_model_worker_command(args):
-    from NepTrain.core.labeling.interface import LabelingError
-
-    try:
-        if args.adapter == "mace":
-            from NepTrain.runners.mace import label_frames
-
-            label_frames(
-                args.model,
-                args.input,
-                args.output,
-                device=args.device,
-                precision=args.precision,
-            )
-        elif args.adapter == "deepmd":
-            from NepTrain.runners.deepmd import label_frames
-
-            label_frames(
-                args.model,
-                args.input,
-                args.output,
-                device=args.device,
-                precision=args.precision,
-                head=args.head,
-            )
-        else:
-            from NepTrain.runners.tace import label_frames
-
-            label_frames(
-                args.model,
-                args.input,
-                args.output,
-                device=args.device,
-                precision=args.precision,
-                fidelity_index=args.fidelity_index,
-            )
-    except (OSError, RuntimeError, ValueError) as error:
-        raise LabelingError(str(error)) from error
-    return 0
-
-
-def run_spin_migration_command(args):
-    from NepTrain.core.spin import migrate_spin_dataset
-
-    result = migrate_spin_dataset(
-        args.input,
-        args.output,
-        force=args.force,
-    )
-    if args.json:
-        _print_json(result)
-    else:
-        print(
-            f"Migrated {result['spin_frames']}/{result['frames']} spin frames "
-            f"to {result['output']}"
-        )
-        print(f"Removed legacy fields: {result['legacy_fields_removed']}")
-
-
-def build_data_commands(subparsers):
-    parser = subparsers.add_parser(
-        "data",
-        help="Validate or explicitly migrate scientific dataset contracts.",
-    )
-    actions = parser.add_subparsers(dest="data_action", required=True)
-    migrate = actions.add_parser(
-        "migrate-spin",
-        help="Rewrite legacy spins/mforces aliases to spin/mforce atomically.",
-    )
-    migrate.set_defaults(func=run_spin_migration_command)
-    migrate.add_argument("input")
-    migrate.add_argument("output")
-    migrate.add_argument("--force", action="store_true")
-    migrate.add_argument("--json", action="store_true")
-
-
-def build_workflow_commands(subparsers):
-    parser = subparsers.add_parser(
-        "workflow", help="Prepare and control an automated active-learning workflow."
-    )
-    actions = parser.add_subparsers(dest="workflow_action", required=True)
-    init = actions.add_parser("init", help="Create a strict schema-v8 project.")
-    init.set_defaults(func=init_template)
-    init.add_argument("--profile", choices=["local", "slurm"], default="slurm")
-    init.add_argument("--ensemble", choices=["npt", "nvt"], default="npt")
-    init.add_argument("--spin", action="store_true")
-    init.add_argument(
-        "--dft-backend",
-        choices=["vasp", "abacus"],
-        default="vasp",
-    )
-    init.add_argument("--directory", default=".")
-    init.add_argument("--force", action="store_true")
-
-    run = actions.add_parser(
-        "run",
-        help=(
-            "Create a workflow from project YAML, or start an existing "
-            "prepared workflow directory."
-        ),
-    )
-    run.set_defaults(func=run_project_command)
-    run.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    run.add_argument("project", help="Project YAML or prepared workflow directory.")
-    run.add_argument("--initial-training")
-    run.add_argument("--output")
-    run.add_argument("--workflow-id")
-    run.add_argument("--prepare-only", action="store_true")
-
-    status = actions.add_parser(
-        "status", help="Show scientific progress and current execution state."
-    )
-    status.set_defaults(func=run_status_command)
-    status.add_argument("project")
-    status.add_argument("--json", action="store_true")
-    status.add_argument("--verify", action="store_true",
-                        help="Verify workflow input and artifact integrity when reporting status.")
-    status.add_argument(
-        "--details",
-        action="store_true",
-        help="Show all evaluated generations and optional test diagnostics.",
-    )
-    status.add_argument(
-        "--jobs",
-        action="store_true",
-        help="Show execution tasks grouped by generation, stage, and attempt.",
-    )
-
-    resume = actions.add_parser(
-        "resume", help="Continue a previously started workflow."
-    )
-    resume.set_defaults(func=run_resume_command)
-    resume.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    resume.add_argument("--release-scenario", action="append", default=[], metavar="ID",
-                        help="Release this paused scenario after diagnosis (repeatable).")
-    resume.add_argument("project")
-
-    restart = actions.add_parser(
-        "restart",
-        help="Restart the latest unfinished generation from an explicit stage.",
-    )
-    restart.set_defaults(func=run_restart_command)
-    restart.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    restart.add_argument("project")
-    restart.add_argument("--generation", type=int,
-                         help="Check that the latest unfinished generation has this number (default: use the latest).")
-    restart.add_argument(
-        "--from",
-        dest="from_stage",
-        required=True,
-        help="First stage to execute again.",
-    )
-    restart.add_argument(
-        "--tasks",
-        choices=["failed", "all"],
-        default="failed",
-        help=(
-            "For a retained task group, retry only failed tasks (default) "
-            "or rebuild every task."
-        ),
-    )
-    restart.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show the restart plan without changing workflow state.",
-    )
-    restart.add_argument(
-        "--force", action="store_true",
-        help="Abandon attempts whose exit is unconfirmed and use new task directories. Does not cancel old jobs; they may still consume resources.",
-    )
-    for command in (run, resume, restart):
-        command.add_argument("--foreground", action="store_true",
-                             help="Wait for the controller and return its exit code.")
-        command.add_argument("--poll-interval", type=float, metavar="SECONDS",
-                             help="Override the controller poll interval (finite, at least 0.2 seconds).")
-
-    extend = actions.add_parser(
-        "extend", help="Increase the maximum model-generation budget."
-    )
-    extend.set_defaults(func=run_extend_command)
-    extend.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    extend.add_argument("project")
-    extend.add_argument("generations", type=int, metavar="TOTAL_GENERATIONS",
-                        help="New total sampling-generation budget, not the number to add (e.g. 10 -> 15 adds 5).")
-
-    stop = actions.add_parser(
-        "stop", help="Stop the controller and cancel its current compute jobs."
-    )
-    stop.set_defaults(func=run_stop_command)
-    stop.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    stop.add_argument("project")
-    cancellation = stop.add_mutually_exclusive_group()
-    cancellation.set_defaults(cancel_jobs=True)
-    cancellation.add_argument(
-        "--keep-jobs",
-        dest="cancel_jobs",
-        action="store_false",
-        help="Stop only the controller and keep current compute jobs running.",
-    )
-
-
-def build_internal_commands(subparsers):
-    controller = subparsers.add_parser("controller", help=argparse.SUPPRESS)
-    subparsers._choices_actions.pop()
-    controller.set_defaults(func=run_controller_command)
-    controller.add_argument("project")
-    controller.add_argument("--poll-interval", type=float)
-
-    worker = subparsers.add_parser("stage-worker", help=argparse.SUPPRESS)
-    subparsers._choices_actions.pop()
-    worker.set_defaults(func=run_stage_worker_command)
-    worker.add_argument("bundle")
-
-    verifier = subparsers.add_parser("stage-verify", help=argparse.SUPPRESS)
-    subparsers._choices_actions.pop()
-    verifier.set_defaults(func=run_stage_verify_command)
-    verifier.add_argument("bundle")
-
-    verifier_many = subparsers.add_parser(
-        "stage-verify-many",
-        help=argparse.SUPPRESS,
-    )
-    subparsers._choices_actions.pop()
-    verifier_many.set_defaults(func=run_stage_verify_many_command)
-    verifier_many.add_argument("bundles", nargs="+")
-
-    manual = subparsers.add_parser("manual-worker", help=argparse.SUPPRESS)
-    subparsers._choices_actions.pop()
-    manual.set_defaults(func=run_manual_worker_command)
-    manual.add_argument("run")
-    manual.add_argument("index", type=int)
-
-    model = subparsers.add_parser("model-worker", help=argparse.SUPPRESS)
-    subparsers._choices_actions.pop()
-    model.set_defaults(func=run_model_worker_command)
-    model.add_argument("adapter", choices=["mace", "deepmd", "tace"])
-    model.add_argument("--head")
-    model.add_argument("--fidelity-index", type=int)
-    model.add_argument("--model", required=True)
-    model.add_argument("--input", required=True)
-    model.add_argument("--output", required=True)
-    model.add_argument("--device", choices=["cpu", "cuda"], required=True)
-    model.add_argument(
-        "--precision",
-        choices=["float32", "float64"],
-        required=True,
-    )
-
-
-class _ArgumentParser(argparse.ArgumentParser):
-    def error(self, message):
-        argv = sys.argv[1:]
-        options = argv[:argv.index("--")] if "--" in argv else argv
-        if options[:1] == ["workflow"] and "--json" in options:
-            command = options[1] if len(options) >= 2 and not options[1].startswith("-") else "workflow"
-            _workflow_json_error(command, message)
-            self.exit(2)
+from NepTrain.workflow.smoke import run_workflow_smoke
+from NepTrain.workflow.stage_worker import run_stage_worker
+from NepTrain.workflow.status import inspect_workflow_status
+from NepTrain.workflow.template import init_project
+from NepTrain.workflow.workspace import WorkflowWorkspace
+from .doctor import run_doctor
+from .render import format_error, format_output
+from .resources import pin_abacus_resources, pin_vasp_resources
+
+
+class _JsonAwareParser(argparse.ArgumentParser):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message: str) -> None:
+        if "--json" in sys.argv:
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+            raise SystemExit(2)
         super().error(message)
 
 
-def _workflow_json_error(command, message):
-    _print_json({"protocol": "neptrain.workflow-error.v1", "command": command, "error": message})
-    return 2
+def _emit(payload: Any, *, as_json: bool, kind: str | None = None) -> None:
+    print(format_output(payload, kind=kind, as_json=as_json, stream=sys.stdout))
 
 
-def main():
-    parser = _ArgumentParser(
+def _resolve_target(project_path: str | None, stage: str) -> ExecutionTarget | None:
+    if not project_path:
+        return None
+    cfg = load_project_config(project_path, resolve_paths=True)
+    return cfg.execution.target_for_stage(stage)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = _JsonAwareParser(
         prog="neptrain",
-        description=(
-            "Run individual NEP training, MD, labeling and sampling steps, "
-            "or compose the same steps into an automated workflow."
-        ),
+        description="Composable NEP training, MD, structure labeling, selection, and active-learning workflows.",
     )
-    parser.add_argument("-v", "--version", action="version", version=__version__)
-    subparsers = parser.add_subparsers(
-        dest="command",
-        required=True,
-        metavar=(
-            "{train,md,label,select,perturb,workflow,task,data,doctor,smoke}"
-        ),
-    )
-    build_manual_train(subparsers)
-    build_manual_md(subparsers)
-    build_manual_label(subparsers)
-    build_select(subparsers)
-    build_perturb(subparsers)
-    build_workflow_commands(subparsers)
-    build_task_commands(subparsers)
-    build_data_commands(subparsers)
-    build_doctor(subparsers)
-    build_smoke(subparsers)
-    build_internal_commands(subparsers)
-    try:
-        import argcomplete
+    parser.add_argument("--version", action="version", version=f"NepTrain {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
 
-        argcomplete.autocomplete(parser)
-    except ImportError:
-        pass
-    args = parser.parse_args()
+    # ---- smoke ----
+    p_smoke = sub.add_parser("smoke", help="Run deterministic Layout v5 workflow smoke verification")
+    p_smoke.add_argument("--profile", default="ordinary", help="Smoke profile (ordinary)")
+    p_smoke.add_argument("--workflow", action="store_true", help="Run full active-learning workflow smoke")
+    p_smoke.add_argument("-o", "--output", default=None, help="Directory for smoke workspace")
+    p_smoke.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    # ---- doctor ----
+    p_doc = sub.add_parser("doctor", help="Validate project configuration and runtime dependencies")
+    p_doc.add_argument("--project", default=None, help="Path to project.yaml")
+    p_doc.add_argument(
+        "--check-notifications",
+        action="store_true",
+        help="Send a live test Feishu card when notifications are configured",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    # ---- resources ----
+    p_res = sub.add_parser("resources", help="Manage DFT pseudopotential and orbital manifests")
+    res_sub = p_res.add_subparsers(dest="resources_command", required=True)
+    p_pin = res_sub.add_parser("pin", help="Scan POTCAR/UPF root and generate resource manifest JSON")
+    p_pin.add_argument("--backend", choices=("vasp", "abacus"), required=True)
+    p_pin.add_argument("--root", required=True, help="Root directory containing POTCARs or UPF/ORB files")
+    p_pin.add_argument("--elements", nargs="*", default=(), help="Explicit chemical elements to pin")
+    p_pin.add_argument("--structures", nargs="*", default=(), help="Structure files/dirs to scan for elements")
+    p_pin.add_argument("-o", "--output", required=True, help="Output manifest JSON file path")
+    p_pin.add_argument("--release", default="local", help="Release tag stored in manifest")
+    p_pin.add_argument("--family", default="PAW_PBE", help="VASP PAW family label")
+    p_pin.add_argument("--json", action="store_true")
+
+    # ---- workflow ----
+    p_wf = sub.add_parser("workflow", help="Manage Layout v5 active-learning workflows")
+    wf_sub = p_wf.add_subparsers(dest="workflow_command", required=True)
+
+    p_init = wf_sub.add_parser("init", help="Create a starter project.yaml and templates")
+    p_init.add_argument("--profile", choices=("local", "slurm"), default="local")
+    p_init.add_argument("--md-backend", choices=("lammps", "gpumd"), default="lammps")
+    p_init.add_argument("--ensemble", choices=("npt", "nvt"), default="npt")
+    p_init.add_argument("--spin", action="store_true")
+    p_init.add_argument(
+        "--labeling-backend",
+        "--dft-backend",
+        dest="labeling_backend",
+        choices=("vasp", "abacus", "mace", "deepmd", "tace"),
+        default="vasp",
+    )
+    p_init.add_argument("-d", "--directory", default=".")
+    p_init.add_argument("--force", action="store_true")
+    p_init.add_argument("--json", action="store_true")
+
+    p_run = wf_sub.add_parser("run", help="Prepare and start a workflow")
+    p_run.add_argument("target", help="Path to project.yaml or prepared workflow directory")
+    p_run.add_argument("-o", "--output", default=None, help="Output workflow directory")
+    p_run.add_argument("--prepare-only", action="store_true")
+    p_run.add_argument("--foreground", action="store_true")
+    p_run.add_argument("--json", action="store_true")
+
+    p_st = wf_sub.add_parser("status", help="Inspect read-only workflow status")
+    p_st.add_argument("workflow_dir")
+    p_st.add_argument("--jobs", action="store_true", help="Include cached active job details")
+    p_st.add_argument("--json", action="store_true")
+
+    p_resm = wf_sub.add_parser("resume", help="Adopt project.yaml edits and resume workflow")
+    p_resm.add_argument("workflow_dir")
+    p_resm.add_argument("--foreground", action="store_true")
+    p_resm.add_argument("--allow-protocol-change", action="store_true")
+    p_resm.add_argument("--json", action="store_true")
+
+    p_acc = wf_sub.add_parser(
+        "accept",
+        help="Manually activate a paused/rolled-back candidate model in place and continue",
+    )
+    p_acc.add_argument("workflow_dir")
+    p_acc.add_argument("--note", default="accepted manually by user")
+    p_acc.add_argument("--no-resume", action="store_true")
+    p_acc.add_argument("--foreground", action="store_true")
+    p_acc.add_argument("--json", action="store_true")
+
+    p_mute = wf_sub.add_parser("mute-scenario", help="Mute a repeatedly failing scenario in place")
+    p_mute.add_argument("workflow_dir")
+    p_mute.add_argument("scenario_id")
+    p_mute.add_argument("--note", default="")
+    p_mute.add_argument("--json", action="store_true")
+
+    p_rst = wf_sub.add_parser("restart", help="Rewind to a stage and rerun with updated project.yaml")
+    p_rst.add_argument("workflow_dir")
+    p_rst.add_argument(
+        "--from",
+        dest="from_stage",
+        choices=("train", "explore", "select", "label", "evaluate", "dataset"),
+        required=True,
+    )
+    p_rst.add_argument("--generation", type=int, default=None)
+    p_rst.add_argument("--dry-run", action="store_true")
+    p_rst.add_argument("--foreground", action="store_true")
+    p_rst.add_argument("--allow-protocol-change", action="store_true")
+    p_rst.add_argument("--json", action="store_true")
+
+    p_ext = wf_sub.add_parser("extend", help="Increase generation budget (preserves YAML comments)")
+    p_ext.add_argument("workflow_dir")
+    p_ext.add_argument("generations", type=int)
+    p_ext.add_argument("--json", action="store_true")
+
+    p_stp = wf_sub.add_parser("stop", help="Stop a running workflow controller cleanly")
+    p_stp.add_argument("workflow_dir")
+    p_stp.add_argument("--keep-jobs", action="store_true", help="Keep submitted Slurm/SSH jobs running")
+    p_stp.add_argument("--grace-seconds", type=float, default=30.0)
+    p_stp.add_argument("--json", action="store_true")
+
+    # ---- train ----
+    p_tr = sub.add_parser("train", help="Train a standalone NEP model")
+    p_tr.add_argument("train_file")
+    p_tr.add_argument("--backend", choices=("torchnep", "gpumd"), default="torchnep")
+    p_tr.add_argument("--config", required=True, help="Path to nep.in")
+    p_tr.add_argument("-o", "--output", required=True, help="Output nep.txt path")
+    p_tr.add_argument("--device", default="cuda")
+    p_tr.add_argument("--torch-backend", default="bmm")
+    p_tr.add_argument("--precision", default="float32")
+    p_tr.add_argument("--test-file", default=None)
+    p_tr.add_argument("--response-file", default=None)
+    p_tr.add_argument("--restart-file", default=None)
+    p_tr.add_argument("--seed", type=int, default=20260721)
+    p_tr.add_argument("--project", default=None)
+    p_tr.add_argument("--workdir", default=None)
+    p_tr.add_argument("--wait", action="store_true")
+    p_tr.add_argument("--poll-interval", type=float, default=5.0)
+    p_tr.add_argument("--force", action="store_true")
+    p_tr.add_argument("--json", action="store_true")
+
+    # ---- md ----
+    p_md = sub.add_parser("md", help="Run standalone MD sampling")
+    p_md.add_argument("structures")
+    p_md.add_argument("--backend", choices=("lammps", "gpumd"), default="lammps")
+    p_md.add_argument("--model", required=True)
+    p_md.add_argument("--temperature", type=float, nargs="+", default=[300.0])
+    p_md.add_argument(
+        "--pressure-gpa",
+        dest="pressure_gpa",
+        type=float,
+        default=0.0,
+        help="Target pressure in GPa (automatically converted to bar for LAMMPS)",
+    )
+    p_md.add_argument(
+        "--ensemble",
+        choices=("nvt", "npt", "nve"),
+        default=None,
+        help="MD ensemble (defaults to npt when --pressure-gpa != 0, else nvt)",
+    )
+    p_md.add_argument("--steps", type=int, default=10000)
+    p_md.add_argument("--timestep", type=float, default=0.001)
+    p_md.add_argument("--spin", action="store_true")
+    p_md.add_argument("--template", default=None)
+    p_md.add_argument("-o", "--output", required=True)
+    p_md.add_argument("--project", default=None)
+    p_md.add_argument("--workdir", default=None)
+    p_md.add_argument("--wait", action="store_true")
+    p_md.add_argument("--poll-interval", type=float, default=5.0)
+    p_md.add_argument("--force", action="store_true")
+    p_md.add_argument("--json", action="store_true")
+
+    # ---- select ----
+    p_sel = sub.add_parser("select", help="Select diverse representative structures via FPS")
+    p_sel.add_argument("candidates")
+    p_sel.add_argument("--base", default=None, help="Existing training dataset to exclude/warm-start")
+    p_sel.add_argument("--nep", default=None, help="NEP model file (uses SOAP if omitted)")
+    p_sel.add_argument("--max-selected", type=int, default=32)
+    p_sel.add_argument("--novelty", default="auto")
+    p_sel.add_argument("--reduction", choices=("global_mean", "elementwise_mean_std"), default="global_mean")
+    p_sel.add_argument("--min-distance", type=float, default=0.6)
+    p_sel.add_argument("--filter-unreasonable", action="store_true")
+    p_sel.add_argument("-o", "--output", "--out", dest="output", required=True)
+    p_sel.add_argument("--report", default=None)
+    p_sel.add_argument("--force", action="store_true")
+    p_sel.add_argument("--json", action="store_true")
+
+    # ---- label ----
+    p_lb = sub.add_parser("label", help="Label structures with VASP, ABACUS, or teacher models")
+    p_lb.add_argument("structures")
+    p_lb.add_argument(
+        "--backend",
+        choices=("vasp", "abacus", "mace", "deepmd", "tace", "model"),
+        default=None,
+    )
+    p_lb.add_argument("--input-file", default=None)
+    p_lb.add_argument("--resources", default=None)
+    p_lb.add_argument("--manifest", "--potcar-manifest", "--resource-manifest", dest="manifest", default=None)
+    p_lb.add_argument("--model-path", default=None)
+    p_lb.add_argument("--runner", default=None, help="External model-labeling runner command (required for --backend model)")
+    p_lb.add_argument("--constrained-elements", nargs="*", default=None)
+    p_lb.add_argument("-o", "--output", required=True)
+    p_lb.add_argument("--project", default=None)
+    p_lb.add_argument("--workdir", default=None)
+    p_lb.add_argument("--wait", action="store_true")
+    p_lb.add_argument("--poll-interval", type=float, default=5.0)
+    p_lb.add_argument("--force", action="store_true")
+    p_lb.add_argument("--json", action="store_true")
+
+    # ---- perturb ----
+    p_pt = sub.add_parser("perturb", help="Generate deterministically perturbed structures")
+    p_pt.add_argument("structures")
+    p_pt.add_argument("-n", "--num", type=int, default=50)
+    p_pt.add_argument("--cell-pert-fraction", type=float, default=0.03)
+    p_pt.add_argument("--max-displacement", type=float, default=0.1)
+    p_pt.add_argument("--seed", type=int, default=42)
+    p_pt.add_argument("-o", "--output", "--out", dest="output", required=True)
+    p_pt.add_argument("--force", action="store_true")
+    p_pt.add_argument("--json", action="store_true")
+
+    # ---- task ----
+    p_tsk = sub.add_parser("task", help="Inspect, wait on, or cancel async standalone tasks")
+    tsk_sub = p_tsk.add_subparsers(dest="task_command", required=True)
+    for name in ("status", "wait", "logs", "cancel"):
+        pt = tsk_sub.add_parser(name)
+        pt.add_argument("workdir")
+        if name == "wait":
+            pt.add_argument("--poll-interval", type=float, default=5.0)
+        pt.add_argument("--json", action="store_true")
+
+    # ---- data ----
+    p_data = sub.add_parser("data", help="Dataset migration utilities")
+    data_sub = p_data.add_subparsers(dest="data_command", required=True)
+    p_ms = data_sub.add_parser("migrate-spin", help="Normalize legacy spin datasets")
+    p_ms.add_argument("source")
+    p_ms.add_argument("-o", "--output", required=True)
+    p_ms.add_argument("--json", action="store_true")
+
+    # ---- hidden internal workers ----
+    p_wc = sub.add_parser("workflow-controller", help=argparse.SUPPRESS)
+    p_wc.add_argument("workflow_dir")
+
+    p_sw = sub.add_parser("stage-worker", help=argparse.SUPPRESS)
+    p_sw.add_argument("bundle_dir")
+
+    p_mw = sub.add_parser("manual-worker", help=argparse.SUPPRESS)
+    p_mw.add_argument("bundle_dir")
+
+    p_mod = sub.add_parser("model-worker", help=argparse.SUPPRESS)
+    p_mod.add_argument("backend", choices=("mace", "deepmd", "tace"))
+    p_mod.add_argument("--model", required=True)
+    p_mod.add_argument("--input", required=True)
+    p_mod.add_argument("--output", required=True)
+    p_mod.add_argument("--device", default="auto")
+    p_mod.add_argument("--precision", default="float32")
+    p_mod.add_argument("--head", default=None)
+    p_mod.add_argument("--fidelity-index", type=int, default=None)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    as_json = bool(getattr(args, "json", False))
+
     try:
-        if args.command == "workflow" and getattr(args, "poll_interval", None) is not None:
-            from NepTrain.core.config import validated_poll_interval
-            args.poll_interval = validated_poll_interval(args.poll_interval)
-        result = args.func(args)
-        return result if type(result) is int else None
-    except SystemExit as error:
-        if args.command == "workflow" and getattr(args, "json", False) and isinstance(error.code, str):
-            return _workflow_json_error(args.workflow_action, error.code.removeprefix("NepTrain: error: "))
-        raise
-    except (NepTrainError, OSError) as error:
-        if args.command == "workflow" and getattr(args, "json", False):
-            return _workflow_json_error(args.workflow_action, str(error))
-        parser.exit(2, f"NepTrain: error: {error}\n")
+        if args.command == "smoke":
+            res = run_workflow_smoke(args.output)
+            _emit(res, as_json=as_json, kind="smoke")
+            return 0 if res["ok"] else 1
+
+        if args.command == "doctor":
+            rep = run_doctor(
+                project_path=args.project,
+                check_notifications=args.check_notifications,
+            )
+            _emit(rep.to_dict(), as_json=as_json, kind="doctor")
+            return 0 if rep.ok else 1
+
+        if args.command == "resources" and args.resources_command == "pin":
+            if args.backend == "vasp":
+                res = pin_vasp_resources(
+                    args.root,
+                    output_path=args.output,
+                    elements=args.elements,
+                    structures=args.structures,
+                    family=args.family,
+                    release=args.release,
+                )
+            else:
+                res = pin_abacus_resources(
+                    args.root,
+                    output_path=args.output,
+                    elements=args.elements,
+                    structures=args.structures,
+                    release=args.release,
+                )
+            _emit(res, as_json=as_json, kind="resources_pin")
+            return 0
+
+        if args.command == "workflow":
+            wc = args.workflow_command
+            if wc == "init":
+                proj = init_project(
+                    args.profile,
+                    args.directory,
+                    md_backend=args.md_backend,
+                    ensemble=args.ensemble,
+                    spin=args.spin,
+                    labeling_backend=args.labeling_backend,
+                    force=args.force,
+                )
+                _emit({"ok": True, "project": str(proj)}, as_json=as_json, kind="workflow_init")
+                return 0
+            if wc == "run":
+                res = start_workflow(
+                    args.target,
+                    output_dir=args.output,
+                    prepare_only=args.prepare_only,
+                    foreground=args.foreground,
+                )
+                _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
+                return 0
+            if wc == "status":
+                rep = inspect_workflow_status(args.workflow_dir, include_jobs=args.jobs)
+                _emit(rep.to_dict(), as_json=as_json, kind="workflow_status")
+                return 0
+            if wc == "resume":
+                res = resume_workflow(
+                    args.workflow_dir,
+                    foreground=args.foreground,
+                    allow_protocol_change=args.allow_protocol_change,
+                )
+                _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
+                return 0
+            if wc == "accept":
+                res = accept_workflow_candidate(
+                    args.workflow_dir,
+                    note=args.note,
+                    resume=not args.no_resume,
+                    foreground=args.foreground,
+                )
+                _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
+                return 0
+            if wc == "mute-scenario":
+                res = mute_workflow_scenario(
+                    args.workflow_dir, args.scenario_id, note=args.note
+                )
+                _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
+                return 0
+            if wc == "restart":
+                res = restart_workflow(
+                    args.workflow_dir,
+                    from_stage=args.from_stage,
+                    generation=args.generation,
+                    dry_run=args.dry_run,
+                    foreground=args.foreground,
+                    allow_protocol_change=args.allow_protocol_change,
+                )
+                _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
+                return 0
+            if wc == "extend":
+                res = extend_workflow(args.workflow_dir, args.generations)
+                _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
+                return 0
+            if wc == "stop":
+                res = stop_workflow(
+                    args.workflow_dir,
+                    cancel_jobs=not args.keep_jobs,
+                    grace_seconds=args.grace_seconds,
+                )
+                _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
+                return 0
+
+        if args.command == "train":
+            validated_poll_interval(args.poll_interval)
+            res = run_manual_train(
+                args.train_file,
+                config_file=args.config,
+                output_path=args.output,
+                backend=args.backend,
+                device=args.device,
+                torch_backend=args.torch_backend,
+                precision=args.precision,
+                test_file=args.test_file,
+                response_file=args.response_file,
+                restart_file=args.restart_file,
+                seed=args.seed,
+                force=args.force,
+                target=_resolve_target(args.project, "training"),
+                workdir=args.workdir,
+                wait=args.wait,
+                poll_interval=args.poll_interval,
+            )
+            _emit(res.to_dict(), as_json=as_json, kind="manual_task")
+            return 0 if res.state in {"completed", "running"} else 1
+
+        if args.command == "md":
+            validated_poll_interval(args.poll_interval)
+            res = run_manual_md(
+                args.structures,
+                model_file=args.model,
+                output_path=args.output,
+                backend=args.backend,
+                temperatures=args.temperature,
+                pressure_gpa=args.pressure_gpa,
+                ensemble=args.ensemble,
+                steps=args.steps,
+                timestep=args.timestep,
+                spin=args.spin,
+                template_path=args.template,
+                force=args.force,
+                target=_resolve_target(args.project, "sampling"),
+                workdir=args.workdir,
+                wait=args.wait,
+                poll_interval=args.poll_interval,
+            )
+            _emit(res.to_dict(), as_json=as_json, kind="manual_task")
+            return 0 if res.state in {"completed", "running"} else 1
+
+        if args.command == "select":
+            nov: float | str = "auto" if args.novelty == "auto" else float(args.novelty)
+            res = select_from_files(
+                args.candidates,
+                base_path=args.base,
+                output_path=args.output,
+                nep_model=args.nep,
+                max_selected=args.max_selected,
+                novelty=nov,
+                reduction=args.reduction,
+                filter_unreasonable=args.filter_unreasonable,
+                min_distance_factor=args.min_distance,
+                report_path=args.report,
+                force=args.force,
+            )
+            _emit(res.report, as_json=as_json, kind="select")
+            return 0
+
+        if args.command == "label":
+            validated_poll_interval(args.poll_interval)
+            proj_cfg = (
+                load_project_config(args.project, resolve_paths=True)
+                if args.project
+                else None
+            )
+            target = (
+                proj_cfg.execution.target_for_stage("labeling")
+                if proj_cfg is not None
+                else None
+            )
+            lb = proj_cfg.labeling if proj_cfg is not None else None
+            effective_backend = (
+                args.backend
+                if args.backend is not None
+                else (lb.backend if lb is not None else "vasp")
+            )
+            inherit_lb = lb is not None and (
+                args.backend is None or args.backend == lb.backend
+            )
+            input_file = args.input_file or (lb.input_path if inherit_lb else None)
+            resource_dir = (
+                args.resources
+                or (target.labeling_resource_path if (inherit_lb and target is not None) else None)
+                or (lb.resource_path if inherit_lb else None)
+            )
+            manifest_file = args.manifest or (
+                (lb.potcar_manifest_path or lb.resource_manifest_path)
+                if inherit_lb
+                else None
+            )
+            kpoint_mode = lb.kpoint_mode if inherit_lb else "auto"
+            kpoints = lb.kpoints if inherit_lb else None
+            kspacing = lb.kspacing if inherit_lb else None
+            gamma_centered = lb.gamma_centered if inherit_lb else True
+            constrained_elements = (
+                tuple(args.constrained_elements)
+                if args.constrained_elements is not None
+                else (tuple(lb.constrained_elements) if inherit_lb else ())
+            )
+            hubbard = lb.hubbard if inherit_lb else None
+            model_path = args.model_path or (lb.model_path if inherit_lb else None)
+            model_name = lb.model_name if inherit_lb else None
+            runner = args.runner or (lb.runner if inherit_lb else None)
+            device = lb.device if inherit_lb else "auto"
+            precision = lb.precision if inherit_lb else "float32"
+
+            res = run_manual_label(
+                args.structures,
+                output_path=args.output,
+                backend=effective_backend,
+                input_file=input_file,
+                resource_dir=resource_dir,
+                manifest_file=manifest_file,
+                kpoint_mode=kpoint_mode,
+                kpoints=kpoints,
+                kspacing=kspacing,
+                gamma_centered=gamma_centered,
+                constrained_elements=constrained_elements,
+                hubbard=hubbard,
+                model_path=model_path,
+                model_name=model_name,
+                runner=runner,
+                device=device,
+                precision=precision,
+                force=args.force,
+                target=target,
+                workdir=args.workdir,
+                wait=args.wait,
+                poll_interval=args.poll_interval,
+            )
+            _emit(res.to_dict(), as_json=as_json, kind="manual_task")
+            return 0 if res.state in {"completed", "running"} else 1
+
+        if args.command == "perturb":
+            out = Path(args.output).expanduser()
+            if out.exists() and not args.force:
+                raise NepTrainError(f"output already exists: {out} (pass --force to overwrite)")
+            frames = perturb(
+                args.structures,
+                cell_perturbation=args.cell_pert_fraction,
+                max_displacement=args.max_displacement,
+                count=args.num,
+                seed=args.seed,
+                exclude_output=out,
+            )
+            write_extxyz(out, frames)
+            _emit({"output": str(out), "generated_count": len(frames)}, as_json=as_json, kind="perturb")
+            return 0
+
+        if args.command == "task":
+            tc = args.task_command
+            if tc == "status":
+                res = inspect_manual_operation(args.workdir)
+                _emit(res.to_dict(), as_json=as_json, kind="manual_task")
+                return 0
+            if tc == "wait":
+                validated_poll_interval(args.poll_interval)
+                res = wait_manual_operation(args.workdir, poll_interval=args.poll_interval)
+                _emit(res.to_dict(), as_json=as_json, kind="manual_task")
+                return 0
+            if tc == "logs":
+                logs = manual_operation_logs(args.workdir)
+                _emit({"logs": logs}, as_json=as_json, kind="task_logs")
+                return 0
+            if tc == "cancel":
+                res = cancel_manual_operation(args.workdir)
+                _emit(res.to_dict(), as_json=as_json, kind="manual_task")
+                return 0
+
+        if args.command == "data" and args.data_command == "migrate-spin":
+            summary = migrate_spin_dataset(args.source, args.output)
+            _emit(summary, as_json=as_json)
+            return 0
+
+        if args.command == "workflow-controller":
+            ws = WorkflowWorkspace.locate(args.workflow_dir)
+            run_controller_foreground(ws)
+            return 0
+
+        if args.command == "stage-worker":
+            return run_stage_worker(args.bundle_dir)
+
+        if args.command == "manual-worker":
+            return run_manual_worker(args.bundle_dir)
+
+        if args.command == "model-worker":
+            if args.backend == "mace":
+                from NepTrain.backends.runners.mace import label_frames
+
+                label_frames(args.model, args.input, args.output, device=args.device, precision=args.precision)
+            elif args.backend == "deepmd":
+                from NepTrain.backends.runners.deepmd import label_frames
+
+                label_frames(
+                    args.model, args.input, args.output, device=args.device, precision=args.precision, head=args.head
+                )
+            else:
+                from NepTrain.backends.runners.tace import label_frames
+
+                label_frames(
+                    args.model,
+                    args.input,
+                    args.output,
+                    device=args.device,
+                    precision=args.precision,
+                    fidelity_index=args.fidelity_index,
+                )
+            return 0
+
+        return 2
+    except NepTrainError as error:
+        if as_json:
+            print(format_error(str(error), as_json=True))
+        else:
+            print(format_error(str(error), as_json=False, stream=sys.stderr), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

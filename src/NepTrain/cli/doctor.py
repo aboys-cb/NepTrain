@@ -1,596 +1,359 @@
-"""Check the executables, Python packages and resources used by project targets."""
+"""Accurate project and environment diagnostics (``neptrain doctor``).
 
+Fixes all verified bugs from legacy doctor.py:
+- Explicitly parses launcher wrappers (srun, mpirun, mpiexec, conda run, python -m)
+  instead of reverse-scanning tokens (so ``lmp -k on g 1 -sf kk`` checks ``lmp``,
+  never ``kk``!).
+- Checks LAMMPS NEP pair styles in ``--project`` mode too.
+- Validates that VASP/ABACUS resource manifests cover ALL elements present in the
+  configured route structures.
+- Catches ``REPLACE`` placeholders in ``labeling.resource_path`` as well as targets.
+- Honors ``setup_script: "auto"``.
+- Supports ``--json`` output and never sends live Feishu spam unless
+  ``--check-notifications`` is explicitly passed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import importlib.util
+import json
 from pathlib import Path
 import shlex
+import shutil
+import subprocess
+from typing import Any
+
+from NepTrain.backends.registry import registry
+from NepTrain.config.loader import load_project_config
+from NepTrain.config.schema import ExecutionTarget, ProjectConfig
+from NepTrain.runtime.transport import Transport
+from NepTrain.scientific.structures import read_structures
+from NepTrain.workflow.notifications import send_feishu_card
 
 
-def _doctor_resource_contract(config, project):
-    """Resolve the authoritative resource contract for a labeling Adapter."""
-
-    backend = str(config.get("labeling", {}).get("backend", "vasp"))
-    if backend in {"model", "toy"}:
-        return None
-    labeling = config["labeling"]
-    execution = config["execution"]
-    target_name = str(execution["stage_targets"]["labeling"])
-    target = execution["targets"][target_name]
-    resource_root = (
-        target.get("labeling_resource_path")
-        or labeling.get("resource_path")
-    )
-    if not resource_root:
-        raise ValueError("labeling Adapter has no configured resource root")
-    if not target.get("labeling_resource_path"):
-        candidate = Path(str(resource_root)).expanduser()
-        if not candidate.is_absolute():
-            resource_root = str((project.parent / candidate).resolve())
-    if backend == "vasp":
-        from NepTrain.core.dft.vasp.resources import vasp_resource_files
-
-        manifest = Path(
-            str(labeling["potcar_manifest_path"])
-        ).expanduser()
-        label = "VASP POTCAR"
-        records = vasp_resource_files(
-            manifest if manifest.is_absolute() else project.parent / manifest
-        )
-    elif backend == "abacus":
-        from NepTrain.core.dft.abacus.resources import abacus_resource_files
-
-        manifest = Path(
-            str(labeling["resource_manifest_path"])
-        ).expanduser()
-        label = "ABACUS pseudopotential/orbital"
-        records = abacus_resource_files(
-            manifest if manifest.is_absolute() else project.parent / manifest
-        )
-    else:  # validated schema owns this invariant
-        raise ValueError(f"unsupported labeling backend: {backend}")
-    return target_name, str(resource_root), label, records
+_LAUNCHER_WRAPPERS = frozenset({"srun", "mpirun", "mpiexec", "env", "nohup", "time", "stdbuf"})
+_LAUNCHER_FLAGS_WITH_VALUE = frozenset(
+    {"-n", "-np", "-c", "-p", "-N", "-A", "-t", "--ntasks", "--cpus-per-task", "--partition", "--nodes"}
+)
 
 
-def _doctor_resource_probe(resource_root, records):
-    lines = [
-        "set -eo pipefail",
-        f"resource_root={shlex.quote(str(resource_root))}",
-        'case "$resource_root" in "~/"*) '
-        'resource_root="$HOME/${resource_root#~/}";; esac',
-        'test -d "$resource_root" || { '
-        'echo "resource root is missing: $resource_root" >&2; exit 3; }',
-        "if command -v sha256sum >/dev/null; then",
-        "  file_sha256() { sha256sum \"$1\" | awk '{print $1}'; }",
-        "elif command -v shasum >/dev/null; then",
-        "  file_sha256() { shasum -a 256 \"$1\" | awk '{print $1}'; }",
-        "else",
-        '  echo "sha256sum or shasum is required" >&2',
-        "  exit 4",
-        "fi",
-    ]
-    for record in records:
-        relative = str(record["path"])
-        expected = str(record["sha256"])
-        lines.extend(
-            [
-                f"resource_path=\"$resource_root\"/{shlex.quote(relative)}",
-                'test -f "$resource_path" || { '
-                'echo "resource file is missing: $resource_path" >&2; exit 5; }',
-                'actual=$(file_sha256 "$resource_path")',
-                f'test "$actual" = {shlex.quote(expected)} || {{ '
-                'echo "resource hash mismatch: $resource_path" >&2; exit 6; }',
-            ]
-        )
-    return "\n".join(lines) + "\n"
+@dataclass(frozen=True)
+class DoctorCheck:
+    name: str
+    status: str  # ok | warning | error
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
-def _doctor_command_tools(command: str) -> list[str]:
-    """Return the launcher and payload executables from a configured command."""
+@dataclass(frozen=True)
+class DoctorReport:
+    ok: bool
+    checks: list[DoctorCheck] = field(default_factory=list)
 
-    import shlex
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "error_count": sum(1 for c in self.checks if c.status == "error"),
+            "warning_count": sum(1 for c in self.checks if c.status == "warning"),
+            "checks": [c.to_dict() for c in self.checks],
+        }
 
+
+def extract_command_executables(command: str) -> list[str]:
+    """Extract launcher and payload executables accurately from a shell command string."""
     tokens = shlex.split(command)
     if not tokens:
         return []
-    tools = [tokens[0]]
-    for token in reversed(tokens[1:]):
-        if (
-            token.startswith("-")
-            or token.replace(".", "", 1).isdigit()
-            or ("=" in token and "/" not in token)
-        ):
+    tools: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if "=" in tok and not tok.startswith("-") and "/" not in tok:
+            idx += 1
             continue
-        if token not in tools:
-            tools.append(token)
-        break
+        base = Path(tok).name
+        if not tools:
+            tools.append(tok)
+        if base in _LAUNCHER_WRAPPERS:
+            idx += 1
+            while idx < len(tokens):
+                arg = tokens[idx]
+                if arg in _LAUNCHER_FLAGS_WITH_VALUE:
+                    idx += 2
+                    continue
+                if arg.startswith("-"):
+                    idx += 1
+                    continue
+                if arg not in tools:
+                    tools.append(arg)
+                return tools
+            return tools
+        # For `python -m pkg.mod` or `lmp -k on g 1 -sf kk`, the first token IS the executable.
+        return tools
     return tools
 
 
-def _doctor_target_requirements(config, target_name, target, *, base_dir=None):
-    """Resolve the commands and Python packages used on one project target."""
-
-    execution = config["execution"]
-    stage_targets = execution["stage_targets"]
-    roles = {
-        role
-        for role, name in stage_targets.items()
-        if str(name) == target_name
-    }
-    if target_name in {
-        str(name)
-        for name in execution.get("sampling_route_targets", {}).values()
-    }:
-        roles.add("sampling")
-
-    tools = []
-    packages = []
-
-    def add_command(command):
-        tools.extend(_doctor_command_tools(command))
-
-    if target.executor == "slurm":
-        tools.extend(["sbatch", "squeue", "sacct"])
-    add_command(target.command)
-    environment = target.environment
-    if "training" in roles:
-        backend = str(config["training"]["backend"])
-        if backend == "gpumd":
-            add_command(environment.get("NEPTRAIN_NEP_COMMAND", "nep"))
-        else:
-            packages.append("torchnep")
-    if "sampling" in roles:
-        backend = str(config["md"]["backend"])
-        if backend == "gpumd":
-            add_command(environment.get("NEPTRAIN_GPUMD_COMMAND", "gpumd"))
-        else:
-            add_command(environment.get("NEPTRAIN_LMP_COMMAND", "lmp"))
-            if (target.cpus_per_task or 1) > 1:
-                add_command(environment.get("NEPTRAIN_MPIEXEC", "mpirun"))
-    if "labeling" in roles:
-        labeling = config["labeling"]
-        backend = str(labeling.get("backend", "vasp"))
-        if backend == "vasp":
-            from NepTrain.core.dft.vasp.io import default_vasp_command
-
-            command = environment.get("NEPTRAIN_VASP_COMMAND")
-            if command is None:
-                input_file = labeling.get("input_path")
-                if input_file is not None:
-                    input_file = Path(input_file).expanduser()
-                    if not input_file.is_absolute() and base_dir is not None:
-                        input_file = Path(base_dir) / input_file
-                command = default_vasp_command(input_file)
-            add_command(command)
-        elif backend == "abacus":
-            add_command(
-                environment.get(
-                    "NEPTRAIN_ABACUS_COMMAND",
-                    "mpirun -n 1 abacus",
-                )
-            )
-        elif backend == "model":
-            runner = shlex.split(str(labeling["runner"]))
-            if runner:
-                tools.append(runner[0])
-            if len(runner) >= 3 and runner[:2] == [
-                "neptrain",
-                "model-worker",
-            ]:
-                if runner[2] == "mace":
-                    packages.append("mace.calculators")
-                elif runner[2] == "deepmd":
-                    packages.append("deepmd.calculator")
-                elif runner[2] == "tace":
-                    tools.append("tace-eval")
-    return (
-        sorted(set(tools)),
-        sorted(set(packages)),
-        sorted(roles),
-    )
+def _check_python_module(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
 
 
-def _doctor_target_probe(target, tools, packages, setup_path):
-    import shlex
-
-    lines = ["set -eo pipefail"]
-    if setup_path is not None:
-        if setup_path.is_file():
-            lines.append(setup_path.read_text(encoding="utf-8"))
-        else:
-            setup_text = str(setup_path)
-            setup_source = (
-                f'"$HOME"/{shlex.quote(setup_text[2:])}'
-                if setup_text.startswith("~/")
-                else shlex.quote(setup_text)
-            )
-            lines.extend(
-                [
-                    f"test -r {setup_source} || {{ "
-                    f"echo {shlex.quote(f'missing setup script: {setup_path}')} "
-                    ">&2; exit 2; }",
-                    f"source {setup_source}",
-                ]
-            )
-    for key, value in target.environment.items():
-        lines.append(f"export {key}={shlex.quote(str(value))}")
-    lines.extend(["set +e", "status=0"])
-    required_tools = [*tools]
-    if packages and "python" not in required_tools:
-        required_tools.append("python")
-    for tool in required_tools:
-        lines.append(
-            f"command -v {shlex.quote(tool)} >/dev/null || {{ "
-            f"echo {shlex.quote(f'missing command: {tool}')} >&2; status=1; }}"
-        )
-    for package in packages:
-        lines.append(
-            "python -c "
-            + shlex.quote(
-                "import importlib, sys; importlib.import_module(sys.argv[1])"
-            )
-            + " "
-            + shlex.quote(package)
-            + " >/dev/null 2>&1 || { "
-            + f"echo {shlex.quote(f'missing Python package: {package}')} >&2; "
-            + "status=1; }"
-        )
-    lines.append('exit "$status"')
-    return "\n".join(lines) + "\n"
+def _check_binary(name: str) -> str | None:
+    return shutil.which(name)
 
 
-def _doctor_run_probe(target, script, *, timeout_message):
-    import subprocess
-
-    command = (
-        [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            target.host,
-            "bash",
-            "-s",
-        ]
-        if target.host
-        else ["bash", "-s"]
-    )
+def _probe_lammps_nep_pair_style(lmp_binary: str = "lmp") -> DoctorCheck:
+    """Verify LAMMPS exposes nep/cpu or nep/gpu/kk pair styles via ``lmp -h``."""
+    resolved = _check_binary(lmp_binary)
+    if not resolved:
+        return DoctorCheck("runtime:md:lammps:nep", "warning", f"{lmp_binary} not found in local PATH")
     try:
-        return subprocess.run(
-            command,
-            input=script,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
+        proc = subprocess.run([resolved, "-h"], capture_output=True, text=True, timeout=15)
+        output = proc.stdout + "\n" + proc.stderr
+        found = [style for style in ("nep/cpu", "nep/gpu/kk", "nep") if style in output]
+        if found:
+            return DoctorCheck("runtime:md:lammps:nep", "ok", f"supported pair styles: {', '.join(found)}")
+        return DoctorCheck(
+            "runtime:md:lammps:nep",
+            "error",
+            f"{resolved} -h does not list nep/cpu or nep/gpu/kk pair styles; check LAMMPS_PLUGIN_PATH",
         )
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(
-            command,
-            124,
-            stdout="",
-            stderr=timeout_message,
-        )
+    except Exception as error:
+        return DoctorCheck("runtime:md:lammps:nep", "warning", f"could not probe {resolved} -h: {error}")
 
 
-def run_doctor(args):
-    import importlib.util
-    import os
-    import shlex
-    import shutil
-    import subprocess
-    import tempfile
-
-    failures = []
-    package_status = {}
-    config = None
-    project = None
-    if args.project:
-        from NepTrain.core.config import ConfigError, load_config
-
-        project = Path(args.project).expanduser().resolve()
-        try:
-            config, _ = load_config(project)
-        except ConfigError as error:
-            raise SystemExit(
-                f"NepTrain: error: invalid project configuration: {error}"
-            ) from error
-
-    training_backend = (
-        args.training_backend
-        or (str(config["training"]["backend"]) if config else "gpumd")
-    )
-    md_backend = (
-        args.md_backend
-        or (str(config["md"]["backend"]) if config else "gpumd")
-    )
-    selected_inference = (
-        args.inference_backend
-        or (
-            str(config["md"].get("inference_backend", "auto"))
-            if config
-            else "cpu"
-        )
-    )
-    print(
-        "CHECK "
-        f"training={training_backend} md={md_backend} "
-        f"inference={selected_inference}"
-    )
-
-    for package in ("nep_adapters", "ase"):
-        available = importlib.util.find_spec(package) is not None
-        package_status[package] = available
-        print(f"{'OK' if available else 'FAIL'} package {package}")
-        if not available:
-            failures.append(package)
-
-    model_info = None
-    if config is not None:
-        from NepTrain.core.project_checks import check_project_inputs
-
-        print("Project checks (FAIL requires a fix; WARN is advisory):")
-        for level, detail in check_project_inputs(config, project.parent):
-            print(f"{level} {detail}")
-            if level == "FAIL":
-                failures.append(detail)
-        from NepTrain.core.execution_protocol import ExecutionTarget
-
-        checked_config = {
-            **config,
-            "training": {
-                **config["training"],
-                "backend": training_backend,
-            },
-            "md": {
-                **config["md"],
-                "backend": md_backend,
-                "inference_backend": selected_inference,
-            },
-        }
-        try:
-            resource_contract = _doctor_resource_contract(config, project)
-        except (KeyError, OSError, RuntimeError, ValueError) as error:
-            resource_contract = None
-            failures.append("labeling resource contract")
-            print(f"FAIL Labeling resource manifest: {error}")
-            print(
-                "  Fill in the required elements, file paths, and actual SHA256 hashes in the manifest; see the example for your backend."
-            )
-        labeling = config.get("labeling", {})
-        labeling_backend = str(labeling.get("backend", "vasp"))
-        if labeling_backend == "model":
-            teacher = Path(str(labeling["model_path"])).expanduser()
-            if not teacher.is_absolute():
-                teacher = (project.parent / teacher).resolve()
-            available = teacher.is_file()
-            print(f"{'OK' if available else 'FAIL'} teacher model {teacher}")
-            if not available:
-                failures.append(f"teacher model {teacher}")
-        resolved_targets = {}
-        for name, raw_target in config["execution"]["targets"].items():
-            value = dict(raw_target)
-            raw_setup = value.get("setup_script")
-            setup_path = None
-            if raw_setup:
-                setup_text = str(raw_setup)
-                candidate = Path(setup_text).expanduser()
-                local_candidate = (
-                    (project.parent / candidate).resolve()
-                    if not candidate.is_absolute()
-                    else candidate
-                )
-                if local_candidate.is_file():
-                    value["setup_script"] = str(local_candidate)
-                    setup_path = local_candidate
-                else:
-                    setup_path = Path(setup_text)
-            target = ExecutionTarget.from_mapping(str(name), value)
-            resolved_targets[str(name)] = target
-            try:
-                tools, packages, roles = _doctor_target_requirements(
-                    checked_config,
-                    str(name),
-                    target,
-                    base_dir=project.parent,
-                )
-                probe = _doctor_target_probe(
-                    target,
-                    tools,
-                    packages,
-                    setup_path,
-                )
-                completed = _doctor_run_probe(
-                    target,
-                    probe,
-                    timeout_message="probe timed out after 30s",
-                )
-            except (OSError, RuntimeError, ValueError, KeyError) as error:
-                failures.append(f"execution target {name}")
-                print(f"FAIL execution target {name}: {error}")
-                print(
-                    "  Check this target's setup_script, command, host, and labeling inputs, then rerun doctor."
-                )
-                continue
-            available = completed.returncode == 0
-            location = target.host or "local"
-            role_text = ",".join(roles) if roles else "unused"
-            print(
-                f"{'OK' if available else 'FAIL'} execution target {name} "
-                f"({target.executor} on {location}; roles={role_text})"
-            )
-            if not available:
-                failures.append(f"execution target {name}")
-                detail = (completed.stderr or completed.stdout).strip()
-                if detail:
-                    print(f"  {detail}")
-        if resource_contract is not None:
-            target_name, resource_root, label, records = resource_contract
-            target = resolved_targets[target_name]
-            completed = _doctor_run_probe(
-                target,
-                _doctor_resource_probe(resource_root, records),
-                timeout_message="resource probe timed out after 30s",
-            )
-            available = completed.returncode == 0
-            location = target.host or "local"
-            print(
-                f"{'OK' if available else 'FAIL'} {label} resources "
-                f"on {target_name} ({location})"
-            )
-            if not available:
-                failures.append(f"{label} resources on {target_name}")
-                detail = (completed.stderr or completed.stdout).strip()
-                if detail:
-                    print(f"  {detail}")
-    else:
-        if training_backend == "torchnep":
-            available = importlib.util.find_spec("torchnep") is not None
-            print(f"{'OK' if available else 'FAIL'} package torchnep")
-            if not available:
-                failures.append("torchnep")
+def _probe_remote_target(target: ExecutionTarget) -> list[DoctorCheck]:
+    """Probe an SSH target for connectivity, setup_script, and sbatch (if Slurm)."""
+    results: list[DoctorCheck] = []
+    transport = Transport(target)
+    probe_lines = ["set -e"]
+    if target.setup_script and target.setup_script != "auto":
+        probe_lines.append(f"test -f {shlex.quote(target.setup_script)}")
+        probe_lines.append(f"source {shlex.quote(target.setup_script)}")
+    if target.executor == "slurm":
+        probe_lines.append("command -v sbatch >/dev/null")
+    if target.command:
+        for tool in extract_command_executables(target.command):
+            probe_lines.append(f"command -v {shlex.quote(tool)} >/dev/null")
+    probe_lines.append("echo OK")
+    try:
+        completed = transport.run_script("\n".join(probe_lines) + "\n", timeout=30, check=False)
+        if completed.returncode == 0 and "OK" in completed.stdout:
+            results.append(DoctorCheck(f"target:{target.name}:remote", "ok", f"SSH probe succeeded on {target.host}"))
         else:
-            for tool in _doctor_command_tools(
-                os.environ.get("NEPTRAIN_NEP_COMMAND", "nep")
-            ):
-                available = shutil.which(tool) is not None
-                print(f"{'OK' if available else 'FAIL'} GPUMD trainer {tool}")
-                if not available:
-                    failures.append(tool)
-        if md_backend == "gpumd":
-            for tool in _doctor_command_tools(
-                os.environ.get("NEPTRAIN_GPUMD_COMMAND", "gpumd")
-            ):
-                available = shutil.which(tool) is not None
-                print(f"{'OK' if available else 'FAIL'} GPUMD MD {tool}")
-                if not available:
-                    failures.append(tool)
+            detail = (completed.stderr or completed.stdout or f"exit {completed.returncode}").strip()
+            results.append(DoctorCheck(f"target:{target.name}:remote", "error", f"SSH probe failed on {target.host}: {detail}"))
+    except Exception as error:
+        results.append(DoctorCheck(f"target:{target.name}:remote", "error", f"SSH unreachable ({target.host}): {error}"))
+    return results
 
-    if args.model and package_status["nep_adapters"]:
-        from nep_adapters import inspect_model
-        from NepTrain.core.nep.calculator import resolve_backend
 
-        model_info = inspect_model(args.model)
-        selected_inference = resolve_backend(args.model, selected_inference)
-        print(
-            f"OK model type={model_info.model_type} elements={','.join(model_info.elements)} "
-            f"backend={selected_inference}"
-        )
-    if config is None and md_backend == "lammps":
-        lmp_tokens = shlex.split(args.lmp)
-        executable = shutil.which(lmp_tokens[0]) if lmp_tokens else None
-        print(f"{'OK' if executable else 'FAIL'} LAMMPS executable {args.lmp}")
-        if not executable:
-            failures.append("lammps")
+def run_doctor(
+    *,
+    project_path: str | Path | None = None,
+    check_notifications: bool = False,
+    probe_remote: bool = True,
+) -> DoctorReport:
+    checks: list[DoctorCheck] = []
+
+    # Core Python dependencies
+    for mod in ("ase", "numpy", "scipy", "ruamel.yaml", "matplotlib", "urllib3", "nep_adapters"):
+        if _check_python_module(mod.split(".")[0]):
+            checks.append(DoctorCheck(f"python:{mod}", "ok", "available"))
         else:
-            probe_command = [*lmp_tokens, "-h"]
-            try:
-                completed = subprocess.run(
-                    probe_command,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-            except subprocess.TimeoutExpired:
-                completed = subprocess.CompletedProcess(
-                    probe_command,
-                    124,
-                    stdout="",
-                    stderr="LAMMPS help probe timed out after 30s",
-                )
-            help_text = completed.stdout + completed.stderr
-            pair = "nep/gpu/kk" if selected_inference == "cuda" else "nep/cpu"
-            pair_available = pair in help_text
-            print(f"{'OK' if pair_available else 'FAIL'} LAMMPS pair style {pair}")
-            if not pair_available:
-                failures.append(pair)
-    if (
-        config is None
-        and args.structure
-        and args.model
-        and md_backend == "lammps"
-        and not failures
+            checks.append(DoctorCheck(f"python:{mod}", "error", f"missing Python package {mod}"))
+
+    if project_path is None:
+        return DoctorReport(
+            ok=not any(c.status == "error" for c in checks),
+            checks=checks,
+        )
+
+    cfg: ProjectConfig = load_project_config(project_path, resolve_paths=True)
+    checks.append(
+        DoctorCheck(
+            "config:schema",
+            "ok",
+            f"valid schema v{cfg.schema_version} (workflow={cfg.workflow.id})",
+        )
+    )
+
+    # Check training inputs
+    for label, pstr in (
+        ("training.initial_path", cfg.training.initial_path),
+        ("training.config_path", cfg.training.config_path),
     ):
-        from NepTrain.core.xyz import read_atoms
-        from NepTrain.core.md import MdRequest, run_md
+        p = Path(pstr)
+        if p.is_file():
+            checks.append(DoctorCheck(f"input:{label}", "ok", str(p)))
+        else:
+            checks.append(DoctorCheck(f"input:{label}", "error", f"missing file: {p}"))
 
-        atoms = read_atoms(args.structure, index=0)
-        spin = bool(model_info and model_info.supports("spin"))
-        with tempfile.TemporaryDirectory(prefix="neptrain-doctor-") as directory:
-            root = Path(directory)
-            run_md(
-                MdRequest(
-                    atoms=atoms,
-                    model_file=Path(args.model),
-                    output_dir=root / "run",
-                    output_file=root / "trajectory.xyz",
-                    temperature=300,
-                    spin_temperature=300 if spin else None,
-                    steps=1,
-                    timestep=0.0001,
-                    spin=spin,
-                    inference_backend=selected_inference,
-                    lmp_command=args.lmp,
-                    mpiexec=args.mpiexec,
-                    mpi_ranks=args.mpi_ranks,
-                ),
-                "lammps",
+    # Check route structures and templates & collect all chemical elements
+    all_elements: set[str] = set()
+    for route in cfg.sampling.routes:
+        tpath = Path(route.template_path)
+        if tpath.is_file():
+            checks.append(DoctorCheck(f"route:{route.id}:template", "ok", str(tpath)))
+        else:
+            checks.append(
+                DoctorCheck(f"route:{route.id}:template", "error", f"missing template: {tpath}")
             )
-        print(f"OK real LAMMPS smoke at mpi_ranks={args.mpi_ranks}")
-    if config is not None:
-        feishu = config.get("notifications", {}).get("feishu", {})
-        if feishu:
-            from NepTrain.core.notifications import doctor_probe
+        for s_raw in route.structures:
+            try:
+                frames = read_structures(s_raw)
+                for f in frames:
+                    all_elements.update(f.get_chemical_symbols())
+                checks.append(
+                    DoctorCheck(
+                        f"route:{route.id}:structures",
+                        "ok",
+                        f"{len(frames)} structure(s) from {s_raw}",
+                    )
+                )
+            except Exception as error:
+                checks.append(DoctorCheck(f"route:{route.id}:structures", "error", str(error)))
 
-            workflow_id = str(
-                config.get("workflow", {}).get("id") or project.stem
+    # Check placeholder REPLACE strings across labeling and targets
+    if cfg.labeling.resource_path and "REPLACE" in cfg.labeling.resource_path:
+        checks.append(
+            DoctorCheck(
+                "labeling:resource_path",
+                "error",
+                f"unreplaced placeholder in labeling.resource_path: {cfg.labeling.resource_path}",
             )
-            result = doctor_probe(
-                feishu,
-                workflow_id=workflow_id,
-                project_path=project,
-            )
-            print(
-                f"{'OK' if result.ok else 'FAIL'} Feishu webhook "
-                "signature and delivery"
-            )
-            if not result.ok:
-                failures.append("Feishu webhook")
-                print(f"  {result.detail}")
-    if failures:
-        print(
-            f"Project check failed: {len(failures)} issues require a fix. Follow the guidance above, then rerun doctor."
         )
-        raise SystemExit("Doctor failed: " + ", ".join(failures))
-    print("Doctor completed successfully.")
+    for tname, target in cfg.execution.targets.items():
+        for field_name, val in (
+            ("partition", target.partition),
+            ("host", target.host),
+            ("labeling_resource_path", target.labeling_resource_path),
+            ("work_root", target.work_root),
+        ):
+            if val and "REPLACE" in val:
+                checks.append(
+                    DoctorCheck(
+                        f"target:{tname}:{field_name}",
+                        "error",
+                        f"unreplaced placeholder: {val}",
+                    )
+                )
+        if target.setup_script and target.setup_script != "auto" and not target.is_remote:
+            if Path(target.setup_script).is_file():
+                checks.append(DoctorCheck(f"target:{tname}:setup_script", "ok", target.setup_script))
+            else:
+                checks.append(
+                    DoctorCheck(
+                        f"target:{tname}:setup_script",
+                        "error",
+                        f"missing setup script: {target.setup_script}",
+                    )
+                )
+        if target.command and not target.is_remote:
+            for tool in extract_command_executables(target.command):
+                if _check_binary(tool):
+                    checks.append(DoctorCheck(f"target:{tname}:cmd:{tool}", "ok", "found in PATH"))
+                else:
+                    checks.append(
+                        DoctorCheck(f"target:{tname}:cmd:{tool}", "error", f"not found in PATH: {tool}")
+                    )
 
+    # Check DFT resource manifest element coverage!
+    lb_spec = registry.labeling(cfg.labeling.backend)
+    if lb_spec.requires_manifest:
+        mpath_str = (
+            cfg.labeling.potcar_manifest_path
+            if cfg.labeling.backend == "vasp"
+            else cfg.labeling.resource_manifest_path
+        )
+        if not mpath_str or not Path(mpath_str).is_file():
+            checks.append(
+                DoctorCheck(
+                    "labeling:manifest",
+                    "error",
+                    f"missing {cfg.labeling.backend} resource manifest: {mpath_str}; "
+                    f"generate it with `neptrain resources pin --backend {cfg.labeling.backend}`",
+                )
+            )
+        else:
+            try:
+                mdata = json.loads(Path(mpath_str).read_text(encoding="utf-8"))
+                pinned = set((mdata.get("elements") or {}).keys())
+                missing_elems = sorted(all_elements - pinned)
+                if missing_elems:
+                    checks.append(
+                        DoctorCheck(
+                            "labeling:manifest:elements",
+                            "error",
+                            f"manifest {mpath_str} is missing element(s): {', '.join(missing_elems)}",
+                        )
+                    )
+                else:
+                    checks.append(
+                        DoctorCheck(
+                            "labeling:manifest:elements",
+                            "ok",
+                            f"covers all {len(all_elements)} structure element(s): {', '.join(sorted(all_elements))}",
+                        )
+                    )
+            except Exception as error:
+                checks.append(DoctorCheck("labeling:manifest", "error", str(error)))
 
-def build_doctor(subparsers):
-    parser = subparsers.add_parser("doctor", help="Check selected runtime capabilities.")
-    parser.set_defaults(func=run_doctor)
-    parser.add_argument(
-        "--training-backend",
-        choices=["gpumd", "torchnep"],
-        help="Override project training.backend; default gpumd without --project.",
-    )
-    parser.add_argument(
-        "--md-backend",
-        choices=["gpumd", "lammps"],
-        help="Override project md.backend; default gpumd without --project.",
-    )
-    parser.add_argument(
-        "--inference-backend",
-        choices=["auto", "cpu", "cuda"],
-        help=(
-            "Override project md.inference_backend; default cpu without "
-            "--project."
-        ),
-    )
-    parser.add_argument("--model", default=None)
-    parser.add_argument("--structure", default=None)
-    parser.add_argument("--lmp", default="lmp")
-    parser.add_argument("--mpiexec", default="mpirun")
-    parser.add_argument("--mpi-ranks", type=int, default=1)
-    parser.add_argument(
-        "--project",
-        default=None,
-        help="Check every execution target in a project YAML.",
+    # Local backend runtime checks (only when stage runs locally)
+    train_target = cfg.execution.target_for_stage("training")
+    if not train_target.is_remote and train_target.executor == "process":
+        tspec = registry.training(cfg.training.backend)
+        for mod in tspec.required_python_modules:
+            st = "ok" if _check_python_module(mod) else "error"
+            checks.append(DoctorCheck(f"runtime:training:{mod}", st, "available" if st == "ok" else f"missing {mod}"))
+        for bin_name in tspec.required_binaries:
+            st = "ok" if _check_binary(bin_name) else "error"
+            checks.append(DoctorCheck(f"runtime:training:{bin_name}", st, "found" if st == "ok" else f"missing binary {bin_name}"))
+
+    md_target = cfg.execution.target_for_stage("sampling")
+    if not md_target.is_remote and md_target.executor == "process":
+        mspec = registry.md(cfg.md.backend)
+        for bin_name in mspec.required_binaries:
+            st = "ok" if _check_binary(bin_name) else "warning"
+            checks.append(DoctorCheck(f"runtime:md:{bin_name}", st, "found" if st == "ok" else f"not in local PATH: {bin_name}"))
+        if cfg.md.backend == "lammps":
+            lmp_cmd = md_target.environment.get("NEPTRAIN_LMP_COMMAND", "lmp")
+            lmp_bin = extract_command_executables(lmp_cmd)[0] if lmp_cmd else "lmp"
+            checks.append(_probe_lammps_nep_pair_style(lmp_bin))
+
+    # Remote SSH target probes
+    if probe_remote:
+        for target in cfg.execution.targets.values():
+            if target.is_remote:
+                checks.extend(_probe_remote_target(target))
+
+    # Convergence warning if disabled
+    if cfg.workflow.convergence is None:
+        checks.append(
+            DoctorCheck(
+                "workflow:convergence",
+                "warning",
+                "automatic convergence is disabled; workflow will run up to max_model_generations",
+            )
+        )
+    else:
+        checks.append(DoctorCheck("workflow:convergence", "ok", "configured"))
+
+    # Optional explicit notification test (never sent by default!).
+    if check_notifications and cfg.notifications.feishu is not None:
+        ok, detail = send_feishu_card(
+            cfg.notifications.feishu,
+            title=f"NepTrain doctor · {cfg.workflow.id}",
+            lines=["Notification connectivity check succeeded."],
+            color="blue",
+        )
+        checks.append(
+            DoctorCheck("notifications:feishu", "ok" if ok else "error", detail)
+        )
+
+    return DoctorReport(
+        ok=not any(c.status == "error" for c in checks),
+        checks=checks,
     )

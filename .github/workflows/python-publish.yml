@@ -51,7 +51,7 @@ jobs:
           "$release_cli" model-worker deepmd --help
           test ! -e "$RUNNER_TEMP/neptrain-release/bin/neptrain-label-mace"
           test ! -e "$RUNNER_TEMP/neptrain-release/bin/neptrain-label-deepmd"
-          "$release_cli" smoke --profile ordinary --output "$RUNNER_TEMP/neptrain-smoke"
+          "$release_cli" smoke --output "$RUNNER_TEMP/neptrain-smoke" --json
       - name: Store release distributions
         uses: actions/upload-artifact@v6
         with:
