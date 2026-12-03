@@ -28,6 +28,7 @@ import urllib3
 
 from NepTrain.config.schema import FeishuConfig
 from NepTrain.runtime.persistence import atomic_write_json
+from .state import GenerationRecord, StageName
 
 
 def _sign(timestamp: str, secret: str) -> str:
@@ -101,10 +102,21 @@ def send_feishu_card(
                 connect=config.timeout_seconds, read=config.timeout_seconds
             ),
             retries=False,
+            redirect=False,
         )
-        if resp.status >= 400:
+        if resp.status != 200:
             return False, redact_webhook_text(f"HTTP {resp.status}", config)
-        return True, "ok"
+        try:
+            result = json.loads(resp.data)
+        except (UnicodeError, json.JSONDecodeError):
+            return False, "HTTP 200: invalid Feishu receipt"
+        if not isinstance(result, dict):
+            return False, "HTTP 200: invalid Feishu receipt"
+        code = result.get("code", result.get("StatusCode"))
+        if code == 0:
+            return True, "ok"
+        message = result.get("msg") or result.get("StatusMessage") or "unknown error"
+        return False, redact_webhook_text(f"Feishu code {code}: {message}", config)
     except Exception as error:
         return False, redact_webhook_text(f"{type(error).__name__}: {error}", config)
     finally:
@@ -141,6 +153,49 @@ class WorkflowNotifier:
         if self.config is None:
             return
         self._queue.put((title, lines, color))
+
+    def notify_generation(
+        self, workflow_id: str, budget: int, record: GenerationRecord
+    ) -> None:
+        if self.config is None:
+            return
+        explore = record.stages[StageName.EXPLORE.value].metrics
+        select = record.stages[StageName.SELECT.value].metrics
+        label = record.stages[StageName.LABEL.value].metrics
+        data = record.stages[StageName.DATASET.value].metrics
+        lines = [
+            f"DFT: {select.get('selected_count', 'unknown')} selected, "
+            f"{label.get('labeled_count', 'unknown')} labeled",
+            f"Training set: {data['dataset_count']} frames (+{data['added_count']})",
+            f"Accuracy streak: {data['streak']}/{data['required_streak']}",
+            f"Production coverage ready: {'yes' if data['production_ready'] else 'no'}",
+        ]
+        rmse = data["metrics"]
+        metric_lines = [
+            f"{symbol} {rmse[key]:.5g} {unit}"
+            for key, symbol, unit in (
+                ("energy_rmse", "E", "eV/atom"),
+                ("force_rmse", "F", "eV/Å"),
+                ("virial_rmse", "V", "eV/atom"),
+                ("mforce_rmse", "M", "eV/μB"),
+            )
+            if rmse.get(key) is not None
+        ]
+        if metric_lines:
+            lines.append("New-label RMSE before training: " + ", ".join(metric_lines))
+        failed_batches = label.get("failed_batches", 0)
+        partial = explore.get("all_md_completed") is False or bool(failed_batches)
+        if partial:
+            lines.insert(
+                0, f"MD complete: {explore.get('completed_attempts', 'unknown')}/"
+                f"{explore.get('attempt_count', 'unknown')} · DFT batches failed: {failed_batches}",
+            )
+        status = "partial results" if partial else "complete"
+        self.notify(
+            f"NepTrain · {workflow_id} · g{record.generation:03d}/{budget} {status}",
+            lines,
+            color="orange" if partial else "blue",
+        )
 
     def _run(self) -> None:
         assert self.config is not None

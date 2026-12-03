@@ -26,7 +26,7 @@ from NepTrain.runtime.persistence import atomic_write_json, file_lock, staged_ou
 from NepTrain.runtime.protocol import PermanentExecutionError
 from NepTrain.scientific.structures import read_structures
 from NepTrain.scientific.xyz import write_extxyz
-from NepTrain.workflow.notifications import WorkflowNotifier, redact_webhook_text
+from NepTrain.workflow.notifications import WorkflowNotifier, redact_webhook_text, send_feishu_card
 
 
 def test_teacher_runner_labeling_contract_virial_and_guards(tmp_path: Path):
@@ -228,6 +228,24 @@ def test_cli_surface_init_doctor_resources_perturb_migrate_and_model_worker(
     )
     assert "secret-token-123456" not in redacted
     assert "my-signing-secret" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expected"),
+    [
+        (b'{"code":0}', True),
+        (b'{"StatusCode":0}', True),
+        (b'{"code":19021,"StatusCode":0}', False),
+        (b'not JSON', False),
+    ],
+)
+def test_feishu_delivery_requires_success_receipt(receipt, expected):
+    config = FeishuConfig(webhook="https://open.feishu.cn/open-apis/bot/v2/hook/test")
+    pool = SimpleNamespace(request=lambda *a, **kw: SimpleNamespace(status=200, data=receipt))
+
+    ok, _ = send_feishu_card(config, title="test", lines=[], pool=pool)
+
+    assert ok is expected
 
 
 def test_cli_human_readable_renderers_and_json_contract(

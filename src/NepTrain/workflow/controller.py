@@ -1393,6 +1393,8 @@ class WorkflowController:
         )
         if not skip_commit:
             self._commit_stage(ledger, rec, next_stage, outcome)
+            if next_stage == StageName.DATASET:
+                self.notifier.notify_generation(self.config.workflow.id, budget, rec)
 
         # Clear active_run ONLY AFTER the ledger commit succeeded so a crash before
         # commit resumes from already-collected bundles instead of re-submitting jobs.

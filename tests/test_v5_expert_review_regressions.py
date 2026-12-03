@@ -35,7 +35,7 @@ from NepTrain.backends.md.run import MdRequest, run_md
 from NepTrain.backends.training.runner import TrainingRequest, TrainingResult, train
 from NepTrain.cli.resources import pin_abacus_resources, pin_vasp_resources
 from NepTrain.config.loader import load_project_config, save_project_config
-from NepTrain.config.schema import ConfigError, ConvergenceConfig, ProjectConfig
+from NepTrain.config.schema import ConfigError, ConvergenceConfig, FeishuConfig, ProjectConfig
 from NepTrain.manual.runner import (
     ManualTaskError,
     inspect_manual_operation,
@@ -62,6 +62,7 @@ from NepTrain.workflow.lifecycle import (
     resume_workflow,
     start_workflow,
 )
+from NepTrain.workflow.notifications import WorkflowNotifier
 from NepTrain.workflow.scenario import (
     ScenarioProgress,
     plan_generation_attempts,
@@ -618,6 +619,31 @@ def test_p1_restart_from_train_clears_stale_label_active_run(tmp_path: Path):
     assert "active_model" in g1_train.artifacts
     assert "labeled" not in g1_train.artifacts
     assert "label_report" not in g1_train.artifacts
+
+
+def test_completed_acquisition_generation_sends_one_card(tmp_path: Path, monkeypatch):
+    proj_yaml = _build_minimal_project(tmp_path / "seed", max_gens=1)
+    wf_dir = tmp_path / "wf"
+    prepare_workflow(proj_yaml, output_dir=wf_dir)
+    ws = WorkflowWorkspace(wf_dir)
+    cards = []
+
+    def accept_card(config, *, title, lines, color, pool):
+        gen = ws.state_store.load_ledger().get_generation(1)
+        cards.append((title, lines, gen is not None and gen.complete))
+        return True, "ok"
+
+    monkeypatch.setattr("NepTrain.workflow.notifications.send_feishu_card", accept_card)
+    feishu = FeishuConfig(webhook="https://open.feishu.cn/open-apis/bot/v2/hook/test")
+    notifier = WorkflowNotifier(feishu, ws.notification_state)
+    controller = WorkflowController(ws, runtime=ToyRuntime(), notifier=notifier)
+
+    controller.run_until_stop()
+
+    [(title, lines, committed)] = [card for card in cards if "g001/1" in card[0]]
+    assert title.endswith("complete") and committed
+    assert any("Training set:" in line for line in lines)
+    assert any("Accuracy streak:" in line for line in lines)
 
 
 def test_restart_first_stage_when_no_generation_has_been_committed(tmp_path: Path):
