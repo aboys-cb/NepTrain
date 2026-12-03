@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 from typing import Any, Iterator
 
@@ -82,7 +83,10 @@ def atomic_copy_file(source: str | Path, destination: str | Path) -> Path:
             shutil.copyfileobj(reader, writer, length=1 << 20)
             writer.flush()
             os.fsync(writer.fileno())
-        shutil.copystat(src, tmp_path)
+        # Lustre can deny copying filesystem-managed xattrs such as lustre.lov.
+        source_stat = src.stat()
+        os.utime(tmp_path, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+        tmp_path.chmod(stat.S_IMODE(source_stat.st_mode))
         os.replace(tmp_path, dst)
         _fsync_dir(dst.parent)
     except BaseException:

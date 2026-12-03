@@ -75,6 +75,7 @@ from NepTrain.workflow.stages.label import run_label_stage
 from NepTrain.workflow.stages.runtime_adapters import ProductionRuntime, ToyRuntime
 from NepTrain.workflow.stages.select import run_select_stage
 from NepTrain.workflow.state import CommittedStage, StageName, StageRun, TaskItem
+from NepTrain.workflow.status import inspect_workflow_status
 from NepTrain.workflow.template import init_project
 from NepTrain.workflow.workspace import WorkflowWorkspace
 
@@ -617,6 +618,38 @@ def test_p1_restart_from_train_clears_stale_label_active_run(tmp_path: Path):
     assert "active_model" in g1_train.artifacts
     assert "labeled" not in g1_train.artifacts
     assert "label_report" not in g1_train.artifacts
+
+
+def test_restart_first_stage_when_no_generation_has_been_committed(tmp_path: Path):
+    proj_yaml = _build_minimal_project(tmp_path / "seed", max_gens=1)
+    wf_dir = tmp_path / "wf"
+    prepare_workflow(proj_yaml, output_dir=wf_dir)
+    ws = WorkflowWorkspace(wf_dir)
+    state = ws.state_store.load_state()
+    state.run_state = "failed"
+    state.current_stage = "train"
+    state.active_run = StageRun(
+        generation=1,
+        stage="train",
+        tasks=[
+            TaskItem("train", "g001_train", "train", str(ws.tasks_dir), status="failed_runtime")
+        ],
+    )
+    ws.state_store.save_state(state)
+
+    preview = restart_workflow(wf_dir, from_stage="train", generation=1, dry_run=True)
+    assert preview.action == "restart-dry-run"
+    assert ws.state_store.load_state().active_run is not None
+    assert ws.state_store.load_ledger().get_generation(1) is None
+    assert inspect_workflow_status(wf_dir).next_actions == [
+        f"neptrain workflow restart {wf_dir} --generation 1 --from train"
+    ]
+
+    result = restart_workflow(wf_dir, from_stage="train", generation=1, runtime=ToyRuntime())
+
+    assert result.action == "restart"
+    assert ws.state_store.load_state().active_run is None
+    assert "train" in ws.state_store.load_ledger().get_generation(1).stages
 
 
 # ---------------------------------------------------------------------------

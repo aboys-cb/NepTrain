@@ -274,7 +274,8 @@ class WorkflowController:
         )
         return artifacts, signals, rollbacks
 
-    def _next_generation_kind(self, ledger: LedgerState, generation: int) -> str:
+    @staticmethod
+    def _next_generation_kind(ledger: LedgerState, generation: int) -> str:
         if generation <= 1:
             return "acquisition"
         prev = ledger.get_generation(generation - 1)

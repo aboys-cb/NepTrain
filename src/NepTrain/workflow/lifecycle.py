@@ -26,6 +26,7 @@ from .stages import WorkflowRuntime
 from .state import (
     ACQUISITION_STAGES,
     FINALIZATION_STAGES,
+    GenerationRecord,
     LedgerState,
     PauseReason,
     StageName,
@@ -379,7 +380,11 @@ def restart_workflow(
         gen = int(generation) if generation is not None else state.current_generation
         rec = ledger.get_generation(gen)
         if rec is None:
-            raise WorkflowError(f"generation g{gen:03d} does not exist in ledger")
+            if gen != state.current_generation or state.current_stage is None:
+                raise WorkflowError(f"generation g{gen:03d} does not exist in ledger")
+            # A generation reaches the ledger when its first stage commits.
+            kind = WorkflowController._next_generation_kind(ledger, gen)
+            rec = GenerationRecord(generation=gen, kind=kind)
         seq = rec.stage_sequence
         if target_stage not in seq:
             raise WorkflowError(

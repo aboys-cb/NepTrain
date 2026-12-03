@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+import shlex
 from typing import Any
 
 from NepTrain.config.loader import load_project_config
@@ -83,6 +84,14 @@ def inspect_workflow_status(
             actions.append(f"neptrain workflow resume {ws.root}")
         else:
             actions.append(f"Edit {ws.project_file} and run: neptrain workflow resume {ws.root}")
+    elif state.run_state == "failed" and state.active_run is not None and any(
+        task.status == "failed_runtime" for task in state.active_run.tasks
+    ):
+        run = state.active_run
+        actions.append(
+            f"neptrain workflow restart {shlex.quote(str(ws.root))} "
+            f"--generation {run.generation} --from {run.stage}"
+        )
     elif state.run_state in {"prepared", "stopped", "failed"}:
         actions.append(f"neptrain workflow resume {ws.root}")
 

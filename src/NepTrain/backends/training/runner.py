@@ -156,11 +156,11 @@ def _prepare_gpumd_inputs(
         (request.output_dir / "test.xyz").unlink(missing_ok=True)
     for source, target in sources:
         if source.resolve() != target.resolve():
-            shutil.copy2(source, target)
+            shutil.copyfile(source, target)
     if request.restart_file is not None:
         source, target = request.restart_file, request.output_dir / "nep.restart"
         if source.resolve() != target.resolve():
-            shutil.copy2(source, target)
+            shutil.copyfile(source, target)
 
 
 def _process_failure_reason(
@@ -423,7 +423,7 @@ def _train_torchnep(request: TrainingRequest) -> TrainingResult:
     if not best.is_file():
         raise TrainingError("TorchNEP training completed without nep_best.txt")
     canonical = request.output_dir / "nep.txt"
-    shutil.copy2(best, canonical)
+    shutil.copyfile(best, canonical)
     final = request.output_dir / "nep_final.txt"
     checkpoint = request.output_dir / "checkpoint.pt"
     outputs = {
