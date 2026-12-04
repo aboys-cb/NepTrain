@@ -249,7 +249,11 @@ def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
         if gen is not None and budget is not None
         else (f"g{int(gen):03d}" if gen is not None else None)
     )
-    muted = list(data.get("muted_scenarios") or [])
+    muted = data.get("muted_scenarios") or []
+    if len(muted) > 3:
+        muted_summary = f"{len(muted)} (full list: --json)"
+    else:
+        muted_summary = ", ".join(str(x) for x in muted) or None
 
     is_spin = bool(data.get("spin", False))
     lines = [
@@ -267,7 +271,7 @@ def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
                 ("Reason", data.get("reason")),
                 ("Latest Model", data.get("latest_model")),
                 ("Latest Train", data.get("latest_train")),
-                ("Muted Scenarios", ", ".join(str(x) for x in muted) if muted else None),
+                ("Muted Scenarios", muted_summary),
             ],
             color=color,
         )

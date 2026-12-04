@@ -355,6 +355,17 @@ def test_cli_human_readable_renderers_and_json_contract(
     assert "None" not in st_text
     assert "[]" not in st_text
     assert "MForce_RMSE" not in st_text
+    assert "Muted Scenarios" not in st_text
+
+    muted = ["route-a", "route-b", "route-c"]
+    with_muted = {**st_payload, "muted_scenarios": muted}
+    assert ", ".join(muted) in format_output(with_muted, kind="workflow_status", color=False)
+    muted.append("route-d")
+    summary = format_output(with_muted, kind="workflow_status", color=False)
+    assert "4 (full list: --json)" in summary
+    assert "route-a" not in summary
+    full = format_output(with_muted, kind="workflow_status", as_json=True)
+    assert json.loads(full)["muted_scenarios"] == muted
 
     # Spin workflow always displays Mode: spin and MForce_RMSE column
     spin_payload = {
