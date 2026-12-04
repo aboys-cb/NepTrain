@@ -732,7 +732,9 @@ def build_selection_pca_report(
     """Visualize eligible candidates in a shared PCA basis, without changing FPS."""
     report_path = output_dir / f"{stem}-report.json"
     chart_path = output_dir / f"{stem}.png"
-    points = np.asarray(descriptors)
+    from .row_store import DiskRows
+
+    points = descriptors if isinstance(descriptors, DiskRows) else np.asarray(descriptors)
     selected = np.asarray(selected_indices, dtype=int)
     report = {
         "version": 1,
@@ -740,7 +742,7 @@ def build_selection_pca_report(
         "status": "unavailable",
         "chart": None,
         "source": dict(source or {}),
-        "candidate_ids": list(candidate_ids),
+        "candidate_ids": list(candidate_ids) if len(candidate_ids) <= 5000 else [],
         "selected_indices": selected.tolist(),
         "preprocessing": "centered reduced candidate descriptors; no feature rescaling",
         "scope": (source or {}).get(
@@ -755,7 +757,7 @@ def build_selection_pca_report(
         points.ndim != 2
         or len(points) != len(candidate_ids)
         or points.shape[1] == 0
-        or not np.isfinite(points).all()
+        or (not isinstance(points, DiskRows) and not np.isfinite(points).all())
     ):
         raise ValueError("PCA requires finite descriptor rows matching candidate_ids")
     if selected.ndim != 1 or np.any(selected < 0) or np.any(selected >= len(points)):
@@ -772,10 +774,8 @@ def build_selection_pca_report(
     for vector in components:
         if vector[np.argmax(np.abs(vector))] < 0:
             vector *= -1
-    coordinates = np.empty((len(points), 2), dtype=np.float64)
-    for start in range(0, len(points), 4096):
-        batch = points[start : start + 4096]
-        coordinates[start : start + len(batch)] = (batch - center) @ components.T
+    background = centered @ components.T
+    chosen = (points[selected] - center) @ components.T
     variance = singular**2
     total = float(variance.sum())
     ratios = np.zeros(2)
@@ -785,16 +785,16 @@ def build_selection_pca_report(
         figure = Figure(figsize=(8, 6.2), layout="constrained")
         axis = figure.subplots()
         axis.scatter(
-            coordinates[fit_indices, 0],
-            coordinates[fit_indices, 1],
+            background[:, 0],
+            background[:, 1],
             s=25,
             color="#1f77b4",
             alpha=0.45,
             label="All candidate structures",
         )
         axis.scatter(
-            coordinates[selected, 0],
-            coordinates[selected, 1],
+            chosen[:, 0],
+            chosen[:, 1],
             s=9,
             color="#ff7f0e",
             label="Selected structures",
@@ -823,12 +823,12 @@ def build_selection_pca_report(
         selected_set = set(int(i) for i in selected)
         bg = np.linspace(0, len(points) - 1, max_report_points, dtype=int).tolist()
         kept = sorted(set(bg) | selected_set)
-        report_coords = coordinates[kept].tolist()
+        report_coords = ((points[kept] - center) @ components.T).tolist()
         report_ids = [candidate_ids[i] for i in kept]
         report["candidate_ids"] = report_ids
         report["coordinates_sampled"] = True
     else:
-        report_coords = coordinates.tolist()
+        report_coords = background.tolist()
         report["coordinates_sampled"] = False
     report.update(
         status="ready",

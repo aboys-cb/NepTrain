@@ -49,7 +49,7 @@ def _credit_post_label_coverage(
         candidate_keys.extend(sorted(known_labeled_structure_ids([frame])))
         candidate_keys.append(structure_id(frame))
         for key in candidate_keys:
-            if key in cov.by_id:
+            if cov.contains_id(key):
                 successes[key] = owner
                 break
     if successes:

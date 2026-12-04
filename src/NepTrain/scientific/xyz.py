@@ -58,7 +58,7 @@ def extxyz_offsets(path: str | Path) -> np.ndarray:
     offsets: list[int] = []
     with open(path, "rb") as stream:
         while line := stream.readline():
-            if not line.strip():
+            if not line.strip() or line.lstrip().startswith(b"VEC"):
                 continue
             offsets.append(stream.tell() - len(line))
             for _ in range(1 + int(line)):
@@ -74,6 +74,8 @@ def read_extxyz_at(path: str | Path, offsets: Iterable[int]) -> list[Atoms]:
             stream.seek(int(offset))
             first = stream.readline()
             block = first + b"".join(stream.readline() for _ in range(1 + int(first)))
+            while (line := stream.readline()).lstrip().startswith(b"VEC"):
+                block += line
             frames.append(read_atoms(StringIO(block.decode()), format="extxyz"))
     return frames
 

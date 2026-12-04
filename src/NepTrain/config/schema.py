@@ -387,6 +387,8 @@ class SelectionConfig:
     descriptor_reduction: str = "global_mean"
     element_count_quotas: dict[str, int] = field(default_factory=dict)
 
+    inference_backend: str | None = None
+
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "SelectionConfig":
         data = _as_mapping(raw, "sampling.selection")
@@ -394,6 +396,7 @@ class SelectionConfig:
             data,
             {
                 "max_selected",
+                "inference_backend",
                 "max_extra_selected",
                 "novelty",
                 "descriptor_reduction",
@@ -435,6 +438,10 @@ class SelectionConfig:
                 else str(data.get("descriptor_reduction", "global_mean"))
             ),
             element_count_quotas=quotas,
+            inference_backend=(
+                _req_enum(data["inference_backend"], {"auto", "cpu", "cuda", "gpu"}, "sampling.selection.inference_backend")
+                if data.get("inference_backend") is not None else None
+            ),
         )
 
 
@@ -1144,9 +1151,9 @@ class ExecutionConfig:
         if default_target not in targets:
             raise ConfigError(f"execution.default_target {default_target!r} is not in targets")
         raw_stage = _as_mapping(data.get("stage_targets"), "execution.stage_targets")
-        _reject_unknown_keys(raw_stage, set(STAGE_TARGET_KEYS), "execution.stage_targets")
+        _reject_unknown_keys(raw_stage, {*STAGE_TARGET_KEYS, "selection"}, "execution.stage_targets")
         stage_targets: dict[str, str] = {}
-        for key in STAGE_TARGET_KEYS:
+        for key in dict.fromkeys((*STAGE_TARGET_KEYS, *raw_stage)):
             chosen = str(raw_stage.get(key, default_target))
             if chosen not in targets:
                 raise ConfigError(f"execution.stage_targets.{key} references unknown target {chosen!r}")
@@ -1176,6 +1183,8 @@ class ExecutionConfig:
     def target_for_stage(self, stage_role: str, *, route_id: str | None = None) -> ExecutionTarget:
         if stage_role == "sampling" and route_id and route_id in self.sampling_route_targets:
             return self.targets[self.sampling_route_targets[route_id]]
+        if stage_role == "selection" and stage_role not in self.stage_targets:
+            stage_role = "analysis"
         name = self.stage_targets.get(stage_role, self.default_target)
         return self.targets[name]
 
@@ -1312,7 +1321,7 @@ class ProjectConfig:
                 ],
                 "candidate_pool": asdict(self.sampling.candidate_pool),
                 "selection": {
-                    **asdict(self.sampling.selection),
+                    **{k: v for k, v in asdict(self.sampling.selection).items() if v is not None},
                     "element_count_quotas": dict(self.sampling.selection.element_count_quotas),
                 },
                 **(

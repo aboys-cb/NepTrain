@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -219,39 +220,44 @@ def reduce_atomic_descriptors(
         return np.empty((0, width), dtype=np.float64)
     if not element_order:
         raise ValueError("descriptor element order cannot be empty")
-    unknown = sorted(
-        {
-            str(symbol)
-            for structure in structures
-            for symbol in structure.get_chemical_symbols()
-        }
-        - set(element_order)
-    )
-    if unknown:
-        raise ValueError(
-            "descriptor element order is missing elements: " + ", ".join(unknown)
+    channels = set(element_order)
+    width = values.shape[1]
+    result = np.zeros(
+        (
+            len(structures),
+            width if reduction == GLOBAL_MEAN else 2 * len(element_order) * width,
         )
-
-    rows: list[np.ndarray] = []
-    offset = 0
-    for structure in structures:
-        stop = offset + len(structure)
-        block = values[offset:stop]
-        offset = stop
+    )
+    row, offset = 0, 0
+    # Consecutive MD frames usually have identical atom ordering. Reduce the whole
+    # run across its atom axis, still using two-pass float64 means and deviations.
+    for symbols, frames in groupby(
+        structures, key=lambda f: tuple(f.get_chemical_symbols())
+    ):
+        count = sum(1 for _ in frames)
+        present = set(symbols)
+        unknown = sorted(present.difference(channels))
+        if unknown:
+            raise ValueError(
+                "descriptor element order is missing elements: " + ", ".join(unknown)
+            )
+        stop = offset + count * len(symbols)
+        block = values[offset:stop].reshape(count, len(symbols), width)
+        rows = result[row : row + count]
         if reduction == GLOBAL_MEAN:
-            rows.append(block.mean(axis=0))
-            continue
-        symbols = np.asarray(structure.get_chemical_symbols())
-        channels: list[np.ndarray] = []
-        for element in element_order:
-            selected = block[symbols == element]
-            if len(selected):
-                channels.extend((selected.mean(axis=0), selected.std(axis=0)))
-            else:
-                zeros = np.zeros(values.shape[1], dtype=np.float64)
-                channels.extend((zeros, zeros.copy()))
-        rows.append(np.concatenate(channels))
-    return np.vstack(rows)
+            rows[:] = block.mean(axis=1)
+        else:
+            rows = rows.reshape(count, len(element_order), 2, width)
+            names = np.asarray(symbols)
+            for idx, element in enumerate(element_order):
+                if element not in present:
+                    continue
+                selected = np.take(block, np.flatnonzero(names == element), axis=1)
+                rows[:, idx, 0] = selected.mean(axis=1)
+                rows[:, idx, 1] = selected.std(axis=1)
+        row += count
+        offset = stop
+    return result
 
 
 __all__ = [

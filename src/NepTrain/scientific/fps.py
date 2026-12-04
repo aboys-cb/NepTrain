@@ -16,6 +16,9 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 
+from .row_store import CandidateRecord, DiskRows
+
+
 ElementSet = tuple[str, ...]
 
 
@@ -91,8 +94,9 @@ class _GroupState:
         # ties; coverage must not promote a near-reference frame over new data.
         distances = self.distances[eligible]
         tied = eligible[distances == distances.max()]
-        # Both FPS entry points put each group's rows in ascending structure-ID order.
-        return next((int(i) for i in tied if not self.counts_by_stratum[self.strata[i]]), int(tied[0]))
+        if len(tied) == 1:
+            return int(tied[0])
+        return int(min(tied, key=lambda i: (bool(self.counts_by_stratum[self.strata[i]]), self.ids[i])))
 
     def select(self, index: int) -> None:
         first_without_reference = (
@@ -124,6 +128,8 @@ class _GroupState:
 def element_set(structure: Any) -> ElementSet:
     """Return the sorted unique chemical symbols of an ASE-like structure."""
 
+    if isinstance(structure, CandidateRecord):
+        return structure.elements
     try:
         symbols = structure.get_chemical_symbols()
     except AttributeError as error:
@@ -143,8 +149,8 @@ def _validate_descriptors(
     name: str,
     feature_count: int | None = None,
 ) -> np.ndarray:
-    array = np.asarray(values)
-    if array.dtype != np.float32:
+    array = values if isinstance(values, DiskRows) else np.asarray(values)
+    if not isinstance(array, DiskRows) and array.dtype != np.float32:
         array = np.asarray(array, dtype=np.float64)
     if array.ndim != 2:
         raise ValueError(f"{name} must be a two-dimensional array")
@@ -152,7 +158,7 @@ def _validate_descriptors(
         raise ValueError(f"{name} rows must match its structures")
     if feature_count is not None and array.shape[1] != feature_count:
         raise ValueError("candidate and reference feature dimensions must match")
-    if not np.isfinite(array).all():
+    if not isinstance(array, DiskRows) and not np.isfinite(array).all():
         raise ValueError(f"{name} must contain only finite values")
     return array
 
@@ -238,11 +244,20 @@ def _normalized_group(
     *,
     fallback_scale: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    center, scale = _group_scale(
+        references if len(references) else points, fallback_scale
+    )
+    normalized_points = (points - center) / scale
+    normalized_references = (references - center) / scale
+    return normalized_points, normalized_references
+
+
+def _group_scale(fit, fallback_scale=None):
     # A warm-started FPS group measures novelty relative to the training set,
     # so candidates must not influence the coordinate system that defines
     # training-set resolution. When a group has only 1 reference, fall back to
     # the pooled reference standard deviation so cross-group novelty scales match.
-    fit = np.asarray(references if len(references) else points, dtype=np.float64)
+    fit = np.asarray(fit, dtype=np.float64)
     center = np.median(fit, axis=0)
     scale = np.std(fit, axis=0)
     degenerate = scale < 1.0e-12
@@ -250,9 +265,33 @@ def _normalized_group(
         if fallback_scale is not None and len(fallback_scale) == len(scale):
             scale = np.where(degenerate, fallback_scale, scale)
         scale[scale < 1.0e-12] = 1.0
-    normalized_points = (points - center) / scale
-    normalized_references = (references - center) / scale
-    return normalized_points, normalized_references
+    return center, scale
+
+
+def _disk_group(points, indices, references, pooled_scale, dtype):
+    group = points.subset(indices)
+    if len(references):
+        center, scale = _group_scale(references, pooled_scale)
+    else:
+        # Exact medians for unseen compositions, including a single dominant group.
+        # Gather columns in tiles so even this cold start fits the working budget.
+        width = group.shape[1]
+        tile = max(1, min(width, (64 << 20) // (8 * len(group))))
+        center, scale = np.empty(width), np.empty(width)
+        for col in range(0, width, tile):
+            cols = slice(col, min(width, col + tile))
+            values = np.empty((len(group), cols.stop - col))
+            for i in range(0, len(group), 2048):
+                values[i : i + 2048] = group[i : i + 2048][:, cols]
+            fallback = pooled_scale[cols] if pooled_scale is not None else None
+            center[cols], scale[cols] = _group_scale(values, fallback)
+
+    def blocks():
+        for start in range(0, len(group), 2048):
+            yield ((group[start : start + 2048] - center) / scale).astype(dtype)
+
+    normalized = DiskRows.write(points.path.parent, blocks())
+    return normalized, ((references - center) / scale).astype(dtype)
 
 
 def _nearest_distances(
@@ -587,27 +626,46 @@ def hierarchical_farthest_point_sampling(
 
     states: dict[ElementSet, _GroupState] = {}
     for key in sorted(group_sizes):
-        group_indices = sorted(
-            (index for index, value in enumerate(candidate_keys) if value == key),
-            key=lambda index: ids[index],
-        )
+        group_indices = [
+            index for index, value in enumerate(candidate_keys) if value == key
+        ]
         reference_indices = [
             index for index, value in enumerate(reference_keys) if value == key
         ]
-        group_points = points[group_indices]
+        # For a cold start preserve the legacy reduction order for its fitted metric.
+        if not isinstance(points, DiskRows) or not reference_indices:
+            group_indices.sort(key=ids.__getitem__)
         group_references = references[reference_indices]
-        normalized_points, normalized_references = _normalized_group(
-            group_points, group_references, fallback_scale=pooled_scale
+        single = points.dtype == np.float32 and (
+            not len(references) or references.dtype == np.float32
         )
-        if points.dtype == np.float32 and (not len(references) or references.dtype == np.float32):
-            normalized_points = normalized_points.astype(np.float32)
-            normalized_references = normalized_references.astype(np.float32)
-        if len(normalized_references):
-            distances = _nearest_distances(
-                normalized_points, normalized_references
+        if isinstance(points, DiskRows):
+            normalized_points, normalized_references = _disk_group(
+                points,
+                group_indices,
+                group_references,
+                pooled_scale,
+                np.float32 if single else np.float64,
             )
         else:
-            center = normalized_points.mean(axis=0, dtype=np.float64, keepdims=True)
+            normalized_points, normalized_references = _normalized_group(
+                points[group_indices], group_references, fallback_scale=pooled_scale
+            )
+            if single:
+                normalized_points = normalized_points.astype(np.float32)
+                normalized_references = normalized_references.astype(np.float32)
+        if len(normalized_references):
+            distances = _nearest_distances(normalized_points, normalized_references)
+        else:
+            if isinstance(normalized_points, DiskRows):
+                center = np.zeros((1, points.shape[1]), dtype=np.float64)
+                for i in range(0, len(normalized_points), 2048):
+                    center += normalized_points[i : i + 2048].sum(
+                        axis=0, dtype=np.float64
+                    )
+                center /= len(normalized_points)
+            else:
+                center = normalized_points.mean(axis=0, dtype=np.float64, keepdims=True)
             distances = _nearest_distances(normalized_points, center)
         states[key] = _GroupState(
             key=key,
@@ -710,8 +768,9 @@ def hierarchical_farthest_point_sampling(
                     eligible = eligible[missing]
                 else:
                     tier = 2
-                # eligible is in ID order, so argmax preserves the final tie-break.
-                i = int(eligible[np.argmax(state.distances[eligible])])
+                distances = state.distances[eligible]
+                tied = eligible[distances == distances.max()]
+                i = int(tied[0] if len(tied) == 1 else min(tied, key=state.ids.__getitem__))
                 priority = (tier, -state.distances[i], key, i)
                 if best is None or priority < best:
                     best = priority

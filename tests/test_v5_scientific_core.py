@@ -272,3 +272,168 @@ def test_perturb_determinism_exclude_output_and_structure_errors(tmp_path: Path)
     empty_xyz.write_text("", encoding="utf-8")
     with pytest.raises(StructureReadError):
         read_structures(empty_xyz, allow_empty=False)
+
+
+def test_disk_fps_matches_memory_with_cold_group_and_evidence(tmp_path):
+    from NepTrain.scientific.fps import hierarchical_farthest_point_sampling
+    from NepTrain.scientific.row_store import DiskRows
+
+    rng = np.random.default_rng(19)
+    count = 2061
+    points = rng.normal(size=(count, 4)).astype(np.float32)
+    frames = [Atoms("Cr")] * 2050 + [Atoms("Fe")] * 11
+    ids = [f"id-{i:05}" for i in rng.permutation(count)]
+    strata = [str(i % 7) for i in range(count)]
+    options = dict(
+        budget=5,
+        extra_budget=3,
+        extra_evidence=list(zip(strata, ids)),
+        reference_structures=[Atoms("Fe")],
+        reference_descriptors=points[-1:],
+    )
+    disk = DiskRows.write(tmp_path, (points[i : i + 256] for i in range(0, count, 256)))
+    expected = hierarchical_farthest_point_sampling(
+        frames, points, ids, strata, **options
+    )
+    actual = hierarchical_farthest_point_sampling(frames, disk, ids, strata, **options)
+    assert actual.selected_ids == expected.selected_ids
+    np.testing.assert_allclose(
+        actual.selected_novelty, expected.selected_novelty, rtol=1e-12
+    )
+
+
+def test_credit_uses_anchors_across_blocks_and_all_physical_aliases(tmp_path):
+    # First and last descriptor blocks carry anchors. The last occurrence aliases the first input.
+    count = 2052
+    ids = np.array([f"id-{i:04}" for i in range(count)])
+    occurrence = np.r_[np.arange(count), 0]
+    owner = np.where(occurrence % 2 == 0, "run-a", "run-b")
+    owner[-1] = "run-b"
+    path = tmp_path / "legacy.npz"
+    np.savez_compressed(
+        path,
+        model="m",
+        backend="vasp",
+        protocol="p",
+        threshold=1.0,
+        ids=ids,
+        occurrence=occurrence,
+        branch=np.zeros(count + 1, dtype=int),
+        branch_names=["Cr"],
+        distance=np.full(count + 1, np.inf),
+        witness=np.full(count + 1, "", dtype="U64"),
+        source=np.full(count + 1, "", dtype="U5"),
+        exact=np.zeros(count + 1, dtype=bool),
+        step=np.arange(count + 1),
+        rare=np.zeros(count + 1, dtype=bool),
+        strain=np.zeros(count + 1, dtype=bool),
+        attempt=owner,
+        points=np.arange(count, dtype=np.float32)[:, None],
+    )
+    cov = TrajectoryCoverage(path, model="m")
+    cov.credit({ids[0]: "run-a", ids[-1]: "run-b"})
+    np.testing.assert_array_equal(
+        cov.distance, np.minimum(occurrence, count - 1 - occurrence)
+    )
+    np.testing.assert_array_equal(
+        cov.witness, np.where(occurrence < count / 2, ids[0], ids[-1])
+    )
+    np.testing.assert_array_equal(
+        cov.exact, (occurrence == 0) | (occurrence == count - 1)
+    )
+    assert cov.credited_attempts == {"run-a", "run-b"}
+    assert {"points", "owners", "groups", "by_id"}.isdisjoint(vars(cov))
+    np.testing.assert_array_equal(cov.owners[cov.by_id[ids[0]]], [0, count])
+    np.testing.assert_array_equal(cov.points[:, 0], np.arange(count))
+
+
+def test_streaming_select_extends_basis_for_late_species(tmp_path):
+    from NepTrain.workflow.stages.select import select_files
+
+    candidates = tmp_path / "candidates.xyz"
+    candidates.write_text(
+        "".join(f"1\n\nFe {i} 0 0\n" for i in range(1024)) + "1\n\nCo 0 1 0\n"
+    )
+    train = tmp_path / "train.xyz"
+    train.touch()
+    calls = []
+
+    def describe(frames, *, elements, **options):
+        calls.append((len(frames), tuple(elements)))
+        return np.array(
+            [[f.positions.sum()] * len(elements) for f in frames], dtype=np.float32
+        ).reshape(len(frames), len(elements))
+
+    _, metrics = select_files(
+        tmp_path / "output",
+        {"max_selected": 2, "novelty": 0.0},
+        {
+            "candidates.xyz": candidates,
+            "train.xyz": train,
+            "nep.txt": tmp_path / "model",
+        },
+        describe,
+        {},
+    )
+    assert (1024, ("Co", "Fe")) in calls and (1, ("Co", "Fe")) in calls
+    assert metrics["candidate_count"] == metrics["eligible_count"] == 1025
+    assert metrics["group_selected"] == {"Co": 1, "Fe": 1}
+
+
+def test_credit_reads_points_once_with_cached_anchors(tmp_path, monkeypatch):
+    from NepTrain.scientific.coverage import save_selected_anchors
+    from NepTrain.scientific.row_store import DiskRows
+
+    first = _labeled_frame(bulk("Al", "fcc", a=4.0), energy=-1)
+    first.info.update(phase="fcc", attempt_id="run")
+    second = first.copy()
+    second.positions += 0.01
+    ids = [structure_id(f) for f in (first, second)]
+    frames = [first, second]
+    raw = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+    features = DiskRows.write(tmp_path, [raw])
+    path = tmp_path / "coverage.npz"
+    scales = {}
+    build_coverage(
+        path,
+        frames,
+        ids,
+        features,
+        [first],
+        raw[:1],
+        seeds={},
+        model="m",
+        backend="default",
+        protocol="default",
+        threshold=0.5,
+        require_dft_protocol=False,
+        _scales=scales,
+    )
+    save_selected_anchors(path, ids[1:], ids, frames, features, scales)
+    cov = TrajectoryCoverage(path, model="m")
+    assert all(cov.contains_id(k) for k in ids)
+    calls = []
+    read = cov._point_blocks
+
+    def counted():
+        calls.append(True)
+        yield from read()
+
+    monkeypatch.setattr(cov, "_point_blocks", counted)
+    cov.credit({ids[1]: "run"})
+    assert len(calls) == 1
+    assert cov.exact.all()
+
+
+def test_selection_gpu_is_independent_of_evaluation_target():
+    from NepTrain.config.schema import ExecutionConfig, SelectionConfig
+
+    execution = {"targets": {"cpu": {"executor": "process"}, "gpu": {"executor": "slurm"}},
+                 "default_target": "cpu", "stage_targets": {"analysis": "cpu"}}
+    assert ExecutionConfig.from_mapping(execution).target_for_stage("selection").name == "cpu"
+    assert SelectionConfig.from_mapping({}).inference_backend is None
+    execution["stage_targets"]["selection"] = "gpu"
+    config = ExecutionConfig.from_mapping(execution)
+    assert config.target_for_stage("analysis").name == "cpu"
+    assert config.target_for_stage("selection").name == "gpu"
+    assert SelectionConfig.from_mapping({"inference_backend": "cuda"}).inference_backend == "cuda"

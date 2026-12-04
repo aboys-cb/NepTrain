@@ -57,3 +57,15 @@ def test_native_decode_or_ase_fallback(tmp_path: Path, monkeypatch):
         f.write('1\nProperties=species:S:1:pos:R:3\nAl 0 BAD 0\n')
     with pytest.raises(StructureReadError):
         read_structures(p)
+
+
+def test_selected_offsets_include_legacy_vec_cell(tmp_path: Path):
+    from NepTrain.scientific.xyz import extxyz_offsets, read_extxyz_at
+
+    traj = tmp_path / "legacy.xyz"
+    traj.write_text("1\n\nFe 0 0 0\nVEC1 4 0 0\n1\n\nCr 1 2 3\n")
+    frames = read_structures(traj)
+    offsets = extxyz_offsets(traj)
+    assert [structure_id(f) for f in read_extxyz_at(traj, offsets[::-1])] == [
+        structure_id(f) for f in reversed(frames)
+    ]

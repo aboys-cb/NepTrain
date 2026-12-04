@@ -91,7 +91,7 @@ logger = logging.getLogger(__name__)
 _STAGE_TO_TARGET_ROLE: dict[StageName, str] = {
     StageName.TRAIN: "training",
     StageName.EXPLORE: "sampling",
-    StageName.SELECT: "analysis",
+    StageName.SELECT: "selection",
     StageName.LABEL: "labeling",
     StageName.EVALUATE: "analysis",
     StageName.DATASET: "analysis",
@@ -556,7 +556,7 @@ class WorkflowController:
                         "novelty": sel.novelty,
                         "descriptor_reduction": sel.descriptor_reduction,
                         "element_count_quotas": dict(sel.element_count_quotas),
-                        "inference_backend": ctx.config.evaluation.inference_backend,
+                        "inference_backend": sel.inference_backend or ctx.config.evaluation.inference_backend,
                         "seed": int(ctx.config.workflow.seed) + gen,
                         "compatible_dft_backend": dft_backend,
                         "compatible_dft_protocols": list(dft_protocols),
@@ -568,7 +568,7 @@ class WorkflowController:
                 )
             finally:
                 shutil.rmtree(tmp_sel, ignore_errors=True)
-            target = ctx.config.execution.target_for_stage("analysis")
+            target = ctx.config.execution.target_for_stage("selection")
             tasks.append(
                 TaskItem(
                     item_id="select",

@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import cached_property
 from itertools import groupby
 import json
+from zipfile import ZIP_DEFLATED, ZipFile
+from numpy.lib import format as npformat
+
+from NepTrain.runtime.persistence import staged_output
+from .row_store import CandidateRecord, DiskRows
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .fps import _normalized_group, element_set
+from .fps import _group_scale, element_set
 from .data import (
     compatible_dft_reference,
     known_labeled_structure_ids,
@@ -39,6 +45,8 @@ def _time_blocks(steps, rows, count):
 
 
 def _branch(frame, seeds):
+    if isinstance(frame, CandidateRecord):
+        return frame.branch
     info = frame.info
     seed = seeds.get(
         (
@@ -113,6 +121,7 @@ def build_coverage(
     reference_protocols=(),
     offsets=(),
     require_dft_protocol: bool = True,
+    _scales=None,
 ):
     """Store the baseline once, including duplicate occurrences and their owners."""
     trusted = []
@@ -127,43 +136,50 @@ def build_coverage(
         for key in known_labeled_structure_ids([frame]):
             exact[key] = i
 
-    unique, first, occurrence = np.unique(ids, return_index=True, return_inverse=True)
+    # Keep descriptor reads in trajectory order. Only the small ID index is sorted.
+    disk = isinstance(features, DiskRows)
+    unique = list(dict.fromkeys(ids)) if disk else sorted(set(ids))
+    id_sorter = (
+        np.asarray(sorted(range(len(unique)), key=unique.__getitem__), dtype=np.intp)
+        if disk
+        else None
+    )
+    lookup = {key: i for i, key in enumerate(unique)}
+    occurrence = np.fromiter(
+        (lookup[key] for key in ids), dtype=np.intp, count=len(ids)
+    )
+    del lookup
+    first = np.full(len(unique), len(ids), dtype=np.intp)
+    np.minimum.at(first, occurrence, np.arange(len(ids)))
     if features is None and any(key not in exact for key in unique):
         raise ValueError(
             "exact-only coverage requires a valid DFT reference for every input"
         )
-    points = (
-        np.asarray([features[key] for key in unique])
-        if features is not None
-        else np.empty((len(unique), 0))
-    )
-    if points.dtype != np.float32:
-        points = np.asarray(points, dtype=np.float64)
-    reference_points = (
-        np.empty_like(references, dtype=points.dtype) if references is not None else None
-    )
     trusted = np.asarray(trusted, dtype=int)
     ref_groups = _groups([element_set(training[i]) for i in trusted])
-    for group, rows in (
-        _groups([element_set(frames[i]) for i in first]).items()
-        if features is not None
-        else ()
-    ):
-        if group not in ref_groups:
-            continue
-        ref = trusted[ref_groups[group]]
-        points[rows], reference_points[ref] = _normalized_group(
-            points[rows], references[ref]
-        )
+    last = np.full(len(unique), -1, dtype=np.intp)
+    np.maximum.at(last, occurrence, np.arange(len(ids)))
+    if features is None:
+        width, dtype = 0, np.dtype(float)
+    else:
+        sample = features[0:1] if disk else np.asarray([features[unique[0]]])
+        width = sample.shape[1]
+        dtype = np.dtype(np.float32 if sample.dtype == np.float32 else np.float64)
+    scales = {} if _scales is None else _scales
+    reference_points = None
+    if features is not None:
+        reference_points = np.empty_like(references, dtype=dtype)
+        for key, group in ref_groups.items():
+            ix = trusted[group]
+            center, scale = scales[key] = _group_scale(references[ix])
+            reference_points[ix] = (references[ix] - center) / scale
 
-    branch, rare, strain = zip(
-        *(_branch(frame, seeds) for frame in frames), strict=True
-    )
-    # An uncalibrated element set can share exact inputs only.
-    branch = [
-        key if element_set(f) in ref_groups else "" for f, key in zip(frames, branch)
-    ]
-    groups = _groups(branch)
+    branch = []
+    rare = np.empty(len(frames), dtype=bool)
+    strain = np.empty_like(rare)
+    for i, frame in enumerate(frames):
+        key, rare[i], strain[i] = _branch(frame, seeds)
+        branch.append(key if element_set(frame) in ref_groups else "")
     trusted_groups = _groups([_branch(training[i], seeds)[0] for i in trusted])
     distance = np.full(len(frames), np.inf)
     witness = np.full(len(frames), "", dtype="U64")
@@ -182,16 +198,6 @@ def build_coverage(
         str(f.info.get("neptrain_input_structure_id") or structure_id(f))
         for f in training
     ]
-    for key, rows in groups.items():
-        if features is not None and key and key in trusted_groups:
-            ref = trusted[trusted_groups[key]]
-            dist, nearest = cKDTree(reference_points[ref]).query(
-                points[occurrence[rows]]
-            )
-            owners = ref[nearest]
-            distance[rows] = dist
-            witness[rows] = [witness_ids[i] for i in owners]
-            source[rows] = [source_names[i] for i in owners]
     for i, key in enumerate(ids):
         if key in exact:
             distance[i], witness[i], source[i] = (
@@ -199,10 +205,59 @@ def build_coverage(
                 witness_ids[exact[key]],
                 source_names[exact[key]],
             )
-    branch_names, branches = np.unique(branch, return_inverse=True)
+    branch_names = sorted(set(branch))
+    branch_codes = {key: i for i, key in enumerate(branch_names)}
+    branches = np.fromiter(
+        (branch_codes[b] for b in branch), dtype=int, count=len(branch)
+    )
+    trees = {}
+    if features is not None:
+        for key, code in branch_codes.items():
+            if key and key in trusted_groups:
+                ref = trusted[trusted_groups[key]]
+                trees[code] = (ref, cKDTree(reference_points[ref]))
+    owners = np.argsort(occurrence, kind="stable")
+    ordered = occurrence[owners]
+
+    def point_blocks():
+        for start in range(0, len(unique), 2048):
+            stop = min(start + 2048, len(unique))
+            if features is None:
+                yield np.empty((stop - start, 0), dtype=dtype)
+                continue
+            block = (
+                features[last[start:stop]]
+                if disk
+                else np.asarray(
+                    [features[key] for key in unique[start:stop]], dtype=dtype
+                )
+            )
+            for key, ix in _groups(
+                element_set(frames[i]) for i in first[start:stop]
+            ).items():
+                if key in scales:
+                    center, scale = scales[key]
+                    block[ix] = (block[ix] - center) / scale
+            # Score every occurrence while its physical input is already in this block.
+            rows = owners[ordered.searchsorted(start) : ordered.searchsorted(stop)]
+            codes = branches[rows]
+            for code in np.unique(codes):
+                if code not in trees:
+                    continue
+                ref, tree = trees[code]
+                matching = rows[(codes == code) & (distance[rows] != 0)]
+                for j in range(0, len(matching), 2048):
+                    ix = matching[j : j + 2048]
+                    dist, near = tree.query(block[occurrence[ix] - start])
+                    refs = ref[near]
+                    distance[ix] = dist
+                    witness[ix] = [witness_ids[i] for i in refs]
+                    source[ix] = [source_names[i] for i in refs]
+            yield block
+
     if len(offsets) not in (0, len(frames)):
         raise ValueError("candidate EXTXYZ offsets do not match coverage occurrences")
-    np.savez_compressed(
+    _save_coverage(
         path,
         offsets=np.asarray(offsets, dtype=int),
         model=model,
@@ -210,7 +265,10 @@ def build_coverage(
         backend=backend,
         threshold=threshold,
         ids=unique,
-        points=points,
+        **({"id_sorter": id_sorter} if disk else {}),
+        point_shape=(len(unique), width),
+        dtype=dtype,
+        blocks=point_blocks(),
         window=[str(f.info.get("md_window", "")) for f in frames],
         occurrence=occurrence,
         attempt=attempts,
@@ -223,9 +281,51 @@ def build_coverage(
         witness=witness,
         source=source,
         exact=[key in exact for key in ids],
-        step=[int(f.info.get("frame_step", f.info.get("md_step", 0))) for f in frames],
+        step=[
+            f.step
+            if isinstance(f, CandidateRecord)
+            else int(f.info.get("frame_step", f.info.get("md_step", 0)))
+            for f in frames
+        ],
     )
     return path
+
+
+def _save_coverage(path, *, point_shape, dtype, blocks, **metadata):
+    with (
+        staged_output(path, create_mode=0o666) as tmp,
+        ZipFile(tmp, "w", ZIP_DEFLATED, allowZip64=True) as archive,
+    ):
+        # Consuming blocks also fills the baseline distance/witness metadata.
+        with archive.open("points.npy", "w", force_zip64=True) as stream:
+            npformat.write_array_header_1_0(
+                stream,
+                {"descr": dtype.str, "fortran_order": False, "shape": point_shape},
+            )
+            for block in blocks:
+                stream.write(block.tobytes())
+        for name, values in metadata.items():
+            with archive.open(name + ".npy", "w", force_zip64=True) as stream:
+                npformat.write_array(stream, np.asarray(values), allow_pickle=False)
+
+
+def save_selected_anchors(path, selected, ids, frames, features, scales):
+    """Store the frozen coordinates needed to credit normal DFT results in one pass."""
+    wanted = set(selected)
+    last = {sid: i for i, sid in enumerate(ids) if sid in wanted}
+    rows = [last[sid] for sid in selected]
+    points = features[np.asarray(rows, dtype=np.intp)]
+    for j, i in enumerate(rows):
+        key = element_set(frames[i])
+        if key in scales:
+            center, scale = scales[key]
+            points[j] = (points[j] - center) / scale
+    with np.load(path, allow_pickle=False) as archive:
+        anchor_rows = archive["occurrence"][rows]
+    with ZipFile(path, "a", ZIP_DEFLATED) as archive:
+        for key, value in (("anchor_rows", anchor_rows), ("anchor_points", points)):
+            with archive.open(key + ".npy", "w", force_zip64=True) as stream:
+                npformat.write_array(stream, value, allow_pickle=False)
 
 
 class CoverageSummary:
@@ -339,41 +439,142 @@ class CoverageSummary:
 
 
 class TrajectoryCoverage(CoverageSummary):
-    _extra_arrays = ("points",)
-
     def __init__(self, path, *, model):
         super().__init__(path, model=model)
+        self.path = path
         self.credited_attempts = set()
-        self.groups = _groups(self.branch)
-        self.owners = _groups(self.occurrence)
-        self.by_id = {key: i for i, key in enumerate(self.ids)}
+
+    # Analysis clients may explicitly request these full archive views.
+    @cached_property
+    def points(self):
+        with np.load(self.path, allow_pickle=False) as archive:
+            return archive["points"]
+
+    @cached_property
+    def by_id(self):
+        return {key: i for i, key in enumerate(self.ids)}
+
+    @cached_property
+    def owners(self):
+        return _groups(self.occurrence)
+
+    @cached_property
+    def groups(self):
+        return _groups(self.branch)
+
+    @cached_property
+    def _id_sorter(self):
+        with np.load(self.path, allow_pickle=False) as archive:
+            return archive["id_sorter"] if "id_sorter" in archive else None
+
+    def _id_index(self, key):
+        rank = self.ids.searchsorted(key, sorter=self._id_sorter)
+        if rank < len(self.ids):
+            index = self._id_sorter[rank] if self._id_sorter is not None else rank
+            if self.ids[index] == key:
+                return index
+        return None
+
+    def contains_id(self, key):
+        return self._id_index(key) is not None
+
+    def _point_blocks(self):
+        with ZipFile(self.path) as archive, archive.open("points.npy") as stream:
+            version = npformat.read_magic(stream)
+            read_header = {
+                (1, 0): npformat.read_array_header_1_0,
+                (2, 0): npformat.read_array_header_2_0,
+            }[version]
+            shape, fortran, dtype = read_header(stream)
+            if (
+                fortran
+                or len(shape) != 2
+                or shape[0] != len(self.ids)
+                or dtype.kind != "f"
+            ):
+                raise ValueError("invalid coverage descriptor matrix")
+            for start in range(0, shape[0], 2048):
+                count = min(2048, shape[0] - start)
+                data = stream.read(count * shape[1] * dtype.itemsize)
+                yield start, np.frombuffer(data, dtype).reshape(count, shape[1])
 
     def credit(self, successes):
-        """Credit exact physical aliases everywhere, and only compatible neighbours."""
-        grouped = defaultdict(list)
+        """Apply global branch anchors to bounded blocks, preserving exact aliases."""
+        if not successes:
+            return
+        order = np.argsort(self.occurrence, kind="stable")
+        ordered = self.occurrence[order]
+        anchors = defaultdict(list)
+        exact = []
         for key, owner in successes.items():
-            for row in self.owners[self.by_id[key]]:
-                if self.attempt[row] == owner:
-                    self.credited_attempts.add(owner)
-                    grouped[self.branch[row]].append((self.by_id[key], owner))
-        for branch, anchors in grouped.items():
-            if not self.branch_names[branch] or not self.points.shape[1]:
-                continue
-            rows = self.groups[branch]
-            indices, owners = zip(*anchors)
-            distances, near = cKDTree(self.points[list(indices)]).query(
-                self.points[self.occurrence[rows]]
-            )
-            change = distances < self.distance[rows]
-            ix = rows[change]
-            self.distance[ix] = distances[change]
-            self.witness[ix] = self.ids[np.asarray(indices)[near[change]]]
-            self.source[ix] = np.asarray(owners)[near[change]]
-        for key, owner in successes.items():
-            ix = self.owners[self.by_id[key]]
-            self.distance[ix], self.witness[ix], self.source[ix], self.exact[ix] = (
-                0.0,
-                key,
-                owner,
-                True,
-            )
+            index = self._id_index(key)
+            if index is None:
+                raise KeyError(key)
+            rows = order[
+                ordered.searchsorted(index) : ordered.searchsorted(index, "right")
+            ]
+            exact.append((rows, key, owner))
+            for row in rows[self.attempt[rows] == owner]:
+                self.credited_attempts.add(owner)
+                branch = self.branch[row]
+                if self.branch_names[branch]:
+                    anchors[branch].append((index, owner))
+        if anchors:
+            needed = np.unique([i for pairs in anchors.values() for i, _ in pairs])
+            vectors = {}
+            with np.load(self.path, allow_pickle=False) as archive:
+                if "anchor_rows" in archive:
+                    vectors.update(
+                        zip(
+                            archive["anchor_rows"],
+                            archive["anchor_points"],
+                            strict=True,
+                        )
+                    )
+            missing = np.asarray([i for i in needed if i not in vectors], dtype=np.intp)
+            if len(missing):
+                for start, block in self._point_blocks():
+                    for i in missing[
+                        missing.searchsorted(start) : missing.searchsorted(
+                            start + len(block)
+                        )
+                    ]:
+                        vectors[i] = block[i - start].copy()
+            trees = {}
+            for branch, pairs in anchors.items():
+                indices, owners = zip(*pairs)
+                if vectors[indices[0]].size:
+                    trees[branch] = (
+                        cKDTree([vectors[i] for i in indices]),
+                        self.ids[list(indices)],
+                        np.asarray(owners),
+                    )
+            if trees:
+                for start, block in self._point_blocks():
+                    rows = order[
+                        ordered.searchsorted(start) : ordered.searchsorted(
+                            start + len(block)
+                        )
+                    ]
+                    branches = self.branch[rows]
+                    for branch in np.unique(branches):
+                        if branch not in trees:
+                            continue
+                        tree, ids, owners = trees[branch]
+                        matching = rows[branches == branch]
+                        # One physical input can have arbitrarily many occurrences.
+                        for j in range(0, len(matching), 2048):
+                            ix = matching[j : j + 2048]
+                            d, near = tree.query(block[self.occurrence[ix] - start])
+                            change = d < self.distance[ix]
+                            ix = ix[change]
+                            self.distance[ix] = d[change]
+                            self.witness[ix] = ids[near[change]]
+                            self.source[ix] = owners[near[change]]
+        for rows, key, owner in exact:
+            (
+                self.distance[rows],
+                self.witness[rows],
+                self.source[rows],
+                self.exact[rows],
+            ) = 0.0, key, owner, True

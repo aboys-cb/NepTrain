@@ -26,6 +26,7 @@ from .fps import (
     adaptive_novelty_threshold,
     hierarchical_farthest_point_sampling,
 )
+from .row_store import DiskRows
 from .reporting import build_selection_pca_report
 from .structures import read_structures
 from .xyz import write_extxyz
@@ -118,6 +119,8 @@ def compute_structure_descriptors(
 
 def _filtered_rows(descriptors: np.ndarray, indices: list[int]) -> np.ndarray:
     # All callers collect unique indices in original order.
+    if isinstance(descriptors, DiskRows):
+        return descriptors.subset(indices)
     rows = np.asarray(descriptors)
     if len(indices) == len(rows) and (not indices or indices[-1] == len(rows) - 1):
         return rows
@@ -204,6 +207,7 @@ def select_structures(
     compatible_dft_backend: str | None = None,
     compatible_dft_protocols: Sequence[str] = (),
     _candidate_ids: Sequence[str] | None = None,
+    _read_selected=None,
 ) -> SelectionResult:
     """Select diverse, novel candidate structures via element-set hierarchical FPS."""
     if compatible_dft_backend and compatible_dft_protocols:
@@ -317,8 +321,12 @@ def select_structures(
         extra_evidence=extra_ev if effective_extra else (),
     )
 
-    selected_frames = tuple(filtered_candidates[i] for i in fps_res.selected_indices)
     orig_indices = tuple(kept_indices[i] for i in fps_res.selected_indices)
+    selected_frames = (
+        tuple(_read_selected(orig_indices))
+        if _read_selected is not None
+        else tuple(filtered_candidates[i] for i in fps_res.selected_indices)
+    )
     selected_ids = tuple(cand_ids[i] for i in fps_res.selected_indices)
 
     out_file: Path | None = None
