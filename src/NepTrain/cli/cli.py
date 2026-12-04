@@ -305,6 +305,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # ---- hidden internal workers ----
     p_wc = sub.add_parser("workflow-controller", help=argparse.SUPPRESS)
     p_wc.add_argument("workflow_dir")
+    p_wc.add_argument("--start-event", choices=("resumed", "restarted", "recovered"))
 
     p_sw = sub.add_parser("stage-worker", help=argparse.SUPPRESS)
     p_sw.add_argument("bundle_dir")
@@ -621,7 +622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "workflow-controller":
             ws = WorkflowWorkspace.locate(args.workflow_dir)
-            run_controller_foreground(ws)
+            run_controller_foreground(ws, args.start_event)
             return 0
 
         if args.command == "stage-worker":

@@ -78,7 +78,7 @@ def is_controller_running(workspace: WorkflowWorkspace) -> bool:
     return read_controller_pid(workspace) is not None
 
 
-def run_controller_foreground(workspace: WorkflowWorkspace) -> WorkflowState:
+def run_controller_foreground(workspace: WorkflowWorkspace, start_event: str | None = None) -> WorkflowState:
     """Acquire daemon lock first, write PID, handle SIGTERM cleanly, and run controller."""
     stop_event = threading.Event()
 
@@ -92,7 +92,14 @@ def run_controller_foreground(workspace: WorkflowWorkspace) -> WorkflowState:
             atomic_write_text(workspace.controller_pid, f"{os.getpid()}\n")
             try:
                 controller = WorkflowController(workspace)
-                return controller.run_until_stop(should_stop=stop_event.is_set)
+                def requested_by_cli() -> bool:
+                    try:
+                        return workspace.stop_request.read_text().strip() == str(os.getpid())
+                    except FileNotFoundError:
+                        return False
+
+                return controller.run_until_stop(should_stop=stop_event.is_set, stop_requested=requested_by_cli,
+                                                 start_event=start_event)
             finally:
                 workspace.controller_pid.unlink(missing_ok=True)
     finally:
@@ -100,7 +107,7 @@ def run_controller_foreground(workspace: WorkflowWorkspace) -> WorkflowState:
         signal.signal(signal.SIGINT, prev_int)
 
 
-def spawn_controller_background(workspace: WorkflowWorkspace) -> int:
+def spawn_controller_background(workspace: WorkflowWorkspace, start_event: str | None = None) -> int:
     """Spawn a detached background controller process and verify it started."""
     if is_controller_running(workspace):
         pid = read_controller_pid(workspace)
@@ -113,6 +120,8 @@ def spawn_controller_background(workspace: WorkflowWorkspace) -> int:
         "workflow-controller",
         str(workspace.root),
     ]
+    if start_event is not None:
+        cmd.extend(["--start-event", start_event])
     with workspace.controller_log.open("ab") as log_f:
         proc = subprocess.Popen(
             cmd,

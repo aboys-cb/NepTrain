@@ -4,8 +4,7 @@ Fixes:
 - Redacts full webhook URL, URL path (/open-apis/bot/v2/hook/<TOKEN>), and token
   so urllib3 connection/timeout errors never leak secrets to logs or status.
 - Reuses a single urllib3.PoolManager closed cleanly on shutdown.
-- Uses a daemon background worker with a short 2s flush deadline so offline/air-gapped
-  HPC nodes never hang 30-60s during ``workflow stop``.
+- Persists unsent cards before delivery and bounds the shutdown flush.
 - Writes notifications.json only when state actually changes.
 - Uses local system timezone with explicit UTC offset instead of hardcoded Asia/Shanghai.
 """
@@ -17,18 +16,20 @@ from datetime import datetime
 import hashlib
 import hmac
 import json
+import logging
 from pathlib import Path
 import queue
 import threading
 import time
 from typing import Any, Mapping
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import urllib3
 
 from NepTrain.config.schema import FeishuConfig
-from NepTrain.runtime.persistence import atomic_write_json
-from .state import GenerationRecord, StageName
+from NepTrain.runtime.persistence import atomic_write_json, file_lock
+from .state import GenerationRecord, StageName, WorkflowState
 
 
 def _sign(timestamp: str, secret: str) -> str:
@@ -130,29 +131,63 @@ class WorkflowNotifier:
     def __init__(self, config: FeishuConfig | None, state_file: Path) -> None:
         self.config = config
         self.state_file = state_file
-        self._queue: queue.Queue[tuple[str, list[str], str] | None] = queue.Queue()
-        self._pool: urllib3.PoolManager | None = urllib3.PoolManager() if config else None
+        self._pending = state_file.with_suffix(".pending")
+        self._queue: queue.Queue[Path | None] = queue.Queue()
+        self._pool: urllib3.PoolManager | None = None
         self._thread: threading.Thread | None = None
-        self._history: list[dict[str, Any]] = []
-        if state_file.is_file():
-            try:
-                loaded = json.loads(state_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and isinstance(loaded.get("events"), list):
-                    self._history = list(loaded["events"])[-50:]
-            except (OSError, json.JSONDecodeError):
-                pass
-        if config is not None:
-            self._thread = threading.Thread(
-                target=self._run,
-                name="neptrain-notifier",
-                daemon=True,
-            )
-            self._thread.start()
 
     def notify(self, title: str, lines: list[str], *, color: str = "blue") -> None:
         if self.config is None:
             return
-        self._queue.put((title, lines, color))
+        try:
+            self._pending.mkdir(exist_ok=True, parents=True)
+            event = self._pending / f"{time.time_ns()}-{uuid4().hex}.json"
+            atomic_write_json(event, {
+                "title": redact_webhook_text(title, self.config),
+                "lines": [redact_webhook_text(line, self.config) for line in lines],
+                "color": color,
+            })
+            if self._thread is None:
+                for pending in sorted(self._pending.glob("*.json")):
+                    self._queue.put(pending)
+                self._pool = urllib3.PoolManager()
+                self._thread = threading.Thread(target=self._run, name="neptrain-notifier", daemon=True)
+                self._thread.start()
+            else:
+                self._queue.put(event)
+        except OSError as error:
+            logging.getLogger(__name__).warning("Cannot queue Feishu notification: %s", error)
+
+    def lifecycle(self, state: WorkflowState, event: str, detail: str = "", *, color: str = "blue") -> None:
+        lines = [f"Generation: g{state.current_generation:03d} · Stage: {state.current_stage or 'between stages'}"]
+        if detail:
+            lines.append(detail)
+        if state.active_run is not None:
+            retained = sum(task.handle is not None and not task.collected for task in state.active_run.tasks)
+            if retained:
+                lines.append(f"Tracked job handles: {retained}; check workflow status --jobs.")
+        lines.append(f"Workflow: {self.state_file.parent.parent}")
+        self.notify(f"NepTrain · {state.workflow_id} {event}", lines, color=color)
+
+    def monitoring(self, state: WorkflowState, error: str) -> None:
+        if self.config is None:
+            return
+        marker = self.state_file.with_suffix(".monitor.json")
+        try:
+            if not marker.exists():
+                if error:
+                    atomic_write_json(marker, {"since": time.time(), "alerted": False})
+                return
+            outage = json.loads(marker.read_text(encoding="utf-8"))
+            if not error:
+                if outage["alerted"]:
+                    self.lifecycle(state, "monitoring restored", color="green")
+                marker.unlink()
+            elif not outage["alerted"] and time.time() - outage["since"] >= 300:
+                self.lifecycle(state, "monitoring unavailable", error, color="orange")
+                atomic_write_json(marker, {**outage, "alerted": True})
+        except (OSError, ValueError, KeyError) as exc:
+            logging.getLogger(__name__).warning("Cannot record monitoring status: %s", exc)
 
     def notify_generation(
         self, workflow_id: str, budget: int, record: GenerationRecord
@@ -170,6 +205,9 @@ class WorkflowNotifier:
             f"Accuracy streak: {data['streak']}/{data['required_streak']}",
             f"Production coverage ready: {'yes' if data['production_ready'] else 'no'}",
         ]
+        train = record.stages[StageName.TRAIN.value].metrics
+        if train.get("candidate_activated") is False:
+            lines.append("Candidate model rolled back; sampling used the previous active model.")
         rmse = data["metrics"]
         metric_lines = [
             f"{symbol} {rmse[key]:.5g} {unit}"
@@ -199,32 +237,43 @@ class WorkflowNotifier:
 
     def _run(self) -> None:
         assert self.config is not None
-        while True:
-            item = self._queue.get()
-            if item is None:
-                return
-            title, lines, color = item
-            ok, detail = send_feishu_card(
-                self.config, title=title, lines=lines, color=color, pool=self._pool
-            )
-            self._history.append(
-                {
-                    "time": _local_timestamp(),
-                    "title": title,
-                    "ok": ok,
-                    "detail": detail,
-                }
-            )
-            self._history = self._history[-50:]
-            try:
-                atomic_write_json(self.state_file, {"events": self._history})
-            except OSError:
-                pass
+        try:
+            while (path := self._queue.get()) is not None:
+                try:
+                    with file_lock(self.state_file.with_suffix(".delivery.lock")):
+                        if path.is_file():
+                            self._deliver(path)
+                except (OSError, ValueError, KeyError) as error:
+                    logging.getLogger(__name__).warning("Cannot process Feishu notification: %s", error)
+        finally:
+            if self._pool is not None:
+                self._pool.clear()
 
-    def close(self, *, timeout: float = 2.0) -> None:
-        if self._thread is not None and self._thread.is_alive():
+    def _deliver(self, path: Path) -> None:
+        card = json.loads(path.read_text(encoding="utf-8"))
+        history = []
+        if self.state_file.is_file():
+            try:
+                events = json.loads(self.state_file.read_text(encoding="utf-8")).get("events")
+                if isinstance(events, list):
+                    history = [item for item in events if isinstance(item, dict)]
+            except (ValueError, AttributeError):
+                pass
+        if any(item.get("id") == path.stem and item.get("ok") for item in history):
+            path.unlink()
+            return
+        for attempt in range(3):
+            ok, detail = send_feishu_card(self.config, **card, pool=self._pool)
+            if ok:
+                break
+            if attempt < 2:
+                time.sleep(1)
+        history.append({"id": path.stem, "time": _local_timestamp(), "title": card["title"], "ok": ok, "detail": detail})
+        atomic_write_json(self.state_file, {"events": history[-50:]})
+        if ok:
+            path.unlink()
+
+    def close(self, *, timeout: float = 15.0) -> None:
+        if self._thread is not None:
             self._queue.put(None)
             self._thread.join(timeout=timeout)
-        if self._pool is not None:
-            self._pool.clear()
-            self._pool = None

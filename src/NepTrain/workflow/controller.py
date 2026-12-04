@@ -146,6 +146,7 @@ class WorkflowController:
         self._executors: dict[str, TaskExecutor] = {}
         # Strictly in-session counter (never persisted across stop/resume).
         self._unknown_streaks: dict[str, int] = {}
+        self._transport_error = ""
         self._instance_id: str | None = None
 
     def reload_config(self) -> ProjectConfig:
@@ -958,6 +959,7 @@ class WorkflowController:
                         else:
                             reconciled_id = executor.find_job_by_name(tag)
                     except ExecutionError as error:
+                        self._transport_error = f"{target.name}: {error}"
                         logger.warning(
                             "Cannot reconcile submitting task %s yet: %s", item.item_id, error
                         )
@@ -976,6 +978,7 @@ class WorkflowController:
                             memory_tier=item.memory_tier,
                         )
                     except ExecutionError as error:
+                        self._transport_error = f"{target.name}: {error}"
                         logger.warning(
                             "Cannot reconcile submitting process task %s yet: %s",
                             item.item_id,
@@ -1129,13 +1132,11 @@ class WorkflowController:
                         item.status = "failed_runtime"
                         item.failure_kind = "permanent_submission_error"
                         item.detail = str(error)
-                state.run_state = WorkflowRunState.PAUSED.value
-                state.pause_reason = PauseReason.SUBMISSION_REJECTED.value
-                state.reason = f"Permanent submission rejection on {target_name}: {error}"
-                self.store.save_state(state)
-                logger.error("Permanent submission rejection on %s: %s", target_name, error)
+                self._pause(state, PauseReason.SUBMISSION_REJECTED.value,
+                            f"Permanent submission rejection on {target_name}: {error}")
                 return None
             except ExecutionError as error:
+                self._transport_error = f"{target.name}: {error}"
                 # Keep `submitting` status so next tick reconciles job_name via squeue/sacct
                 # before ever re-submitting (prevents duplicate Slurm jobs on SSH drop!).
                 logger.warning("Transient launch error on %s (will reconcile): %s", target_name, error)
@@ -1158,6 +1159,7 @@ class WorkflowController:
             try:
                 statuses = executor.inspect_many(handles)
             except ExecutionError as error:
+                self._transport_error = f"{target.name}: {error}"
                 # Transient SSH/Slurm outage: NEVER fail jobs, NEVER increment unknown streak!
                 logger.warning("Transient inspect error on %s (keeping jobs alive): %s", target_name, error)
                 continue
@@ -1232,6 +1234,7 @@ class WorkflowController:
                             )
                             item.detail = str(item_err)
                 except ExecutionError as error:
+                    self._transport_error = f"{target.name}: {error}"
                     logger.warning("Transient collect error on %s (will retry): %s", target_name, error)
 
             self.store.save_state(state)
@@ -1258,6 +1261,14 @@ class WorkflowController:
     # ------------------------------------------------------------------
     # Main state-machine tick
     # ------------------------------------------------------------------
+
+    def _pause(self, state: WorkflowState, reason: str, detail: str) -> WorkflowState:
+        state.run_state = WorkflowRunState.PAUSED.value
+        state.pause_reason = reason
+        state.reason = detail
+        self.store.save_state(state)
+        self.notifier.lifecycle(state, f"paused ({reason})", detail, color="orange")
+        return state
 
     def step(self) -> WorkflowState:
         """Advance the workflow by ONE stage (or one distributed poll/launch tick)."""
@@ -1302,19 +1313,11 @@ class WorkflowController:
         kind = self._next_generation_kind(ledger, gen)
 
         if kind == "acquisition" and gen > budget and state.active_run is None:
-            state.run_state = WorkflowRunState.PAUSED.value
-            state.pause_reason = PauseReason.BUDGET_EXHAUSTED.value
-            state.reason = (
+            return self._pause(
+                state, PauseReason.BUDGET_EXHAUSTED.value,
                 f"Reached sampling generation budget ({budget}). "
-                f"Run `neptrain workflow extend {self.workspace.root} {budget + 1}` and resume to continue."
+                f"Run `neptrain workflow extend {self.workspace.root} {budget + 1}` and resume to continue.",
             )
-            self.store.save_state(state)
-            self.notifier.notify(
-                f"NepTrain · {self.config.workflow.id} paused (budget reached)",
-                [state.reason],
-                color="orange",
-            )
-            return state
 
         cfg_sha = canonical_sha256(self.config.to_dict())
         rec = ledger.ensure_generation(gen, kind=kind, config_sha256=cfg_sha)
@@ -1348,17 +1351,11 @@ class WorkflowController:
                     state.reason = f"Workflow converged and passed finalization at g{gen:03d}."
                     state.pause_reason = None
                     self.store.save_state(state)
-                    self.notifier.notify(
-                        f"NepTrain · {self.config.workflow.id} converged",
-                        [state.reason],
-                        color="green",
-                    )
+                    self.notifier.lifecycle(state, "converged", f"{state.reason} Final model: latest/nep.txt",
+                                            color="green")
                     return state
-                state.run_state = WorkflowRunState.PAUSED.value
-                state.pause_reason = PauseReason.ACTIVATION_REGRESSION.value
-                state.reason = f"Finalization at g{gen:03d} did not pass certification."
-                self.store.save_state(state)
-                return state
+                return self._pause(state, PauseReason.ACTIVATION_REGRESSION.value,
+                                   f"Finalization at g{gen:03d} did not pass certification.")
 
             state.current_generation = gen + 1
             state.current_stage = None
@@ -1437,16 +1434,7 @@ class WorkflowController:
             self.store.save_state(state)
 
         if outcome.pause_reason:
-            state.run_state = WorkflowRunState.PAUSED.value
-            state.pause_reason = outcome.pause_reason
-            state.reason = outcome.pause_detail
-            self.store.save_state(state)
-            self.notifier.notify(
-                f"NepTrain · {self.config.workflow.id} paused ({outcome.pause_reason})",
-                [f"Generation: g{gen:03d}/{budget}", outcome.pause_detail],
-                color="orange",
-            )
-            return state
+            return self._pause(state, outcome.pause_reason, outcome.pause_detail)
 
         if rec.next_stage() is None:
             if rec.kind == "finalization":
@@ -1459,23 +1447,34 @@ class WorkflowController:
     def run_until_stop(
         self,
         *,
+        start_event: str | None = None,
+        stop_requested: Callable[[], bool] | None = None,
         should_stop: Callable[[], bool] | None = None,
         poll_interval: float | None = None,
     ) -> WorkflowState:
         """Run until completed, paused, failed, or stopped (polling smoothly between ticks)."""
         state = self.store.load_state()
+        if start_event is None:
+            start_event = {"prepared": "started", "running": "recovered", "stopped": "resumed"}.get(state.run_state)
         if state.run_state in {WorkflowRunState.PREPARED.value, WorkflowRunState.STOPPED.value}:
             state.run_state = WorkflowRunState.RUNNING.value
             self.store.save_state(state)
         try:
+            if start_event:
+                self.notifier.lifecycle(state, start_event, color="green")
             while True:
                 if should_stop and should_stop():
                     state = self.store.load_state()
                     state.run_state = WorkflowRunState.STOPPED.value
                     state.reason = "stopped by signal"
                     self.store.save_state(state)
+                    if not (stop_requested and stop_requested()):
+                        self.notifier.lifecycle(state, "interrupted", "Controller stopped by signal; submitted jobs retained.", color="orange")
                     return state
+                self._transport_error = ""
                 state = self.step()
+                if state.run_state == WorkflowRunState.RUNNING.value:
+                    self.notifier.monitoring(state, self._transport_error)
                 if state.run_state in {
                     WorkflowRunState.COMPLETED.value,
                     WorkflowRunState.PAUSED.value,
@@ -1499,11 +1498,7 @@ class WorkflowController:
             state.run_state = WorkflowRunState.FAILED.value
             state.reason = f"{type(error).__name__}: {error}"
             self.store.save_state(state)
-            self.notifier.notify(
-                f"NepTrain · {self.config.workflow.id} failed",
-                [state.reason],
-                color="red",
-            )
+            self.notifier.lifecycle(state, "failed", state.reason, color="red")
             raise
         finally:
             self.notifier.close()

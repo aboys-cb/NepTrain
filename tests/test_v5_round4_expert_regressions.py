@@ -1257,7 +1257,7 @@ def test_r4_15_manual_async_receipt_loss_blocks_double_submit_and_reconciles(
 # ---------------------------------------------------------------------------
 
 
-def test_r4_16_permanent_slurm_rejection_pauses_without_retry_loop(tmp_path: Path):
+def test_r4_16_permanent_slurm_rejection_pauses_without_retry_loop(tmp_path: Path, monkeypatch):
     proj_yaml = _build_project(
         tmp_path / "seed_perm",
         target_overrides={"executor": "slurm", "partition": "gpu", "directives": ["--account=bad_acct"]},
@@ -1278,6 +1278,9 @@ def test_r4_16_permanent_slurm_rejection_pauses_without_retry_loop(tmp_path: Pat
             raise PermanentExecutionError("sbatch: error: Invalid account or account/partition combination")
 
     ctrl = WorkflowController(ws, executor_factory=lambda _t: _PermSlurmExec())
+    alerts = []
+    monkeypatch.setattr(ctrl.notifier, "lifecycle",
+                        lambda state, event, detail, **kw: alerts.append((event, detail)))
     s1 = ctrl.step()
     assert s1.run_state == WorkflowRunState.PAUSED.value
     assert s1.pause_reason == PauseReason.SUBMISSION_REJECTED.value
@@ -1289,6 +1292,7 @@ def test_r4_16_permanent_slurm_rejection_pauses_without_retry_loop(tmp_path: Pat
     ctrl.step()
     ctrl.step()
     assert launches == 1
+    assert alerts == [(f"paused ({s1.pause_reason})", s1.reason)]
 
 
 # ---------------------------------------------------------------------------

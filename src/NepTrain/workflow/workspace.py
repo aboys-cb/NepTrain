@@ -181,6 +181,10 @@ class WorkflowWorkspace:
         return self.internal_dir / "controller.pid"
 
     @property
+    def stop_request(self) -> Path:
+        return self.internal_dir / "stop-request.pid"
+
+    @property
     def notification_state(self) -> Path:
         return self.internal_dir / "notifications.json"
 

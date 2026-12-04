@@ -14,10 +14,11 @@ from NepTrain.config.loader import (
     update_yaml_field_preserving_comments,
 )
 from NepTrain.runtime.content_addressing import canonical_sha256
-from NepTrain.runtime.persistence import atomic_write_json, file_lock
+from NepTrain.runtime.persistence import atomic_write_json, atomic_write_text, file_lock
 from .controller import WorkflowController
 from .daemon import (
     is_controller_running,
+    read_controller_pid,
     run_controller_foreground,
     spawn_controller_background,
     stop_controller_process,
@@ -244,6 +245,7 @@ def resume_workflow(
     *,
     foreground: bool = False,
     allow_protocol_change: bool = False,
+    _start_event: str | None = None,
     runtime: WorkflowRuntime | None = None,
 ) -> LifecycleResult:
     """Adopt any project.yaml edits and resume a paused/stopped/failed workflow."""
@@ -272,6 +274,7 @@ def resume_workflow(
                     task.status = "pending"
                     task.failure_kind = None
                     task.detail = "retrying after user resumed from submission rejection"
+        start_event = _start_event or ("recovered" if state.run_state == "running" else "resumed")
         state.run_state = WorkflowRunState.RUNNING.value
         state.pause_reason = None
         state.reason = ""
@@ -279,9 +282,9 @@ def resume_workflow(
 
     if foreground or runtime is not None:
         if runtime is not None:
-            final_state = WorkflowController(ws, runtime=runtime).run_until_stop()
+            final_state = WorkflowController(ws, runtime=runtime).run_until_stop(start_event=start_event)
         else:
-            final_state = run_controller_foreground(ws)
+            final_state = run_controller_foreground(ws, start_event)
         return LifecycleResult(
             workflow_id=final_state.workflow_id,
             action="resume",
@@ -293,7 +296,7 @@ def resume_workflow(
             detail=final_state.reason,
         )
 
-    pid = spawn_controller_background(ws)
+    pid = spawn_controller_background(ws, start_event)
     state = ws.state_store.load_state()
     return LifecycleResult(
         workflow_id=state.workflow_id,
@@ -332,7 +335,7 @@ def accept_workflow_candidate(
             stage=state.current_stage,
             detail=state.reason,
         )
-    return resume_workflow(ws.root, foreground=foreground, runtime=runtime)
+    return resume_workflow(ws.root, foreground=foreground, runtime=runtime, _start_event="resumed")
 
 
 def mute_workflow_scenario(
@@ -506,6 +509,7 @@ def restart_workflow(
         foreground=foreground,
         allow_protocol_change=allow_protocol_change,
         runtime=runtime,
+        _start_event="restarted",
     )
     return LifecycleResult(
         workflow_id=result.workflow_id,
@@ -575,25 +579,35 @@ def stop_workflow(
     """Stop the running controller cleanly under control_lock and optionally cancel active jobs."""
     ws = WorkflowWorkspace.locate(workflow_dir)
     with file_lock(ws.control_lock):
-        stopped = stop_controller_process(ws, grace_seconds=grace_seconds)
-        cancelled = 0
-        if cancel_jobs:
-            ctrl = WorkflowController(ws, executor_factory=executor_factory)
-            cancelled = ctrl.cancel_active_jobs()
-        state = ws.state_store.load_state()
-        if state.run_state == WorkflowRunState.RUNNING.value:
-            state.run_state = WorkflowRunState.STOPPED.value
-            state.reason = (
-                f"stopped by user ({cancelled} active job(s) cancelled)"
-                if cancel_jobs and cancelled
-                else "stopped by user"
-            )
-            ws.state_store.save_state(state)
-    parts = ["Controller stopped." if stopped else "Controller was not running."]
-    if cancel_jobs:
-        parts.append(f"Cancelled {cancelled} unfinished job(s) (completed tasks preserved).")
-    else:
-        parts.append("Kept submitted jobs running (--keep-jobs).")
+        before = ws.state_store.load_state()
+        pid = read_controller_pid(ws)
+        if pid is not None:
+            atomic_write_text(ws.stop_request, str(pid))
+        try:
+            stopped = stop_controller_process(ws, grace_seconds=grace_seconds)
+        finally:
+            ws.stop_request.unlink(missing_ok=True)
+        ctrl = WorkflowController(ws, executor_factory=executor_factory)
+        try:
+            cancelled = ctrl.cancel_active_jobs() if cancel_jobs else 0
+            state = ws.state_store.load_state()
+            if state.run_state == WorkflowRunState.RUNNING.value or (stopped and state.reason == "stopped by signal"):
+                state.run_state = WorkflowRunState.STOPPED.value
+                state.reason = "stopped by user"
+                ws.state_store.save_state(state)
+            parts = ["Controller stopped." if stopped else "Controller was not running."]
+            if cancel_jobs:
+                parts.append(f"Confirmed cancellations: {cancelled}. Check workflow status --jobs for remaining handles.")
+            else:
+                parts.append("Kept submitted jobs running (--keep-jobs).")
+            if stopped or before.run_state == WorkflowRunState.RUNNING.value or cancelled:
+                ctrl.notifier.lifecycle(state, "stopped" if cancel_jobs else "paused (jobs retained)",
+                                        " ".join(parts), color="orange")
+        except Exception as error:
+            ctrl.notifier.lifecycle(ws.state_store.load_state(), "stop incomplete", str(error), color="red")
+            raise
+        finally:
+            ctrl.notifier.close()
     return LifecycleResult(
         workflow_id=state.workflow_id,
         action="stop",

@@ -1389,3 +1389,116 @@ def test_regression_resources_pin_hubbard_int_L_and_excluded_compositions_formul
     )
     exp_out = run_explore_stage(ctx_feni)
     assert exp_out.metrics["candidate_count"] == 0
+
+
+@pytest.fixture
+def notified_workspace(tmp_path, monkeypatch):
+    seed = _build_minimal_project(tmp_path / "seed", max_gens=1)
+    with seed.open("a") as f:
+        f.write("\nnotifications:\n  feishu:\n    webhook: https://open.feishu.cn/open-apis/bot/v2/hook/test-only\n")
+    ws = WorkflowWorkspace(tmp_path / "wf")
+    prepare_workflow(seed, output_dir=ws.root)
+    monkeypatch.setattr("NepTrain.workflow.notifications.send_feishu_card", lambda *a, **kw: (True, "ok"))
+    return ws
+
+
+@pytest.mark.parametrize(("command", "event"), [
+    ("stop", "stopped"), ("keep", "paused (jobs retained)"), ("signal", "interrupted"),
+])
+def test_feishu_controller_stop_and_resume(notified_workspace, command, event):
+    import signal
+    import subprocess
+    import sys
+    import time
+    from NepTrain.workflow.lifecycle import stop_workflow
+
+    ws = notified_workspace
+    # Exercise the real daemon lock, signal handler and separate CLI notifier, entirely offline.
+    child = """
+import sys, time
+from pathlib import Path
+import NepTrain.workflow.notifications as notifications
+from NepTrain.workflow.controller import WorkflowController
+from NepTrain.workflow.daemon import run_controller_foreground
+from NepTrain.workflow.workspace import WorkflowWorkspace
+notifications.send_feishu_card = lambda *a, **kw: (True, 'ok')
+def idle(self):
+    time.sleep(.02)
+    return self.store.load_state()
+WorkflowController.step = idle
+run_controller_foreground(WorkflowWorkspace(Path(sys.argv[1])))
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    proc = subprocess.Popen([sys.executable, "-c", child, str(ws.root)], env=env)
+    try:
+        deadline = time.monotonic() + 15
+        while not ws.notification_state.exists():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(.05)
+        if command == "signal":
+            proc.send_signal(signal.SIGTERM)
+        else:
+            stop_workflow(ws.root, cancel_jobs=command == "stop")
+        assert proc.wait(timeout=15) == 0
+        stop_workflow(ws.root, cancel_jobs=False)  # a repeated stop is a no-op
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    def events():
+        return [entry["title"].split(" ", 3)[-1] for entry in json.loads(ws.notification_state.read_text())["events"]]
+    assert events() == ["started", event]
+    resume_workflow(ws.root, runtime=ToyRuntime())
+    assert events()[2] == "resumed"
+    assert events().count("resumed") == 1
+    assert any(e.startswith("paused") for e in events()[3:])
+
+
+def test_feishu_monitor_outage_recovery_and_retry(notified_workspace, monkeypatch):
+    ws = notified_workspace
+    state = ws.state_store.load_state()
+    config = FeishuConfig(webhook="https://open.feishu.cn/open-apis/bot/v2/hook/test-only")
+    sender = WorkflowNotifier(config, ws.notification_state)
+    clock = [1000.0]
+    monkeypatch.setattr("NepTrain.workflow.notifications.time.time", lambda: clock[0])
+    sender.monitoring(state, "SSH offline")
+    clock[0] += 299
+    sender.monitoring(state, "SSH offline")
+    assert not ws.notification_state.exists()
+    clock[0] += 1
+    sender.monitoring(state, "SSH offline")
+    sender.monitoring(state, "SSH offline")
+    sender.close()
+    sender = WorkflowNotifier(config, ws.notification_state)
+    sender.monitoring(state, "")
+    sender.monitoring(state, "")
+    sender.close()
+    records = json.loads(ws.notification_state.read_text())["events"]
+    assert [e["title"].split(" ", 3)[-1] for e in records] == ["monitoring unavailable", "monitoring restored"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr("NepTrain.workflow.notifications.send_feishu_card", lambda *a, **kw: (False, "timeout"))
+        patch.setattr("NepTrain.workflow.notifications.time.sleep", lambda _: None)
+        offline = WorkflowNotifier(config, ws.notification_state)
+        offline.lifecycle(state, "interrupted", "external signal")
+        offline.close()
+        assert not json.loads(ws.notification_state.read_text())["events"][-1]["ok"]
+    online = WorkflowNotifier(config, ws.notification_state)
+    online.lifecycle(state, "recovered")
+    online.close()
+    records = json.loads(ws.notification_state.read_text())["events"]
+    assert records[-2]["ok"] and records[-2]["title"].endswith("interrupted")
+    assert records[-1]["title"].endswith("recovered")
+    assert not list(ws.notification_state.with_suffix(".pending").glob("*.json"))
+
+
+def test_feishu_recover_and_restart_events(notified_workspace):
+    ws = notified_workspace
+    state = ws.state_store.load_state()
+    state.run_state = "running"  # previous controller disappeared without recording a stop
+    ws.state_store.save_state(state)
+    resume_workflow(ws.root, runtime=ToyRuntime())
+    restart_workflow(ws.root, generation=1, from_stage="train", runtime=ToyRuntime())
+    titles = [e["title"].split(" ", 3)[-1] for e in json.loads(ws.notification_state.read_text())["events"]]
+    assert titles[0] == "recovered" and titles.count("restarted") == 1
+    assert "resumed" not in titles
