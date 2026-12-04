@@ -1461,3 +1461,48 @@ def test_r3_21_finalization_failure_sets_accepted_false_and_preserves_latest_acc
     assert g2.complete is True
     assert g2.accepted is False
     assert final_ledger.latest_accepted_generation == 1
+
+
+def test_resume_label_repairs_only_unsubmitted_bundles(tmp_path):
+    import shutil
+    from NepTrain.runtime.bundle import verify_task_bundle
+
+    proj = _build_vasp_project(tmp_path / "seed", target_overrides={"executor": "slurm"})
+    prepare_workflow(proj, output_dir=tmp_path / "wf")
+    ws = WorkflowWorkspace(tmp_path / "wf")
+    controller = WorkflowController(ws)
+    selected = ws.stage_dir(1, StageName.SELECT) / "selected.xyz"
+    write_extxyz(selected, _labeled_al_frames(2))
+    ctx = StageContext(workspace=ws, config=controller.config, runtime=ToyRuntime(), generation=1,
+                       generation_kind="acquisition", config_revision=1, previous_artifacts={},
+                       previous_signals={}, current_artifacts={"selected": selected})
+    run = controller._prepare_stage_run(ctx, StageName.LABEL)
+    first, second = run.tasks
+    first.status = "submitting"
+    first.payload["submission_tag"] = "accepted"
+    state = ws.state_store.load_state()
+    state.active_run = run
+    ws.state_store.save_state(state)
+
+    class Scheduler:
+        def find_job_by_name(self, name, *, array_index=None):
+            assert name == "accepted"
+            return "100"
+
+        def launch(self, path, **kwargs):
+            assert path == Path(second.bundle_dir)
+            assert verify_task_bundle(path)["task_id"] == path.name
+            return TaskHandle(path.name, "slurm", second.target_name, str(path), job_id="101")
+
+        def inspect_many(self, handles):
+            return {handle.task_id: TaskStatus("running") for handle in handles}
+
+    for task in run.tasks:
+        shutil.rmtree(task.bundle_dir)
+    selected.unlink()
+    resumed = WorkflowController(ws, executor_factory=lambda _: Scheduler())
+    resumed._tick_active_run(ws.state_store.load_state(), ctx)
+    first, second = ws.state_store.load_state().active_run.tasks
+    assert [task.task_handle().job_id for task in (first, second)] == ["100", "101"]
+    assert not Path(first.bundle_dir).exists()
+    assert Path(second.bundle_dir).is_dir()

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
 from typing import Any, Mapping
 
 from .content_addressing import canonical_sha256, file_sha256
-from .persistence import atomic_copy_file, atomic_write_json
+from .persistence import _fsync_dir, atomic_copy_file, atomic_write_json, json_bytes, open_new_file
 from .protocol import PermanentExecutionError
 
 
@@ -31,13 +33,33 @@ class TaskBundle:
     descriptor: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class SharedBundleInput:
+    """Read-only snapshot reused by multiple task bundles during one preparation pass."""
+
+    path: Path
+    filename: str
+    sha256: str
+    size: int
+
+    @classmethod
+    def snapshot(cls, source: str | Path, destination: Path) -> SharedBundleInput:
+        src = Path(source).expanduser().resolve()
+        if not src.is_file():
+            raise PermanentExecutionError(f"shared task input does not exist: {src}")
+        with src.open("rb") as reader, open_new_file(destination, 0o444) as writer:
+            shutil.copyfileobj(reader, writer, 1 << 20)
+        return cls(destination, src.name, file_sha256(destination), destination.stat().st_size)
+
+
 def build_task_bundle(
     tasks_root: str | Path,
     *,
     kind: str,
     payload: Mapping[str, Any],
-    input_files: Mapping[str, str | Path],
+    input_files: Mapping[str, str | Path | SharedBundleInput],
     extra_id_seed: Mapping[str, Any] | None = None,
+    recoverable: bool = False,
 ) -> TaskBundle:
     """Create or reuse a verified content-addressed task bundle.
 
@@ -48,19 +70,23 @@ def build_task_bundle(
     root.mkdir(parents=True, exist_ok=True)
 
     staged_inputs: dict[str, dict[str, Any]] = {}
-    resolved_sources: dict[str, Path] = {}
+    resolved_sources: dict[str, Path | SharedBundleInput] = {}
     for logical_name, raw_source in sorted(input_files.items()):
-        src = Path(raw_source).expanduser().resolve()
-        if not src.is_file():
-            raise PermanentExecutionError(
-                f"task input {logical_name!r} does not exist: {src}"
-            )
-        rel_path = f"inputs/{logical_name}"
+        if isinstance(raw_source, SharedBundleInput):
+            src = raw_source
+            filename, digest, size = src.filename, src.sha256, src.size
+        else:
+            src = Path(raw_source).expanduser().resolve()
+            if not src.is_file():
+                raise PermanentExecutionError(
+                    f"task input {logical_name!r} does not exist: {src}"
+                )
+            filename, digest, size = src.name, file_sha256(src), src.stat().st_size
         staged_inputs[logical_name] = {
-            "path": rel_path,
-            "filename": src.name,
-            "sha256": file_sha256(src),
-            "size": src.stat().st_size,
+            "path": f"inputs/{logical_name}",
+            "filename": filename,
+            "sha256": digest,
+            "size": size,
         }
         resolved_sources[logical_name] = src
 
@@ -83,7 +109,7 @@ def build_task_bundle(
     if final_dir.is_dir():
         try:
             existing = verify_task_bundle(final_dir)
-            if existing["task_id"] == task_id:
+            if canonical_sha256(existing) == canonical_sha256(descriptor):
                 return TaskBundle(
                     task_id=task_id,
                     bundle_dir=final_dir,
@@ -95,16 +121,43 @@ def build_task_bundle(
         quarantine = root / f".damaged-{task_id}-{int(datetime.now().timestamp())}"
         shutil.move(str(final_dir), str(quarantine))
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f".building-{task_id}-", dir=root))
+    staging = Path(tempfile.mkdtemp(prefix=f".building-{task_id}-", dir=root))
+    tmp_dir = staging / "bundle" if recoverable else staging
     try:
-        (tmp_dir / "inputs").mkdir(parents=True, exist_ok=True)
+        if recoverable:
+            tmp_dir.mkdir(mode=0o755)
+        (tmp_dir / "inputs").mkdir(mode=0o755 if recoverable else 0o777, parents=True, exist_ok=True)
         (tmp_dir / "output").mkdir(parents=True, exist_ok=True)
         for logical_name, src in resolved_sources.items():
             rel = staged_inputs[logical_name]["path"]
             dst = tmp_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            atomic_copy_file(src, dst)
-        atomic_write_json(tmp_dir / "task.json", descriptor)
+            if isinstance(src, SharedBundleInput):
+                try:
+                    os.link(src.path, dst)
+                except OSError as error:
+                    if error.errno not in {
+                        errno.EXDEV, errno.EMLINK, errno.EPERM, errno.EACCES, errno.ENOTSUP,
+                    }:
+                        raise
+                else:
+                    if not recoverable:
+                        with dst.open("rb") as reader:
+                            os.fsync(reader.fileno())
+                        _fsync_dir(dst.parent)
+                    continue
+                src = src.path
+            if recoverable:
+                with src.open("rb") as reader, open_new_file(dst, 0o444) as writer:
+                    shutil.copyfileobj(reader, writer, 1 << 20)
+            else:
+                atomic_copy_file(src, dst)
+        if recoverable:
+            # This directory is unpublished. The stage checkpoint covers storage loss.
+            with open_new_file(tmp_dir / "task.json", 0o644) as writer:
+                writer.write(json_bytes(descriptor))
+        else:
+            atomic_write_json(tmp_dir / "task.json", descriptor)
         try:
             tmp_dir.replace(final_dir)
         except OSError:
@@ -114,10 +167,9 @@ def build_task_bundle(
                 shutil.rmtree(tmp_dir, ignore_errors=True)
             else:
                 raise
-    except BaseException:
-        if tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
     return TaskBundle(
         task_id=task_id,

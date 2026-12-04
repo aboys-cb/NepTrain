@@ -183,7 +183,7 @@ class RunInput:
             raise GpumdInputError(f"GPUMD model does not exist: {model_source}")
         model_target = directory / "nep.txt"
         if model_source != model_target:
-            shutil.copy2(model_source, model_target)
+            shutil.copyfile(model_source, model_target)
 
         for stale in directory.glob("dump*.xyz"):
             stale.unlink()

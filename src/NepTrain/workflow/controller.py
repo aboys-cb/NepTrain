@@ -18,6 +18,7 @@ Supports both:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from pathlib import Path
@@ -30,7 +31,8 @@ import uuid
 
 from NepTrain.config.loader import load_project_config, save_project_config
 from NepTrain.config.schema import ExecutionTarget, ProjectConfig
-from NepTrain.runtime.bundle import build_task_bundle, load_task_result
+from NepTrain.runtime.bundle import SharedBundleInput, build_task_bundle, load_task_result
+from NepTrain.runtime.bundle_recovery import checkpoint_bundles, restore_pending_bundles
 from NepTrain.runtime.content_addressing import canonical_sha256, file_sha256
 from NepTrain.runtime.executors import build_executor
 from NepTrain.runtime.persistence import atomic_copy_file, atomic_write_json
@@ -48,6 +50,7 @@ from NepTrain.scientific.structures import read_structures
 from NepTrain.scientific.xyz import write_extxyz
 from .notifications import WorkflowNotifier
 from .scenario import (
+    PlannedAttempt,
     all_active_scenarios_production_ready,
     load_route_structures,
     plan_generation_attempts,
@@ -326,6 +329,11 @@ class WorkflowController:
     # Distributed StageRun preparation & finalization
     # ------------------------------------------------------------------
 
+    def _checkpoint_stage_inputs(self, generation: int, stage: StageName, tasks: list[TaskItem]) -> StageRun:
+        path = self.workspace.stage_dir(generation, stage) / "task-inputs.zip"
+        digest = checkpoint_bundles(path, (Path(task.bundle_dir) for task in tasks))
+        return StageRun(generation, stage.value, tasks=tasks, input_checkpoint_sha256=digest)
+
     def _prepare_stage_run(self, ctx: StageContext, stage: StageName) -> StageRun | StageOutcome:
         """Build content-addressed task bundle(s) for a distributed stage."""
         gen = ctx.generation
@@ -448,17 +456,30 @@ class WorkflowController:
                 route.id: load_route_structures(route)
                 for route in ctx.config.sampling.routes
             }
-            active_model = ctx.current_artifacts["active_model"]
-            tmp_dir = Path(tempfile.mkdtemp(prefix="neptrain-explore-stage-"))
-            try:
-                for attempt in planned:
+            tasks_dir = self.workspace.tasks_dir
+            tasks_dir.mkdir(parents=True, exist_ok=True)
+            with (
+                tempfile.TemporaryDirectory(prefix="neptrain-explore-stage-") as structures_dir,
+                tempfile.TemporaryDirectory(prefix=".shared-explore-", dir=tasks_dir) as snapshots_dir,
+            ):
+                snapshots = Path(snapshots_dir)
+                active_model = SharedBundleInput.snapshot(
+                    ctx.current_artifacts["active_model"], snapshots / "model"
+                )
+                template_paths = dict.fromkeys(attempt.template_path for attempt in planned)
+                templates = {
+                    path: SharedBundleInput.snapshot(path, snapshots / f"template-{index}")
+                    for index, path in enumerate(template_paths)
+                }
+                def prepare_attempt(attempt: PlannedAttempt) -> TaskItem:
                     _, seed_atoms = route_structs[attempt.route_id][attempt.structure_index]
-                    struct_file = tmp_dir / f"{attempt.attempt_id}.xyz"
+                    struct_file = Path(structures_dir) / f"{attempt.attempt_id}.xyz"
                     write_extxyz(struct_file, [seed_atoms])
                     target = ctx.config.execution.target_for_stage("sampling", route_id=attempt.route_id)
                     bundle = build_task_bundle(
-                        self.workspace.tasks_dir,
+                        tasks_dir,
                         kind="stage_explore",
+                        recoverable=True,
                         payload={
                             "backend": ctx.config.md.backend,
                             "temperature": attempt.temperature,
@@ -478,22 +499,22 @@ class WorkflowController:
                         input_files={
                             "structure.xyz": struct_file,
                             "nep.txt": active_model,
-                            "template.in": Path(attempt.template_path),
+                            "template.in": templates[attempt.template_path],
                         },
                         extra_id_seed={"attempt_id": attempt.attempt_id},
                     )
-                    tasks.append(
-                        TaskItem(
-                            item_id=attempt.attempt_id,
-                            display_name=attempt.display_name,
-                            target_name=target.name,
-                            bundle_dir=str(bundle.bundle_dir),
-                            payload={"attempt": attempt.to_dict()},
-                        )
+                    return TaskItem(
+                        item_id=attempt.attempt_id,
+                        display_name=attempt.display_name,
+                        target_name=target.name,
+                        bundle_dir=str(bundle.bundle_dir),
+                        payload={"attempt": attempt.to_dict()},
                     )
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            return StageRun(generation=gen, stage=stage.value, tasks=tasks)
+
+                # Overlap independent filesystem commits while retaining plan order.
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    tasks = list(pool.map(prepare_attempt, planned))
+            return self._checkpoint_stage_inputs(gen, stage, tasks)
 
         if stage == StageName.SELECT:
             from .stages.select import _dft_protocol_context, build_route_seeds
@@ -569,24 +590,30 @@ class WorkflowController:
             lb = ctx.config.labeling
             target = ctx.config.execution.target_for_stage("labeling")
             batch_size = max(1, int(lb.structures_per_job))
-            tmp_dir = Path(tempfile.mkdtemp(prefix="neptrain-label-stage-"))
-            try:
+            tasks_dir = self.workspace.tasks_dir
+            tasks_dir.mkdir(parents=True, exist_ok=True)
+            with (
+                tempfile.TemporaryDirectory(prefix="neptrain-label-stage-") as scratch,
+                tempfile.TemporaryDirectory(prefix=".shared-label-", dir=tasks_dir) as snapshots,
+            ):
+                common_paths = {
+                    "input_file": lb.input_path,
+                    "manifest.json": lb.potcar_manifest_path or lb.resource_manifest_path,
+                    "teacher_model": lb.model_path,
+                }
+                common = {
+                    name: SharedBundleInput.snapshot(path, Path(snapshots) / name)
+                    for name, path in common_paths.items() if path and Path(path).is_file()
+                }
                 for b_idx, start in enumerate(range(0, len(selected_frames), batch_size), start=1):
                     chunk = selected_frames[start : start + batch_size]
-                    chunk_file = tmp_dir / f"batch_{b_idx:03d}.xyz"
+                    chunk_file = Path(scratch) / f"batch_{b_idx:03d}.xyz"
                     write_extxyz(chunk_file, chunk)
-                    inputs: dict[str, str | Path] = {"structures.xyz": chunk_file}
-                    if lb.input_path and Path(lb.input_path).is_file():
-                        inputs["input_file"] = lb.input_path
-                    manifest = lb.potcar_manifest_path or lb.resource_manifest_path
-                    if manifest and Path(manifest).is_file():
-                        inputs["manifest.json"] = manifest
-                    if lb.model_path and Path(lb.model_path).is_file():
-                        inputs["teacher_model"] = lb.model_path
                     res_dir = target.labeling_resource_path or lb.resource_path
                     bundle = build_task_bundle(
                         self.workspace.tasks_dir,
                         kind="stage_label",
+                        recoverable=True,
                         payload={
                             "backend": lb.backend,
                             "resource_dir": str(res_dir) if res_dir else None,
@@ -602,7 +629,7 @@ class WorkflowController:
                             "precision": lb.precision,
                             "n_cpu": max(1, int(target.cpus_per_task or 1)),
                         },
-                        input_files=inputs,
+                        input_files={"structures.xyz": chunk_file, **common},
                         extra_id_seed={"generation": gen, "batch": b_idx},
                     )
                     provenance = [
@@ -626,9 +653,7 @@ class WorkflowController:
                             },
                         )
                     )
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            return StageRun(generation=gen, stage=stage.value, tasks=tasks)
+            return self._checkpoint_stage_inputs(gen, stage, tasks)
 
         if stage == StageName.EVALUATE:
             labeled_path = ctx.current_artifacts["labeled"]
@@ -991,7 +1016,9 @@ class WorkflowController:
                 self.store.save_state(state)
         return all_resolved
 
-    def _tick_active_run(self, state: WorkflowState, ctx: StageContext) -> StageOutcome | None:
+    def _tick_active_run(
+        self, state: WorkflowState, ctx: StageContext, *, freshly_prepared: bool = False
+    ) -> StageOutcome | None:
         """Advance an in-flight distributed StageRun by one non-blocking poll/launch tick."""
         run = state.active_run
         assert run is not None
@@ -1005,6 +1032,13 @@ class WorkflowController:
         for item in run.tasks:
             if not item.collected and item.status in {"pending", "cancelled_by_user"}:
                 launchable_by_target.setdefault(item.target_name, []).append(item)
+
+        if run.input_checkpoint_sha256 and launchable_by_target and not freshly_prepared:
+            restore_pending_bundles(
+                self.workspace.stage_dir(run.generation, stage) / "task-inputs.zip",
+                run.input_checkpoint_sha256,
+                (Path(item.bundle_dir) for items in launchable_by_target.values() for item in items),
+            )
 
         inst_prefix = self._workflow_instance_id()[:8]
         remote_ns = self._remote_namespace()
@@ -1372,7 +1406,7 @@ class WorkflowController:
                 else:
                     state.active_run = prepared
                     self.store.save_state(state)
-                    outcome = self._tick_active_run(state, ctx)
+                    outcome = self._tick_active_run(state, ctx, freshly_prepared=True)
             else:
                 outcome = self._tick_active_run(state, ctx)
             if outcome is None:

@@ -13,7 +13,9 @@ from NepTrain.backends.training.runner import (
     _prepare_gpumd_inputs,
     _train_torchnep,
 )
+from NepTrain.backends.md.gpumd_io import RunInput
 from NepTrain.runtime.persistence import atomic_copy_file
+from ase import Atoms
 
 
 @pytest.fixture
@@ -91,3 +93,71 @@ def test_torchnep_publishes_best_model_without_xattrs(
 
     assert result.best_model == output / "nep.txt"
     assert result.best_model.read_bytes() == b"best model"
+
+
+def test_gpumd_md_stages_read_only_model(tmp_path, monkeypatch, deny_lustre_xattr_copy):
+    model = tmp_path / "shared-nep.txt"
+    model.write_bytes(b"model")
+    model.chmod(0o444)
+    output = tmp_path / "md"
+    monkeypatch.setattr(
+        "NepTrain.backends.md.gpumd_io.subprocess.run", lambda *a, **kw: SimpleNamespace(returncode=0)
+    )
+
+    assert RunInput(model).calculate(Atoms("Fe", cell=[3, 3, 3], pbc=True), output).returncode == 0
+    assert (output / "nep.txt").read_bytes() == b"model"
+
+
+@pytest.mark.parametrize("mask,group_read", [(0o077, 0), (0o027, 0o040)])
+def test_recoverable_bundle_inherits_permissions_and_restores_inputs(tmp_path, mask, group_read):
+    from zipfile import ZipFile
+    from NepTrain.runtime.bundle import SharedBundleInput, build_task_bundle, verify_task_bundle
+    from NepTrain.runtime.bundle_recovery import checkpoint_bundles, restore_pending_bundles
+    from NepTrain.runtime.protocol import PermanentExecutionError
+
+    src = tmp_path / "private-source"
+    src.write_bytes(b"model")
+    src.chmod(0o400)
+    tasks = tmp_path / "tasks"
+    archive = tmp_path / "task-inputs.zip"
+
+    def mode(path):
+        return stat.S_IMODE(path.stat().st_mode) & 0o777
+
+    previous = os.umask(mask)
+    try:
+        shared = SharedBundleInput.snapshot(src, tmp_path / "snapshot")
+        def pack(i):
+            return build_task_bundle(tasks, kind="stage_label", payload={"i": i},
+                                     input_files={"model": shared, "structure": src}, recoverable=True)
+        first, second = pack(1), pack(2)
+        directories = [first.bundle_dir, second.bundle_dir]
+        digest = checkpoint_bundles(archive, directories)
+        with ZipFile(archive) as checkpoint:
+            assert len(checkpoint.namelist()) == 3  # two descriptors, one distinct input
+        assert mode(src) == 0o400
+        assert mode(archive) == 0o600 | group_read
+        assert (directories[0] / "inputs/model").samefile(directories[1] / "inputs/model")
+        original = (directories[1] / "task.json").read_bytes()
+        shutil.rmtree(directories[0])
+        model = directories[1] / "inputs/model"
+        model.unlink()
+        model.symlink_to(src)
+        marker = directories[1] / "output/keep"
+        marker.touch()
+        (directories[1] / "task.json").write_bytes(b"{")
+        restore_pending_bundles(archive, digest, directories)
+        assert marker.is_file() and not model.is_symlink()
+        assert (directories[1] / "task.json").read_bytes() == original
+        for directory in directories:
+            assert verify_task_bundle(directory)["task_id"] == directory.name
+            assert mode(directory) == (0o755 & ~mask)
+            assert mode(directory / "inputs") == (0o755 & ~mask)
+            assert mode(directory / "inputs/model") == 0o400 | group_read
+            assert mode(directory / "inputs/structure") == 0o400 | group_read
+            assert mode(directory / "task.json") == 0o600 | group_read
+        archive.write_bytes(b"bad checkpoint")
+        with pytest.raises(PermanentExecutionError, match="checksum mismatch"):
+            restore_pending_bundles(archive, digest, directories)
+    finally:
+        os.umask(previous)

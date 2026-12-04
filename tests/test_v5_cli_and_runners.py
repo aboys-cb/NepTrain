@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from NepTrain.backends.runners._labeling import label_with_calculator, validated
 from NepTrain.cli.cli import _build_parser as build_parser, main as cli_main
 from NepTrain.config.schema import FeishuConfig
 from NepTrain.runtime.bundle import (
+    SharedBundleInput,
     build_task_bundle,
     load_task_result,
     verify_task_bundle,
@@ -114,6 +116,38 @@ def test_task_bundle_checksum_tamper_and_path_traversal_defense(tmp_path: Path):
     atomic_write_json(res_file, bad_res)
     with pytest.raises(PermanentExecutionError, match="escapes bundle root"):
         load_task_result(bundle.bundle_dir)
+
+
+@pytest.mark.parametrize("hardlink", [True, False])
+def test_shared_bundle_inputs_keep_identity_and_snapshot_bytes(tmp_path, monkeypatch, hardlink):
+    source = tmp_path / "active_nep.txt"
+    source.write_bytes(b"model")
+    plain = build_task_bundle(
+        tmp_path / "plain", kind="md", payload={}, input_files={"nep.txt": source}
+    )
+    shared = SharedBundleInput.snapshot(source, tmp_path / "shared")
+    source.write_bytes(b"different model")
+
+    if not hardlink:
+        def unsupported(src, dst):
+            raise OSError(errno.EXDEV, "different filesystems")
+
+        monkeypatch.setattr(os, "link", unsupported)
+
+    bundles = [
+        build_task_bundle(path, kind="md", payload={}, input_files={"nep.txt": shared})
+        for path in (tmp_path / "optimized-a", tmp_path / "optimized-b")
+    ]
+    model_paths = [bundle.bundle_dir / "inputs/nep.txt" for bundle in bundles]
+    shared.path.unlink()
+
+    assert model_paths[0].samefile(model_paths[1]) is hardlink
+    for bundle, model_path in zip(bundles, model_paths):
+        assert bundle.task_id == plain.task_id
+        assert bundle.descriptor_sha256 == plain.descriptor_sha256
+        assert verify_task_bundle(bundle.bundle_dir) == plain.descriptor
+        assert model_path.read_bytes() == b"model"
+        assert model_path.stat().st_mode & 0o222 == 0
 
 
 def test_persistence_staged_output_rollback_and_file_lock_pid(tmp_path: Path):

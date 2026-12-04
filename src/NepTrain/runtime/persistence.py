@@ -11,7 +11,8 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
+from uuid import uuid4
 
 from .content_addressing import file_sha256, same_file
 
@@ -57,12 +58,13 @@ def atomic_write_text(path: str | Path, text: str) -> Path:
     return atomic_write_bytes(path, text.encode("utf-8"))
 
 
+def json_bytes(value: Any) -> bytes:
+    return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def atomic_write_json(path: str | Path, value: Any) -> Path:
     """Serialize JSON deterministically and replace target atomically."""
-    payload = (
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    )
-    return atomic_write_text(path, payload)
+    return atomic_write_bytes(path, json_bytes(value))
 
 
 def atomic_copy_file(source: str | Path, destination: str | Path) -> Path:
@@ -115,18 +117,23 @@ def atomic_symlink(target: str | Path, link: str | Path) -> Path:
     return link_path
 
 
+def open_new_file(path: Path, mode: int) -> BinaryIO:
+    """Apply default ACL and umask at creation, including on a read-only input."""
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb")
+
+
 @contextmanager
-def staged_output(path: str | Path) -> Iterator[Path]:
+def staged_output(path: str | Path, *, create_mode: int | None = None) -> Iterator[Path]:
     """Yield a unique sibling temp file and atomically publish it on clean exit."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent),
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+    if create_mode is None:
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+    else:
+        tmp_path = target.parent / f".{target.name}.{uuid4().hex}.tmp"
+        open_new_file(tmp_path, create_mode).close()
     try:
         yield tmp_path
         if tmp_path.exists():
