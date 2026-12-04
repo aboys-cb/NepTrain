@@ -43,8 +43,6 @@ from NepTrain.runtime.protocol import (
     TaskExecutor,
     TaskHandle,
 )
-from NepTrain.scientific.candidate_pool import is_candidate_frame_usable
-from NepTrain.scientific.composition import reduced_composition
 from NepTrain.scientific.data import optional_dataset_issue
 from NepTrain.scientific.structures import read_structures
 from NepTrain.scientific.xyz import write_extxyz
@@ -54,12 +52,13 @@ from .scenario import (
     all_active_scenarios_production_ready,
     load_route_structures,
     plan_generation_attempts,
+    route_fingerprint,
     update_scenario_progress,
 )
 from .stages import StageContext, StageOutcome, WorkflowRuntime
 from .stages.dataset import run_dataset_stage
 from .stages.evaluate import load_predictions_npz, run_evaluate_stage
-from .stages.explore import run_explore_stage
+from .stages.explore import run_explore_stage, write_candidates
 from .stages.label import run_label_stage
 from .stages.runtime_adapters import ProductionRuntime
 from .stages.select import run_select_stage
@@ -522,14 +521,18 @@ class WorkflowController:
 
             sel = ctx.config.sampling.selection
             dft_backend, dft_protocols = _dft_protocol_context(ctx)
-            cand_frames = read_structures(ctx.current_artifacts["candidates"], allow_empty=True)
-            ref_frames = read_structures(ctx.current_artifacts["train_xyz"], allow_empty=True)
-            seeds_map = build_route_seeds(ctx, candidates=cand_frames, references=ref_frames)
+            seeds_map = build_route_seeds(ctx)
+            candidates = ctx.current_artifacts["candidates"]
+            # Older committed candidate pools were writable. Seal only our own published file.
+            if candidates == self.workspace.stage_dir(gen, StageName.EXPLORE) / "candidates.xyz" and not candidates.is_symlink():
+                mode = candidates.stat().st_mode
+                if mode & 0o222:
+                    candidates.chmod(mode & 0o555)
             tmp_sel = Path(tempfile.mkdtemp(prefix="neptrain-select-stage-"))
             try:
-                sel_inputs: dict[str, str | Path] = {
-                    "candidates.xyz": ctx.current_artifacts["candidates"],
-                    "train.xyz": ctx.current_artifacts["train_xyz"],
+                sel_inputs: dict[str, str | Path | SharedBundleInput] = {
+                    "candidates.xyz": SharedBundleInput.from_published(candidates),
+                    "train.xyz": SharedBundleInput.from_published(ctx.current_artifacts["train_xyz"]),
                     "nep.txt": ctx.current_artifacts["active_model"],
                 }
                 seed_keys: list[list[str]] = []
@@ -558,6 +561,7 @@ class WorkflowController:
                         "compatible_dft_backend": dft_backend,
                         "compatible_dft_protocols": list(dft_protocols),
                         "seed_keys": seed_keys,
+                        "seed_route_ids": {route_fingerprint(r): r.id for r in ctx.config.sampling.routes},
                     },
                     input_files=sel_inputs,
                     extra_id_seed={"generation": gen},
@@ -724,11 +728,7 @@ class WorkflowController:
                 muted_scenarios=ctx.muted_scenarios,
                 finalization=is_final,
             )
-            excluded_comp = {
-                reduced_composition(c) for c in ctx.config.sampling.excluded_compositions
-            }
             attempts_report: list[dict[str, Any]] = []
-            candidate_frames = []
             for item in run.tasks:
                 attempt = dict(item.payload["attempt"])
                 run_link = self.workspace.link_run(
@@ -752,26 +752,6 @@ class WorkflowController:
                         "trajectory_file": str(traj_file) if traj_file else None,
                     }
                 )
-                if traj_file and traj_file.is_file():
-                    for frame in read_structures(traj_file, allow_empty=True):
-                        if not is_candidate_frame_usable(frame):
-                            continue
-                        if excluded_comp and reduced_composition(frame.get_chemical_symbols()) in excluded_comp:
-                            continue
-                        for drop_key in ("nep_force", "nep_mforce", "force", "forces"):
-                            frame.arrays.pop(drop_key, None)
-                        frame.calc = None
-                        frame.info["route_id"] = attempt["route_id"]
-                        if attempt.get("route_fingerprint") and not frame.info.get("route_fingerprint"):
-                            frame.info["route_fingerprint"] = attempt["route_fingerprint"]
-                        if attempt.get("scenario_structure_id") and not frame.info.get("scenario_structure_id"):
-                            frame.info["scenario_structure_id"] = attempt["scenario_structure_id"]
-                        frame.info["scenario_id"] = attempt["scenario_id"]
-                        frame.info["attempt_id"] = attempt["attempt_id"]
-                        frame.info["scenario_attempt_id"] = attempt["attempt_id"]
-                        frame.info["temperature"] = float(attempt["temperature"])
-                        frame.info["pressure_gpa"] = float(attempt["pressure_gpa"])
-                        candidate_frames.append(frame)
 
             plan_file = stage_dir / "plan.json"
             attempts_file = atomic_write_json(
@@ -802,7 +782,8 @@ class WorkflowController:
                     metrics={"attempt_count": len(attempts_report), "final_passed": all_ok, "workflow_converged": all_ok},
                     disposition="finalize",
                 )
-            candidates_file = write_extxyz(stage_dir / "candidates.xyz", candidate_frames)
+            candidates_file = stage_dir / "candidates.xyz"
+            candidate_count = write_candidates(candidates_file, attempts_report, ctx.config.sampling.excluded_compositions)
             failure_checked, diagnosis_needed = update_scenario_progress(
                 progress,
                 [r for r in attempts_report if not r["completed"]],
@@ -829,7 +810,7 @@ class WorkflowController:
                     "attempt_count": len(attempts_report),
                     "completed_attempts": sum(1 for r in attempts_report if r["completed"]),
                     "all_md_completed": all(r["completed"] for r in attempts_report),
-                    "candidate_count": len(candidate_frames),
+                    "candidate_count": candidate_count,
                     "diagnosis_needed": diagnosis_needed,
                 },
                 pause_reason=PauseReason.MD_REPEATED_FAILURE.value if diagnosis_needed else None,

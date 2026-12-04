@@ -3,18 +3,38 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from ase import Atoms
 from ase.io.extxyz import XYZError
+from ase.io.formats import filetype
 
 from NepTrain import NepTrainError
 from NepTrain.runtime.content_addressing import is_regular_file, same_file
-from .xyz import read_atoms
+from .xyz import iread_extxyz, read_atoms
 
 
 class StructureReadError(ValueError, NepTrainError):
     """Raised when a structure file or directory cannot be read cleanly."""
+
+
+def iter_structure_file(path: Path, *, allow_empty: bool = False) -> Iterator[Atoms]:
+    """Iterate an EXTXYZ file without loading its whole text or all its Atoms at once."""
+    if not is_regular_file(path):
+        raise StructureReadError(f"structure input does not exist: {path}")
+    with path.open(encoding="utf-8", errors="ignore") as stream:
+        if not any(chunk.strip() for chunk in iter(lambda: stream.read(8192), "")):
+            if allow_empty:
+                return
+            raise StructureReadError(f"structure input is empty: {path}")
+    try:
+        fmt = filetype(str(path))
+        if fmt == "extxyz":
+            yield from iread_extxyz(path)
+        else:
+            yield from read_atoms(path, index=":", format=fmt)
+    except (OSError, ValueError, KeyError, IndexError, XYZError) as error:
+        raise StructureReadError(f"cannot read structure input {path}: {error}") from error
 
 
 def read_structures(
@@ -41,24 +61,10 @@ def read_structures(
             if path.is_dir():
                 continue
             raise StructureReadError(f"input and output refer to the same file: {path}")
-        if not is_regular_file(file_path):
-            raise StructureReadError(f"structure input does not exist: {file_path}")
-        if file_path.stat().st_size == 0 or not file_path.read_text(encoding="utf-8", errors="ignore").strip():
-            if allow_empty:
-                continue
-            raise StructureReadError(f"structure input is empty: {file_path}")
-        try:
-            loaded = read_atoms(file_path, index=":")
-        except (OSError, ValueError, KeyError, IndexError, XYZError) as error:
-            raise StructureReadError(
-                f"cannot read structure input {file_path}: {error}"
-            ) from error
-        if isinstance(loaded, Atoms):
-            loaded = [loaded]
-        frames.extend(loaded)
+        frames.extend(iter_structure_file(file_path, allow_empty=allow_empty))
     if not frames and not allow_empty:
         raise StructureReadError(f"no structures found in {path}")
     return frames
 
 
-__all__ = ["StructureReadError", "read_structures"]
+__all__ = ["StructureReadError", "iter_structure_file", "read_structures"]

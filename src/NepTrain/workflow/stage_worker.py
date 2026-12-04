@@ -26,6 +26,7 @@ from NepTrain.scientific.select import (
     select_structures,
 )
 from NepTrain.scientific.structures import read_structures
+from .stages.select import match_route_seeds
 
 
 def _run_stage_train(root: Path, payload: dict[str, Any], inputs: dict[str, Path]) -> tuple[dict[str, Path], dict[str, Any]]:
@@ -172,6 +173,8 @@ def _run_stage_select(root: Path, payload: dict[str, Any], inputs: dict[str, Pat
                     rfp = str(sframe.info.get("_neptrain_seed_route_fp") or "")
                     ssid = str(sframe.info.get("_neptrain_seed_struct_id") or structure_id(sframe))
                 seeds[(rfp, ssid)] = sframe
+        if "seed_route_ids" in payload:
+            match_route_seeds(seeds, payload["seed_route_ids"], candidates, references)
         build_coverage(
             coverage_path,
             candidates,

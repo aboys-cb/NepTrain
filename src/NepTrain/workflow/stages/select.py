@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -49,16 +50,27 @@ def build_route_seeds(
     from NepTrain.workflow.scenario import load_route_structures, route_fingerprint
 
     seeds: dict[tuple[str, str], Any] = {}
-    by_route_and_sid: dict[tuple[str, str], Any] = {}
-    by_sid: dict[str, Any] = {}
+    route_ids: dict[str, str] = {}
     for route in ctx.config.sampling.routes:
         rfp = route_fingerprint(route)
+        route_ids[rfp] = route.id
         for _name, seed_atoms in load_route_structures(route):
             ssid = structure_id(seed_atoms)
             seeds[(rfp, ssid)] = seed_atoms
-            by_route_and_sid[(route.id, ssid)] = seed_atoms
-            by_sid.setdefault(ssid, seed_atoms)
-    for frame in (*candidates, *references):
+    match_route_seeds(seeds, route_ids, candidates, references)
+    return seeds
+
+
+def match_route_seeds(
+    seeds: dict[tuple[str, str], Any], route_ids: dict[str, str],
+    candidates: Sequence[Any], references: Sequence[Any],
+) -> None:
+    """Resolve historical route fingerprints against the original route or structure."""
+    by_route_and_sid = {(route_ids[rfp], sid): a for (rfp, sid), a in seeds.items() if rfp in route_ids}
+    by_sid = {}
+    for (_, sid), atoms in seeds.items():
+        by_sid.setdefault(sid, atoms)
+    for frame in chain(candidates, references):
         info = getattr(frame, "info", {}) or {}
         rfp = str(info.get("route_fingerprint") or "")
         ssid = str(info.get("scenario_structure_id") or "")
@@ -68,7 +80,6 @@ def build_route_seeds(
         seed_atoms = by_route_and_sid.get((rid, ssid)) or by_sid.get(ssid)
         if seed_atoms is not None:
             seeds[(rfp, ssid)] = seed_atoms
-    return seeds
 
 
 def _compute_real_coverage_gaps(

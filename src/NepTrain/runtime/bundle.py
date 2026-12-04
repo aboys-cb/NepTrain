@@ -43,6 +43,15 @@ class SharedBundleInput:
     size: int
 
     @classmethod
+    def from_published(cls, path: Path) -> SharedBundleInput | Path:
+        """Share immutable published artifacts. Writable inputs keep normal copy semantics."""
+        src = path.resolve()
+        st = src.stat()
+        if st.st_mode & 0o222:
+            return src
+        return cls(src, src.name, file_sha256(src), st.st_size)
+
+    @classmethod
     def snapshot(cls, source: str | Path, destination: Path) -> SharedBundleInput:
         src = Path(source).expanduser().resolve()
         if not src.is_file():

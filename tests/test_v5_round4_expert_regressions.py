@@ -807,7 +807,7 @@ def test_r4_9_strain_route_seeds_enable_near_neighbor_dft_coverage(
         f.set_cell(f.cell * np.diag([1.05, 1.0, 1.0]), scale_atoms=True)
         f.positions[0, 0] += dx
         f.info["route_id"] = "fcc_tension"
-        f.info["route_fingerprint"] = rfp
+        f.info["route_fingerprint"] = "historical-" + rfp
         f.info["scenario_structure_id"] = ssid
         f.info["phase"] = "fcc"
         f.info["loading_branch"] = "uniaxial_x"
@@ -878,8 +878,16 @@ def test_r4_9_strain_route_seeds_enable_near_neighbor_dft_coverage(
     # Distributed select worker via controller._prepare_stage_run(SELECT)
     monkeypatch.setattr("NepTrain.workflow.stage_worker.compute_structure_descriptors", _fake_desc)
     ctrl = WorkflowController(ws)
+    train_xyz.chmod(0o444)
+    def unexpected_controller_read(*args, **kwargs):
+        pytest.fail("controller parsed a published selection input")
+    monkeypatch.setattr("NepTrain.workflow.controller.read_structures", unexpected_controller_read)
     run = ctrl._prepare_stage_run(sel_ctx, StageName.SELECT)
     assert isinstance(run, StageRun)
+    inputs = Path(run.tasks[0].bundle_dir) / "inputs"
+    assert (inputs / "candidates.xyz").samefile(cand_xyz)
+    assert (inputs / "train.xyz").samefile(train_xyz)
+    assert not (cand_xyz.stat().st_mode & 0o222)
     assert run_stage_worker(run.tasks[0].bundle_dir) == 0
     _wdata, warts = load_task_result(run.tasks[0].bundle_dir)
     cov_worker = TrajectoryCoverage(warts["coverage"], model=file_sha256(model_path))

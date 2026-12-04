@@ -161,3 +161,23 @@ def test_recoverable_bundle_inherits_permissions_and_restores_inputs(tmp_path, m
             restore_pending_bundles(archive, digest, directories)
     finally:
         os.umask(previous)
+
+
+def test_candidate_pool_streaming_failure_preserves_published_input(tmp_path):
+    from NepTrain.scientific.structures import StructureReadError, read_structures
+    from NepTrain.scientific.xyz import write_extxyz
+    from NepTrain.workflow.stages.explore import write_candidates
+
+    seed = Atoms("Fe", positions=[[0, 0, 0]])
+    trajectory = write_extxyz(tmp_path / "trajectory.xyz", [seed, seed])
+    attempt = dict(trajectory_file=trajectory, route_id="r", scenario_id="s", attempt_id="a",
+                   temperature=300, pressure_gpa=0)
+    published = tmp_path / "candidates.xyz"
+    assert write_candidates(published, [attempt], ()) == 2
+    assert [f.info["attempt_id"] for f in read_structures(published)] == ["a", "a"]
+    original = published.read_bytes()
+    invalid = tmp_path / "bad.xyz"
+    invalid.write_text("2\nLattice=broken\n")
+    with pytest.raises(StructureReadError):
+        write_candidates(published, [attempt, {**attempt, "trajectory_file": invalid}], ())
+    assert published.read_bytes() == original

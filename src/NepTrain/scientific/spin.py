@@ -40,7 +40,7 @@ from NepTrain.runtime.persistence import staged_output
 from .xyz import _encode_frame
 
 
-def _format_spin_frame(atoms: Atoms) -> str:
+def format_extxyz_frame(atoms: Atoms) -> str:
     """Serialize one frame via ASE extxyz and restore full %.17g precision for spin/mforce."""
     encoded = _encode_frame(atoms)
     fields = [
@@ -79,13 +79,14 @@ def _format_spin_frame(atoms: Atoms) -> str:
 def write_spin_extxyz(path: Path, frames: Iterable[Atoms], *, append: bool = False) -> None:
     """Write GPUMD-compatible extxyz with full precision atomically without truncating on error."""
     target = Path(path)
-    payload = "".join(_format_spin_frame(atoms) for atoms in frames)
     if append and target.exists():
+        payload = "".join(format_extxyz_frame(atoms) for atoms in frames)
         with target.open("a", encoding="utf-8") as output:
             output.write(payload)
         return
-    with staged_output(target) as tmp:
-        tmp.write_text(payload, encoding="utf-8")
+    with staged_output(target) as tmp, tmp.open("w", encoding="utf-8") as output:
+        for atoms in frames:
+            output.write(format_extxyz_frame(atoms))
 
 
 def _vector_array(atoms: Atoms, key: str) -> np.ndarray | None:

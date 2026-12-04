@@ -9,11 +9,11 @@ from typing import Any
 from ase import Atoms
 
 from NepTrain.backends.md.run import MdError
-from NepTrain.runtime.persistence import atomic_write_json
+from NepTrain.runtime.persistence import atomic_write_json, staged_output
 from NepTrain.scientific.candidate_pool import is_candidate_frame_usable
 from NepTrain.scientific.composition import reduced_composition
-from NepTrain.scientific.structures import read_structures
-from NepTrain.scientific.xyz import write_extxyz
+from NepTrain.scientific.structures import iter_structure_file
+from NepTrain.scientific.spin import format_extxyz_frame
 from NepTrain.workflow.scenario import (
     all_active_scenarios_production_ready,
     load_route_structures,
@@ -22,6 +22,39 @@ from NepTrain.workflow.scenario import (
 )
 from NepTrain.workflow.state import PauseReason, StageName
 from . import StageContext, StageOutcome
+
+
+def write_candidates(path: Path, attempts: list[dict[str, Any]], excluded_compositions: tuple[str, ...]) -> int:
+    """Publish filtered trajectories in attempt order, one frame at a time."""
+    excluded_comp = {
+        reduced_composition(c) for c in excluded_compositions
+    }
+    count = 0
+    with staged_output(path, create_mode=0o666) as tmp, tmp.open("w", encoding="utf-8") as out:
+        for attempt in attempts:
+            trajectory = attempt.get("trajectory_file")
+            if not trajectory or not Path(trajectory).is_file():
+                continue
+            for frame in iter_structure_file(Path(trajectory), allow_empty=True):
+                if not is_candidate_frame_usable(frame):
+                    continue
+                if excluded_comp and reduced_composition(frame.get_chemical_symbols()) in excluded_comp:
+                    continue
+                for key in ("nep_force", "nep_mforce", "force", "forces"):
+                    frame.arrays.pop(key, None)
+                frame.calc = None
+                for key in ("route_fingerprint", "scenario_structure_id"):
+                    if attempt.get(key) and not frame.info.get(key):
+                        frame.info[key] = attempt[key]
+                for key in ("route_id", "scenario_id", "attempt_id"):
+                    frame.info[key] = attempt[key]
+                frame.info["scenario_attempt_id"] = attempt["attempt_id"]
+                frame.info["temperature"] = float(attempt["temperature"])
+                frame.info["pressure_gpa"] = float(attempt["pressure_gpa"])
+                out.write(format_extxyz_frame(frame))
+                count += 1
+        tmp.chmod(tmp.stat().st_mode & 0o555)
+    return count
 
 
 def run_explore_stage(ctx: StageContext) -> StageOutcome:
@@ -89,13 +122,9 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
     }
 
     attempts_report: list[dict[str, Any]] = []
-    candidate_frames: list[Atoms] = []
     runs_root = stage_dir / "runs"
     runs_root.mkdir(parents=True, exist_ok=True)
 
-    excluded_comp = {
-        reduced_composition(c) for c in ctx.config.sampling.excluded_compositions
-    }
     for attempt in planned:
         _, seed_atoms = route_structs[attempt.route_id][attempt.structure_index]
         run_dir = runs_root / attempt.display_name
@@ -150,29 +179,6 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
             "trajectory_file": res.get("trajectory_file"),
         }
         attempts_report.append(row)
-        traj_path = res.get("trajectory_file")
-        if traj_path and Path(traj_path).is_file():
-            frames = read_structures(traj_path, allow_empty=True)
-            for frame in frames:
-                if not is_candidate_frame_usable(frame):
-                    continue
-                if excluded_comp and reduced_composition(frame.get_chemical_symbols()) in excluded_comp:
-                    continue
-                for drop_key in ("nep_force", "nep_mforce", "force", "forces"):
-                    frame.arrays.pop(drop_key, None)
-                frame.calc = None
-                frame.info["route_id"] = attempt.route_id
-                if attempt.route_fingerprint and not frame.info.get("route_fingerprint"):
-                    frame.info["route_fingerprint"] = attempt.route_fingerprint
-                if attempt.scenario_structure_id and not frame.info.get("scenario_structure_id"):
-                    frame.info["scenario_structure_id"] = attempt.scenario_structure_id
-                frame.info["scenario_id"] = attempt.scenario_id
-                frame.info["attempt_id"] = attempt.attempt_id
-                frame.info["scenario_attempt_id"] = attempt.attempt_id
-                frame.info["temperature"] = float(attempt.temperature)
-                frame.info["pressure_gpa"] = float(attempt.pressure_gpa)
-                candidate_frames.append(frame)
-
     attempts_file = atomic_write_json(
         stage_dir / "attempts.json",
         {"generation": ctx.generation, "attempts": attempts_report},
@@ -215,7 +221,8 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
             disposition="finalize",
         )
 
-    candidates_file = write_extxyz(stage_dir / "candidates.xyz", candidate_frames)
+    candidates_file = stage_dir / "candidates.xyz"
+    candidate_count = write_candidates(candidates_file, attempts_report, ctx.config.sampling.excluded_compositions)
     # Record failure counters for immediate repeated-MD-crash diagnosis,
     # WITHOUT prematurely advancing scenario progression or awarding production_ready
     # certification before selection, labeling, coverage, and evaluation complete!
@@ -254,7 +261,7 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
             "attempt_count": len(attempts_report),
             "completed_attempts": sum(1 for r in attempts_report if r["completed"]),
             "all_md_completed": all(r["completed"] for r in attempts_report),
-            "candidate_count": len(candidate_frames),
+            "candidate_count": candidate_count,
             "diagnosis_needed": diagnosis_needed,
         },
         pause_reason=pause_reason,
