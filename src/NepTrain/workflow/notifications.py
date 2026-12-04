@@ -32,6 +32,21 @@ from NepTrain.runtime.persistence import atomic_write_json, file_lock
 from .state import GenerationRecord, StageName, WorkflowState
 
 
+def _sampled_temperatures(attempts_file: str | None) -> str:
+    if not attempts_file:
+        return "unavailable"
+    try:
+        rows = json.loads(Path(attempts_file).read_text(encoding="utf-8"))["attempts"]
+        temperatures = sorted({
+            float(row["temperature"]) for row in rows
+            if row.get("completed") or row.get("trajectory_file")
+        })
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Cannot read MD sampling temperatures: %s", exc)
+        return "unavailable"
+    return ", ".join(f"{t:g}" for t in temperatures) + " K" if temperatures else "none recorded"
+
+
 def _sign(timestamp: str, secret: str) -> str:
     if not secret:
         return ""
@@ -194,11 +209,13 @@ class WorkflowNotifier:
     ) -> None:
         if self.config is None:
             return
-        explore = record.stages[StageName.EXPLORE.value].metrics
+        explore_stage = record.stages[StageName.EXPLORE.value]
+        explore = explore_stage.metrics
         select = record.stages[StageName.SELECT.value].metrics
         label = record.stages[StageName.LABEL.value].metrics
         data = record.stages[StageName.DATASET.value].metrics
         lines = [
+            f"MD sampling temperatures (target): {_sampled_temperatures(explore_stage.artifacts.get('attempts'))}",
             f"DFT: {select.get('selected_count', 'unknown')} selected, "
             f"{label.get('labeled_count', 'unknown')} labeled",
             f"Training set: {data['dataset_count']} frames (+{data['added_count']})",

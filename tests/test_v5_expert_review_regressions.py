@@ -75,7 +75,7 @@ from NepTrain.workflow.stages.explore import run_explore_stage
 from NepTrain.workflow.stages.label import run_label_stage
 from NepTrain.workflow.stages.runtime_adapters import ProductionRuntime, ToyRuntime
 from NepTrain.workflow.stages.select import run_select_stage
-from NepTrain.workflow.state import CommittedStage, StageName, StageRun, TaskItem
+from NepTrain.workflow.state import CommittedStage, GenerationRecord, StageName, StageRun, TaskItem
 from NepTrain.workflow.status import inspect_workflow_status
 from NepTrain.workflow.template import init_project
 from NepTrain.workflow.workspace import WorkflowWorkspace
@@ -644,6 +644,35 @@ def test_completed_acquisition_generation_sends_one_card(tmp_path: Path, monkeyp
     assert title.endswith("complete") and committed
     assert any("Training set:" in line for line in lines)
     assert any("Accuracy streak:" in line for line in lines)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_generation_card_reports_sampled_temperatures(tmp_path, monkeypatch, partial):
+    rows = [{"temperature": t, "completed": True} for t in (300, 50, 300)]
+    if partial:
+        rows += [
+            {"temperature": 150, "completed": False, "trajectory_file": "partial.xyz"},
+            {"temperature": 900, "completed": False, "trajectory_file": None},
+        ]
+    attempts = tmp_path / "attempts.json"
+    attempts.write_text(json.dumps({"attempts": rows}))
+    record = GenerationRecord(1, stages={
+        "explore": CommittedStage("explore", artifacts={"attempts": str(attempts)},
+                                  metrics={"all_md_completed": not partial}),
+        "select": CommittedStage("select"),
+        "label": CommittedStage("label"),
+        "train": CommittedStage("train"),
+        "dataset": CommittedStage("dataset", metrics=dict(dataset_count=3, added_count=1,
+                                  streak=0, required_streak=2, production_ready=False, metrics={})),
+    })
+    notifier = WorkflowNotifier(FeishuConfig(webhook="unused"), tmp_path / "notifications.json")
+    cards = []
+    monkeypatch.setattr(notifier, "notify", lambda title, lines, **kw: cards.append((title, lines)))
+    notifier.notify_generation("test", 2, record)
+    [(title, lines)] = cards
+    assert title.endswith("partial results" if partial else "complete")
+    expected = "50, 150, 300" if partial else "50, 300"
+    assert f"MD sampling temperatures (target): {expected} K" in lines
 
 
 def test_restart_first_stage_when_no_generation_has_been_committed(tmp_path: Path):
