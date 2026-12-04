@@ -17,7 +17,7 @@ from NepTrain.runtime.bundle import (
     write_task_result,
 )
 from NepTrain.runtime.content_addressing import file_sha256
-from NepTrain.scientific.coverage import TrajectoryCoverage, build_coverage
+from NepTrain.scientific.coverage import CoverageSummary, build_coverage
 from NepTrain.scientific.data import structure_id
 from NepTrain.scientific.descriptors import descriptor_elements
 from NepTrain.scientific.select import (
@@ -138,6 +138,7 @@ def _run_stage_select(root: Path, payload: dict[str, Any], inputs: dict[str, Pat
     dft_backend = payload.get("compatible_dft_backend")
     dft_protocols = tuple(payload.get("compatible_dft_protocols") or ())
     novelty = payload.get("novelty", "auto")
+    c_ids = [structure_id(f) for f in candidates]
     threshold = resolve_selection_threshold(
         candidates,
         cand_desc,
@@ -146,6 +147,7 @@ def _run_stage_select(root: Path, payload: dict[str, Any], inputs: dict[str, Pat
         novelty=novelty,
         compatible_dft_backend=dft_backend,
         compatible_dft_protocols=dft_protocols,
+        _candidate_ids=c_ids,
     )
 
     coverage_mask: list[bool] | None = None
@@ -158,7 +160,6 @@ def _run_stage_select(root: Path, payload: dict[str, Any], inputs: dict[str, Pat
         and (dft_backend is not None or (threshold > 0.0 and int(payload.get("max_extra_selected", 0)) > 0))
     ):
         coverage_path = out_dir / "coverage.npz"
-        c_ids = [structure_id(f) for f in candidates]
         features_by_id = {sid: cand_desc[i] for i, sid in enumerate(c_ids)}
         model_sig = file_sha256(model_file)
         seeds: dict[tuple[str, str], Any] = {}
@@ -190,7 +191,7 @@ def _run_stage_select(root: Path, payload: dict[str, Any], inputs: dict[str, Pat
             reference_protocols=dft_protocols,
             require_dft_protocol=(dft_backend is not None),
         )
-        cov = TrajectoryCoverage(coverage_path, model=model_sig)
+        cov = CoverageSummary(coverage_path, model=model_sig)
         summaries = {aid: cov.summary(rows) for aid, rows in cov.attempts.items()}
         uncovered = {aid for aid, info in summaries.items() if not info.get("covered", False)}
         coverage_mask = [str(f.info.get("attempt_id") or "") in uncovered for f in candidates]
@@ -214,6 +215,7 @@ def _run_stage_select(root: Path, payload: dict[str, Any], inputs: dict[str, Pat
         extra_missing=coverage_mask if int(payload.get("max_extra_selected", 0)) > 0 else None,
         compatible_dft_backend=dft_backend,
         compatible_dft_protocols=dft_protocols,
+        _candidate_ids=c_ids,
         seed=int(payload.get("seed", 0)),
         output_path=selected_path,
         report_path=report_path,

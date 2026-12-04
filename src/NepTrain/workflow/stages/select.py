@@ -10,7 +10,7 @@ import numpy as np
 
 from NepTrain.backends.registry import registry
 from NepTrain.runtime.content_addressing import file_sha256
-from NepTrain.scientific.coverage import TrajectoryCoverage, build_coverage
+from NepTrain.scientific.coverage import CoverageSummary, build_coverage
 from NepTrain.scientific.data import dft_protocol_ids, structure_id
 from NepTrain.scientific.descriptors import descriptor_elements
 from NepTrain.scientific.select import resolve_selection_threshold, select_structures
@@ -86,6 +86,7 @@ def _compute_real_coverage_gaps(
     ctx: StageContext,
     stage_dir: Path,
     candidates,
+    ids,
     references,
     cand_desc: np.ndarray,
     ref_desc: np.ndarray,
@@ -100,7 +101,6 @@ def _compute_real_coverage_gaps(
     if dft_backend is None and threshold <= 0.0:
         return None, {}, None
     cov_path = stage_dir / "coverage.npz"
-    ids = [structure_id(f) for f in candidates]
     features_by_id = {sid: cand_desc[i] for i, sid in enumerate(ids)}
     model_sig = file_sha256(ctx.current_artifacts["active_model"])
     seeds = build_route_seeds(ctx, candidates=candidates, references=references)
@@ -119,7 +119,7 @@ def _compute_real_coverage_gaps(
         reference_protocols=dft_protocols,
         require_dft_protocol=(dft_backend is not None),
     )
-    cov = TrajectoryCoverage(cov_path, model=model_sig)
+    cov = CoverageSummary(cov_path, model=model_sig)
     attempt_summaries = {
         aid: cov.summary(rows) for aid, rows in cov.attempts.items()
     }
@@ -165,6 +165,7 @@ def run_select_stage(ctx: StageContext) -> StageOutcome:
     )
 
     dft_backend, dft_protocols = _dft_protocol_context(ctx)
+    ids = [structure_id(f) for f in candidates]
     threshold = resolve_selection_threshold(
         candidates,
         cand_desc,
@@ -173,6 +174,7 @@ def run_select_stage(ctx: StageContext) -> StageOutcome:
         novelty=sel_cfg.novelty,
         compatible_dft_backend=dft_backend,
         compatible_dft_protocols=dft_protocols,
+        _candidate_ids=ids,
     )
 
     extra_missing: list[bool] | None = None
@@ -183,6 +185,7 @@ def run_select_stage(ctx: StageContext) -> StageOutcome:
             ctx,
             stage_dir,
             candidates,
+            ids,
             references,
             cand_desc,
             ref_desc,
@@ -212,6 +215,7 @@ def run_select_stage(ctx: StageContext) -> StageOutcome:
         extra_missing=extra_missing if sel_cfg.max_extra_selected > 0 else None,
         compatible_dft_backend=dft_backend,
         compatible_dft_protocols=dft_protocols,
+        _candidate_ids=ids,
     )
 
     artifacts: dict[str, Path] = {

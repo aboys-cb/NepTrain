@@ -11,10 +11,10 @@ from ase.build import bulk
 from ase.calculators.singlepoint import SinglePointCalculator
 
 from NepTrain.scientific.composition import reduced_composition
-from NepTrain.scientific.coverage import TrajectoryCoverage, build_coverage
+from NepTrain.scientific.coverage import CoverageSummary, TrajectoryCoverage, build_coverage
 from NepTrain.scientific.data import structure_id
-from NepTrain.scientific.fps import adaptive_novelty_threshold, element_set
-from NepTrain.scientific.select import select_structures
+from NepTrain.scientific.fps import adaptive_novelty_threshold, element_set, hierarchical_farthest_point_sampling
+from NepTrain.scientific.select import compute_structure_descriptors, select_structures
 from NepTrain.scientific.perturb import PerturbError, perturb
 from NepTrain.scientific.prediction import (
     NonfinitePrediction,
@@ -82,6 +82,54 @@ def test_fps_adaptive_threshold_element_groups_and_extra_missing():
     assert 2 in res_zero.selected_indices
 
 
+@pytest.mark.parametrize("reduction", ["global_mean", "elementwise_mean_std"])
+def test_descriptor_batches_keep_order_and_float32_storage(monkeypatch, reduction):
+    class Calculator:
+        feature_dim = 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get_structures_atomic_descriptors(self, batch):
+            return np.vstack([f.positions[:, :1] for f in batch])
+
+        def get_structures_descriptors(self, batch):
+            return np.array([[f.positions[:, 0].mean()] for f in batch])
+
+    monkeypatch.setattr("NepTrain.scientific.select.DescriptorCalculator", lambda *a, **kw: Calculator())
+    frames = [Atoms("Al2", positions=[[i, 0, 0], [i + 1, 0, 0]]) for i in range(5)]
+    options = dict(nep_model="model", elements=["Al"], reduction=reduction, batch_size=2)
+    rows = compute_structure_descriptors(frames, **options)
+    expected = np.arange(5)[:, None] + 0.5
+    if reduction == "elementwise_mean_std":
+        expected = np.column_stack((expected, np.full(5, 0.5)))
+    assert rows.dtype == np.float32
+    np.testing.assert_array_equal(rows, expected)
+    assert compute_structure_descriptors([], **options).shape == (0, expected.shape[1])
+
+
+def test_spin_structure_id_matches_persisted_eight_decimal_encoding():
+    frame = Atoms("FeCo", positions=[[-0.0, 3.123456785, -4.9e-9], [1.0, -5.1e-9, 0.2]],
+                  cell=[5, 6, 7], pbc=[True, True, False])
+    frame.new_array("spin", np.array([[1.0, -0.0, 3.555555555], [0.0, -2.0, 1e-15]]))
+    assert structure_id(frame) == "9a819f9ca1b5fd62aa1e651acff5390ae2e10f20317f2ea111a4574dd7c67bdb"
+
+
+def test_extra_fps_seats_resolve_repeated_evidence_and_equal_distances():
+    frames = [Atoms(symbol) for symbol in ["Fe"] * 4 + ["Cu"] * 4]
+    conditions = list("ABACABCB")
+    result = hierarchical_farthest_point_sampling(
+        frames, np.array([[-2], [2], [1], [-1]] * 2), list("hgfedcba"), conditions,
+        budget=2, extra_budget=4,
+        extra_evidence=list(zip(conditions, ["", "x", "y", "x", "z", "x", "", "q"])),
+    )
+    assert result.selected_ids == ("c", "g", "d", "a", "f", "h")
+    assert result.remaining_novelty_by_stratum == pytest.approx({"A": 0, "B": 0, "C": 2 / np.sqrt(10)})
+
+
 def test_coverage_credit_and_summary(tmp_path: Path):
     base = bulk("Al", "fcc", a=4.05).repeat((2, 2, 2))
     ref = _labeled_frame(base)
@@ -121,7 +169,10 @@ def test_coverage_credit_and_summary(tmp_path: Path):
         protocol="proto1",
         reference_protocols=("proto1",),
     )
+    baseline = CoverageSummary(cov_path, model="m1")
+    assert not hasattr(baseline, "points")
     cov = TrajectoryCoverage(cov_path, model="m1")
+    assert baseline.summary(baseline.attempts["att_1"]) == cov.summary(cov.attempts["att_1"])
     assert cov.summary(cov.attempts["att_1"])["covered"] is False
 
     # Crediting the newly labeled candidate marks the attempt covered!

@@ -1,6 +1,7 @@
 [build-system]
 requires = [
 "wheel",
+"pybind11>=2.12",
 "setuptools>=77.0.0",
 "setuptools-scm>=7"
 ]

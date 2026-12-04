@@ -64,14 +64,10 @@ def _canonical_extxyz_array(value: object) -> bytes:
             "structure identity requires finite atom properties"
         )
     header = np.asarray(array.shape, dtype="<i8").tobytes(order="C")
-    formatted: list[str] = []
-    for item in array.ravel(order="C"):
-        text = f"{float(item):.8f}"
-        if text == "-0.00000000":
-            text = "0.00000000"
-        formatted.append(text)
-    payload = "\n".join(formatted)
-    return header + payload.encode("ascii")
+    # Keep the historical newline-separated, eight-decimal byte representation.
+    values = tuple(array.ravel(order="C").tolist())
+    payload = (b"%.8f\n" * len(values)) % values
+    return header + payload[:-1].replace(b"-0.00000000", b"0.00000000")
 
 
 def structure_id(atoms: Atoms) -> str:

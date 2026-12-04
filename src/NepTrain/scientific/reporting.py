@@ -732,7 +732,7 @@ def build_selection_pca_report(
     """Visualize eligible candidates in a shared PCA basis, without changing FPS."""
     report_path = output_dir / f"{stem}-report.json"
     chart_path = output_dir / f"{stem}.png"
-    points = np.asarray(descriptors, dtype=np.float64)
+    points = np.asarray(descriptors)
     selected = np.asarray(selected_indices, dtype=int)
     report = {
         "version": 1,
@@ -762,7 +762,7 @@ def build_selection_pca_report(
         raise ValueError("selected indices are outside the candidate pool")
     # Bound the PCA fit cost and plot density; every selected structure is still projected and shown.
     fit_indices = np.linspace(0, len(points) - 1, min(len(points), 20_000), dtype=int)
-    fit = points[fit_indices]
+    fit = np.asarray(points[fit_indices], dtype=np.float64)
     center = fit.mean(axis=0)
     centered = fit - center
     _, singular, vectors = np.linalg.svd(centered, full_matrices=False)
@@ -772,7 +772,10 @@ def build_selection_pca_report(
     for vector in components:
         if vector[np.argmax(np.abs(vector))] < 0:
             vector *= -1
-    coordinates = (points - center) @ components.T
+    coordinates = np.empty((len(points), 2), dtype=np.float64)
+    for start in range(0, len(points), 4096):
+        batch = points[start : start + 4096]
+        coordinates[start : start + len(batch)] = (batch - center) @ components.T
     variance = singular**2
     total = float(variance.sum())
     ratios = np.zeros(2)

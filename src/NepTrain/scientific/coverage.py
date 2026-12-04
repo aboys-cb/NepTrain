@@ -133,12 +133,14 @@ def build_coverage(
             "exact-only coverage requires a valid DFT reference for every input"
         )
     points = (
-        np.asarray([features[key] for key in unique], dtype=np.float64)
+        np.asarray([features[key] for key in unique])
         if features is not None
         else np.empty((len(unique), 0))
     )
+    if points.dtype != np.float32:
+        points = np.asarray(points, dtype=np.float64)
     reference_points = (
-        np.empty_like(references, dtype=np.float64) if references is not None else None
+        np.empty_like(references, dtype=points.dtype) if references is not None else None
     )
     trusted = np.asarray(trusted, dtype=int)
     ref_groups = _groups([element_set(training[i]) for i in trusted])
@@ -226,7 +228,9 @@ def build_coverage(
     return path
 
 
-class TrajectoryCoverage:
+class CoverageSummary:
+    _extra_arrays = ()
+
     def __init__(self, path, *, model):
         with np.load(path, allow_pickle=False) as archive:
             if str(archive["model"]) != model:
@@ -234,7 +238,7 @@ class TrajectoryCoverage:
                     "coverage features belong to a different sampling model"
                 )
             for name in (
-                "points",
+                *self._extra_arrays,
                 "ids",
                 "occurrence",
                 "branch",
@@ -265,10 +269,6 @@ class TrajectoryCoverage:
             self.threshold = float(archive["threshold"])
             self.backend = str(archive["backend"])
             self.protocol = str(archive["protocol"])
-        self.credited_attempts = set()
-        self.groups = _groups(self.branch)
-        self.owners = _groups(self.occurrence)
-        self.by_id = {key: i for i, key in enumerate(self.ids)}
         self.attempts = {
             k: rows[np.argsort(self.step[rows], kind="stable")]
             for k, rows in _groups(self.attempt).items()
@@ -287,36 +287,6 @@ class TrajectoryCoverage:
                 self.weights[rows] = widths / widths.sum()
             else:
                 self.weights[rows] = 1 / len(rows)
-
-    def credit(self, successes):
-        """Credit exact physical aliases everywhere, and only compatible neighbours."""
-        grouped = defaultdict(list)
-        for key, owner in successes.items():
-            for row in self.owners[self.by_id[key]]:
-                if self.attempt[row] == owner:
-                    self.credited_attempts.add(owner)
-                    grouped[self.branch[row]].append((self.by_id[key], owner))
-        for branch, anchors in grouped.items():
-            if not self.branch_names[branch] or not self.points.shape[1]:
-                continue
-            rows = self.groups[branch]
-            indices, owners = zip(*anchors)
-            distances, near = cKDTree(self.points[list(indices)]).query(
-                self.points[self.occurrence[rows]]
-            )
-            change = distances < self.distance[rows]
-            ix = rows[change]
-            self.distance[ix] = distances[change]
-            self.witness[ix] = self.ids[np.asarray(indices)[near[change]]]
-            self.source[ix] = np.asarray(owners)[near[change]]
-        for key, owner in successes.items():
-            ix = self.owners[self.by_id[key]]
-            self.distance[ix], self.witness[ix], self.source[ix], self.exact[ix] = (
-                0.0,
-                key,
-                owner,
-                True,
-            )
 
     def summary(self, rows):
         d = self.distance[rows]
@@ -366,3 +336,44 @@ class TrajectoryCoverage:
             nearest_to_worst=str(self.witness[worst]) or None,
             supporting_labels=sorted(set(self.witness[rows][hit]) - {""}),
         )
+
+
+class TrajectoryCoverage(CoverageSummary):
+    _extra_arrays = ("points",)
+
+    def __init__(self, path, *, model):
+        super().__init__(path, model=model)
+        self.credited_attempts = set()
+        self.groups = _groups(self.branch)
+        self.owners = _groups(self.occurrence)
+        self.by_id = {key: i for i, key in enumerate(self.ids)}
+
+    def credit(self, successes):
+        """Credit exact physical aliases everywhere, and only compatible neighbours."""
+        grouped = defaultdict(list)
+        for key, owner in successes.items():
+            for row in self.owners[self.by_id[key]]:
+                if self.attempt[row] == owner:
+                    self.credited_attempts.add(owner)
+                    grouped[self.branch[row]].append((self.by_id[key], owner))
+        for branch, anchors in grouped.items():
+            if not self.branch_names[branch] or not self.points.shape[1]:
+                continue
+            rows = self.groups[branch]
+            indices, owners = zip(*anchors)
+            distances, near = cKDTree(self.points[list(indices)]).query(
+                self.points[self.occurrence[rows]]
+            )
+            change = distances < self.distance[rows]
+            ix = rows[change]
+            self.distance[ix] = distances[change]
+            self.witness[ix] = self.ids[np.asarray(indices)[near[change]]]
+            self.source[ix] = np.asarray(owners)[near[change]]
+        for key, owner in successes.items():
+            ix = self.owners[self.by_id[key]]
+            self.distance[ix], self.witness[ix], self.source[ix], self.exact[ix] = (
+                0.0,
+                key,
+                owner,
+                True,
+            )

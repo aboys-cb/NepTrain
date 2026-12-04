@@ -95,28 +95,33 @@ def compute_structure_descriptors(
         calc_ctx = DescriptorCalculator("soap", **kwargs)
 
     with calc_ctx as calc:
-        if not frames:
-            dim = calc.feature_dim
-            width = (
-                dim
-                if reduction == GLOBAL_MEAN
-                else max(1, len(elements or ())) * 2 * dim
-            )
-            return np.empty((0, width), dtype=np.float64)
-        chunks: list[np.ndarray] = []
         elem_order = tuple(elements or descriptor_elements(frames))
-        for start in range(0, len(frames), max(1, batch_size)):
+        width = calc.feature_dim
+        if reduction != GLOBAL_MEAN:
+            width *= 2 * max(1, len(elem_order))
+        result = np.empty((len(frames), width), dtype=np.float32)
+        batch_size = max(1, batch_size)
+        for start in range(0, len(frames), batch_size):
             batch = frames[start : start + batch_size]
             if reduction == GLOBAL_MEAN:
-                chunks.append(np.asarray(calc.get_structures_descriptors(batch), dtype=np.float64))
+                rows = calc.get_structures_descriptors(batch)
             else:
                 atomic = calc.get_structures_atomic_descriptors(batch)
-                chunks.append(
-                    reduce_atomic_descriptors(
-                        batch, atomic, reduction=ELEMENTWISE_MEAN_STD, elements=elem_order
-                    )
+                rows = reduce_atomic_descriptors(
+                    batch, atomic, reduction=ELEMENTWISE_MEAN_STD, elements=elem_order
                 )
-        return np.vstack(chunks)
+            if rows.shape != (len(batch), width):
+                raise ValueError("descriptor batch dimensions do not match the input structures")
+            result[start : start + len(batch)] = rows
+        return result
+
+
+def _filtered_rows(descriptors: np.ndarray, indices: list[int]) -> np.ndarray:
+    # All callers collect unique indices in original order.
+    rows = np.asarray(descriptors)
+    if len(indices) == len(rows) and (not indices or indices[-1] == len(rows) - 1):
+        return rows
+    return rows[indices]
 
 
 def resolve_selection_threshold(
@@ -128,6 +133,7 @@ def resolve_selection_threshold(
     novelty: float | str = "auto",
     compatible_dft_backend: str | None = None,
     compatible_dft_protocols: Sequence[str] = (),
+    _candidate_ids: Sequence[str] | None = None,
 ) -> float:
     """Resolve one canonical numeric novelty threshold using protocol-compatible references.
 
@@ -143,12 +149,7 @@ def resolve_selection_threshold(
             if compatible_dft_reference(f, compatible_dft_backend, compatible_dft_protocols)
         ]
         trusted_refs = [references[i] for i in trusted_idx]
-        raw_ref = np.asarray(reference_descriptors, dtype=np.float64)
-        trusted_desc = (
-            raw_ref[trusted_idx]
-            if trusted_idx
-            else np.empty((0, raw_ref.shape[1] if raw_ref.ndim == 2 else 0), dtype=np.float64)
-        )
+        trusted_desc = _filtered_rows(reference_descriptors, trusted_idx)
     else:
         trusted_refs = list(references)
         trusted_desc = np.asarray(reference_descriptors, dtype=np.float64)
@@ -157,8 +158,8 @@ def resolve_selection_threshold(
     kept_idx: list[int] = []
     filtered_cands: list[Atoms] = []
     seen: set[str] = set()
-    for i, f in enumerate(candidates):
-        sid = structure_id(f)
+    ids = map(structure_id, candidates) if _candidate_ids is None else _candidate_ids
+    for i, (f, sid) in enumerate(zip(candidates, ids, strict=True)):
         if sid in known_ids or sid in seen:
             continue
         seen.add(sid)
@@ -167,7 +168,7 @@ def resolve_selection_threshold(
 
     if len(trusted_refs) < 2 or not filtered_cands:
         return 0.0
-    cand_arr = np.asarray(candidate_descriptors, dtype=np.float64)[kept_idx]
+    cand_arr = _filtered_rows(candidate_descriptors, kept_idx)
     return float(
         adaptive_novelty_threshold(
             filtered_cands,
@@ -202,6 +203,7 @@ def select_structures(
     extra_missing: Sequence[bool] | None = None,
     compatible_dft_backend: str | None = None,
     compatible_dft_protocols: Sequence[str] = (),
+    _candidate_ids: Sequence[str] | None = None,
 ) -> SelectionResult:
     """Select diverse, novel candidate structures via element-set hierarchical FPS."""
     if compatible_dft_backend and compatible_dft_protocols:
@@ -218,8 +220,9 @@ def select_structures(
     kept_indices: list[int] = []
     filtered_candidates: list[Atoms] = []
     seen_ids: set[str] = set()
-    for idx, frame in enumerate(candidates):
-        sid = structure_id(frame)
+    ids = map(structure_id, candidates) if _candidate_ids is None else _candidate_ids
+    filtered_ids: list[str] = []
+    for idx, (frame, sid) in enumerate(zip(candidates, ids, strict=True)):
         if sid in known_ids or sid in seen_ids:
             continue
         if filter_unreasonable and not is_structure_reasonable(frame, min_distance_factor):
@@ -227,9 +230,11 @@ def select_structures(
         seen_ids.add(sid)
         kept_indices.append(idx)
         filtered_candidates.append(frame)
+        filtered_ids.append(sid)
 
-    cand_ids = tuple(structure_id(f) for f in filtered_candidates)
-    all_elements = descriptor_elements([*trusted_refs, *filtered_candidates])
+    cand_ids = tuple(filtered_ids)
+    if candidate_descriptors is None or reference_descriptors is None:
+        all_elements = descriptor_elements([*trusted_refs, *filtered_candidates])
 
     if candidate_descriptors is None:
         cand_desc = compute_structure_descriptors(
@@ -241,7 +246,7 @@ def select_structures(
             soap_kwargs=soap_kwargs,
         )
     else:
-        cand_desc = np.asarray(candidate_descriptors, dtype=np.float64)[kept_indices]
+        cand_desc = _filtered_rows(candidate_descriptors, kept_indices)
 
     if reference_descriptors is None:
         ref_desc = compute_structure_descriptors(
@@ -253,12 +258,7 @@ def select_structures(
             soap_kwargs=soap_kwargs,
         )
     else:
-        raw_ref_desc = np.asarray(reference_descriptors, dtype=np.float64)
-        ref_desc = (
-            raw_ref_desc[trusted_ref_indices]
-            if trusted_ref_indices
-            else np.empty((0, raw_ref_desc.shape[1] if raw_ref_desc.ndim == 2 else 0), dtype=np.float64)
-        )
+        ref_desc = _filtered_rows(reference_descriptors, trusted_ref_indices)
 
     if novelty == "auto":
         threshold = (

@@ -1,6 +1,8 @@
 recursive-include src *
-global-exclude __pycache__ *.py[cod]
+global-exclude __pycache__ *.py[cod] *.so *.pyd
 prune docs
 prune examples
 prune .idea
 prune .github
+
+include native/extxyz/fast_float.h native/extxyz/reader.cpp

@@ -11,7 +11,8 @@ from ase.io.formats import filetype
 
 from NepTrain import NepTrainError
 from NepTrain.runtime.content_addressing import is_regular_file, same_file
-from .xyz import iread_extxyz, read_atoms
+from ._fast_xyz import iter_frames
+from .xyz import _read_header, read_atoms
 
 
 class StructureReadError(ValueError, NepTrainError):
@@ -30,7 +31,7 @@ def iter_structure_file(path: Path, *, allow_empty: bool = False) -> Iterator[At
     try:
         fmt = filetype(str(path))
         if fmt == "extxyz":
-            yield from iread_extxyz(path)
+            yield from iter_frames(path, _read_header)
         else:
             yield from read_atoms(path, index=":", format=fmt)
     except (OSError, ValueError, KeyError, IndexError, XYZError) as error:

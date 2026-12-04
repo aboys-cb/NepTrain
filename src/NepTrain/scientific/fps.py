@@ -89,14 +89,10 @@ class _GroupState:
             return None
         # Novelty is primary. An uncovered stratum only breaks equal-distance
         # ties; coverage must not promote a near-reference frame over new data.
-        return min(
-            eligible,
-            key=lambda index: (
-                -float(self.distances[index]),
-                self.counts_by_stratum[self.strata[index]] > 0,
-                self.ids[index],
-            ),
-        )
+        distances = self.distances[eligible]
+        tied = eligible[distances == distances.max()]
+        # Both FPS entry points put each group's rows in ascending structure-ID order.
+        return next((int(i) for i in tied if not self.counts_by_stratum[self.strata[i]]), int(tied[0]))
 
     def select(self, index: int) -> None:
         first_without_reference = (
@@ -106,7 +102,7 @@ class _GroupState:
         self.selected_novelty.append(float(self.distances[index]))
         self.counts_by_stratum[self.strata[index]] += 1
         self.available[index] = False
-        new_distances = np.linalg.norm(self.points - self.points[index], axis=1)
+        new_distances = _nearest_distances(self.points, self.points[index : index + 1])
         self.distances = (
             new_distances
             if first_without_reference
@@ -117,18 +113,12 @@ class _GroupState:
         return float(self.distances[self.available].max(initial=0.0))
 
     def remaining_novelty_by_stratum(self) -> dict[str, float]:
-        return {
-            stratum: float(
-                self.distances[
-                    self.available
-                    & np.asarray(
-                        [value == stratum for value in self.strata],
-                        dtype=bool,
-                    )
-                ].max(initial=0.0)
-            )
-            for stratum in sorted(set(self.strata))
-        }
+        maxima = dict.fromkeys(self.strata, 0.0)
+        for i in np.flatnonzero(self.available):
+            stratum = self.strata[i]
+            if self.distances[i] > maxima[stratum]:
+                maxima[stratum] = float(self.distances[i])
+        return dict(sorted(maxima.items()))
 
 
 def element_set(structure: Any) -> ElementSet:
@@ -153,7 +143,9 @@ def _validate_descriptors(
     name: str,
     feature_count: int | None = None,
 ) -> np.ndarray:
-    array = np.asarray(values, dtype=np.float64)
+    array = np.asarray(values)
+    if array.dtype != np.float32:
+        array = np.asarray(array, dtype=np.float64)
     if array.ndim != 2:
         raise ValueError(f"{name} must be a two-dimensional array")
     if len(array) != expected_rows:
@@ -250,7 +242,7 @@ def _normalized_group(
     # so candidates must not influence the coordinate system that defines
     # training-set resolution. When a group has only 1 reference, fall back to
     # the pooled reference standard deviation so cross-group novelty scales match.
-    fit = references if len(references) else points
+    fit = np.asarray(references if len(references) else points, dtype=np.float64)
     center = np.median(fit, axis=0)
     scale = np.std(fit, axis=0)
     degenerate = scale < 1.0e-12
@@ -349,16 +341,13 @@ def adaptive_novelty_threshold(
     reference_keys = tuple(element_set(value) for value in reference_structures)
     distances: list[float] = []
     for key in sorted(set(candidate_keys)):
-        group_points = points[
-            [index for index, value in enumerate(candidate_keys) if value == key]
-        ]
         group_references = references[
             [index for index, value in enumerate(reference_keys) if value == key]
         ]
         if len(group_references) < 2:
             continue
         _, normalized_references = _normalized_group(
-            group_points, group_references
+            points[:0], group_references
         )
         if len(normalized_references) > max_references_per_group:
             indices = np.linspace(
@@ -487,6 +476,13 @@ def farthest_point_sampling(
     )
 
 
+def _unseen_evidence(values, seen):
+    """Index repeated evidence labels once for all extra-seat rounds."""
+    labels = {}
+    codes = np.fromiter((labels.setdefault(value, len(labels)) for value in values), dtype=np.intp)
+    return codes, np.array([label not in seen for label in labels], dtype=bool)
+
+
 def hierarchical_farthest_point_sampling(
     candidate_structures: Sequence[Any],
     candidate_descriptors: np.ndarray,
@@ -586,7 +582,7 @@ def hierarchical_farthest_point_sampling(
 
     pooled_scale: np.ndarray | None = None
     if len(references) >= 2:
-        pooled_scale = np.std(references, axis=0)
+        pooled_scale = np.std(references, axis=0, dtype=np.float64)
         pooled_scale[pooled_scale < 1.0e-12] = 1.0
 
     states: dict[ElementSet, _GroupState] = {}
@@ -603,15 +599,16 @@ def hierarchical_farthest_point_sampling(
         normalized_points, normalized_references = _normalized_group(
             group_points, group_references, fallback_scale=pooled_scale
         )
+        if points.dtype == np.float32 and (not len(references) or references.dtype == np.float32):
+            normalized_points = normalized_points.astype(np.float32)
+            normalized_references = normalized_references.astype(np.float32)
         if len(normalized_references):
             distances = _nearest_distances(
                 normalized_points, normalized_references
             )
         else:
-            distances = np.linalg.norm(
-                normalized_points - normalized_points.mean(axis=0),
-                axis=1,
-            )
+            center = normalized_points.mean(axis=0, dtype=np.float64, keepdims=True)
+            distances = _nearest_distances(normalized_points, center)
         states[key] = _GroupState(
             key=key,
             original_indices=np.asarray(group_indices, dtype=int),
@@ -688,30 +685,45 @@ def hierarchical_farthest_point_sampling(
         for i, novelty in zip(state.selected_local, state.selected_novelty, strict=True)
     ]
     if extra_budget:
-        conditions = {extra_evidence[i][0] for i, _ in selections}
-        attempts = {extra_evidence[i][1] for i, _ in selections}
+        conditions, unseen_condition = _unseen_evidence(
+            (condition for condition, _ in extra_evidence),
+            {extra_evidence[i][0] for i, _ in selections},
+        )
+        attempts, unseen_attempt = _unseen_evidence(
+            (attempt for _, attempt in extra_evidence),
+            {""} | {extra_evidence[i][1] for i, _ in selections},
+        )
         for _ in range(extra_budget):
             best = None
             for key, state in states.items():
-                for i in state.eligible(min_novelty):
-                    condition, attempt = extra_evidence[state.original_indices[i]]
-                    missing = bool(attempt) and attempt not in attempts
-                    priority = (
-                        not (missing and condition not in conditions), not missing,
-                        -state.distances[i], key, state.ids[i], i,
-                    )
-                    if best is None or priority < best:
-                        best = priority
+                eligible = state.eligible(min_novelty)
+                if not len(eligible):
+                    continue
+                rows = state.original_indices[eligible]
+                missing = unseen_attempt[attempts[rows]]
+                new_condition = missing & unseen_condition[conditions[rows]]
+                if new_condition.any():
+                    tier = 0
+                    eligible = eligible[new_condition]
+                elif missing.any():
+                    tier = 1
+                    eligible = eligible[missing]
+                else:
+                    tier = 2
+                # eligible is in ID order, so argmax preserves the final tie-break.
+                i = int(eligible[np.argmax(state.distances[eligible])])
+                priority = (tier, -state.distances[i], key, i)
+                if best is None or priority < best:
+                    best = priority
             if best is None:
                 break
-            _, _, _, key, _, i = best
+            _, _, key, i = best
             state = states[key]
             state.select(i)
             index = int(state.original_indices[i])
             selections.append((index, state.selected_novelty[-1]))
-            condition, attempt = extra_evidence[index]
-            conditions.add(condition)
-            attempts.add(attempt)
+            unseen_condition[conditions[index]] = False
+            unseen_attempt[attempts[index]] = False
 
     reports: dict[ElementSet, FPSGroupReport] = {}
     total_counts: Counter[str] = Counter()

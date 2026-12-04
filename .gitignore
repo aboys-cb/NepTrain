@@ -46,3 +46,7 @@ examples/*/*.part
 examples/*/student-nep.txt
 examples/*/student-train/
 examples/*/*-workflow/
+
+# In-place EXTXYZ reader build
+/src/NepTrain/_xyz*.so
+/src/NepTrain/_xyz*.pyd
