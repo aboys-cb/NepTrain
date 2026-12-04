@@ -42,6 +42,27 @@ def _labeled_frame(atoms: Atoms, *, energy: float = -10.0, force_scale: float = 
     return f
 
 
+def test_cuda_fps_initial_distances_match_scipy():
+    cp = pytest.importorskip("cupy")
+    try:
+        devices = cp.cuda.runtime.getDeviceCount()
+    except cp.cuda.runtime.CUDARuntimeError:
+        pytest.skip("CUDA device unavailable")
+    if not devices:
+        pytest.skip("CUDA device unavailable")
+    from NepTrain.scientific.fps import _initial_distances_cuda, _nearest_distances
+
+    rng = np.random.default_rng(5)
+    points = rng.normal(size=(4097, 7)).astype(np.float32)
+    refs = rng.normal(size=(513, 7)).astype(np.float32)
+    refs[-1] = points[-1]
+    refs[0] = points[0]
+    refs[0, 0] = np.nextafter(refs[0, 0], np.float32(np.inf))
+    expected = _nearest_distances(points, refs)
+    assert expected[-1] == 0 and expected[0] > 0
+    np.testing.assert_allclose(_initial_distances_cuda(points, refs), expected, rtol=1e-12, atol=0)
+
+
 def test_fps_adaptive_threshold_element_groups_and_extra_missing():
     al = bulk("Al", "fcc", a=4.05)
     cu = bulk("Cu", "fcc", a=3.61)

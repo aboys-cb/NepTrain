@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from math import floor, sqrt
 from typing import Any, Mapping, Sequence
 
@@ -324,6 +325,38 @@ def _nearest_distances(
     return result
 
 
+@lru_cache(maxsize=1)
+def _cuda_distance_kernel():
+    import cupy as cp
+
+    # Direct differences retain novelty for nearly identical descriptors.
+    return cp.ReductionKernel(
+        "T x, T y", "float64 squared",
+        "((double)x - (double)y) * ((double)x - (double)y)",
+        "a + b", "squared = a", "0", "fps_squared_distance",
+    )
+
+
+def _initial_distances_cuda(points, references):
+    try:
+        import cupy as cp
+    except ImportError:
+        # GPU descriptor backends can be installed independently of CuPy.
+        return _nearest_distances(points, references)
+
+    kernel = _cuda_distance_kernel()
+    result = np.empty(len(points), dtype=np.float64)
+    for start in range(0, len(points), 4096):
+        block = cp.asarray(points[start : start + 4096])
+        nearest = cp.full(len(block), cp.inf, dtype=cp.float64)
+        for j in range(0, len(references), 512):
+            refs = cp.asarray(references[j : j + 512])
+            squared = kernel(block[:, None, :], refs[None, :, :], axis=2)
+            cp.minimum(nearest, squared.min(axis=1), out=nearest)
+        result[start : start + len(block)] = cp.sqrt(nearest).get()
+    return result
+
+
 def _leave_one_out_nearest_distances(
     points: np.ndarray,
     *,
@@ -536,6 +569,7 @@ def hierarchical_farthest_point_sampling(
     element_count_quotas: Mapping[int | str, int] | None = None,
     extra_budget: int = 0,
     extra_evidence: Sequence[tuple[str, str]] = (),
+    cuda_initialization: bool = False,
 ) -> HierarchicalFPSResult:
     """Select candidates using element groups, stratum anchors, and conditional FPS.
 
@@ -655,7 +689,8 @@ def hierarchical_farthest_point_sampling(
                 normalized_points = normalized_points.astype(np.float32)
                 normalized_references = normalized_references.astype(np.float32)
         if len(normalized_references):
-            distances = _nearest_distances(normalized_points, normalized_references)
+            initial = _initial_distances_cuda if cuda_initialization else _nearest_distances
+            distances = initial(normalized_points, normalized_references)
         else:
             if isinstance(normalized_points, DiskRows):
                 center = np.zeros((1, points.shape[1]), dtype=np.float64)

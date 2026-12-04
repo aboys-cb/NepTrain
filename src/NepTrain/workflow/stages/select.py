@@ -273,6 +273,7 @@ def _select_files(out_dir, payload, inputs, describe, seeds, cleanup):
         references=references,
         candidate_descriptors=cand_desc,
         reference_descriptors=ref_desc,
+        inference_backend=options["inference_backend"],
         max_selected=int(payload["max_selected"]),
         max_extra_selected=int(payload.get("max_extra_selected", 0)),
         novelty=threshold,

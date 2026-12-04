@@ -319,6 +319,7 @@ def select_structures(
         element_count_quotas=element_count_quotas or None,
         extra_budget=effective_extra,
         extra_evidence=extra_ev if effective_extra else (),
+        cuda_initialization=inference_backend in ("cuda", "gpu"),
     )
 
     orig_indices = tuple(kept_indices[i] for i in fps_res.selected_indices)
