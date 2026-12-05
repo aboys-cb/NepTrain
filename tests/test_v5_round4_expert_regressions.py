@@ -53,6 +53,7 @@ from NepTrain.workflow.controller import WorkflowController
 from NepTrain.workflow.lifecycle import prepare_workflow, restart_workflow
 from NepTrain.workflow.scenario import (
     ScenarioProgress,
+    all_active_scenarios_production_ready,
     plan_generation_attempts,
     route_fingerprint,
     update_scenario_progress,
@@ -192,6 +193,31 @@ def _build_project(
 # ---------------------------------------------------------------------------
 # 1. [P1] Evaluate keeps revoked certificate revoked after failed retest MD
 # ---------------------------------------------------------------------------
+
+
+def test_certification_uses_current_seeds_and_keeps_retired_history(tmp_path: Path):
+    seed = bulk("Al", "fcc", a=4.05)
+    seed.set_array("spin", np.array([[0.0, 0.0, 1.0]]))
+    project = _build_project(tmp_path, seed_atoms_list=[seed], temperature_path=[300, 900])
+    cfg = load_project_config(project)
+    _, previous = plan_generation_attempts(cfg, generation=1)
+    history = {sid: rec.to_dict() for sid, rec in previous.items()}
+
+    seed.arrays["spin"] *= 0.5
+    write_extxyz(Path(cfg.sampling.routes[0].structures[0]), [seed])
+    planned, progress = plan_generation_attempts(cfg, generation=2, history=history)
+    current = sorted(progress.keys() - previous.keys(), key=lambda sid: progress[sid].temperature)
+    assert len(current) == 2
+    assert {a.scenario_id for a in planned} == {current[0]}
+    for sid in current:
+        progress[sid] = replace(progress[sid], level_index=4, certified_model_sha256="model")
+    assert all_active_scenarios_production_ready(progress, cfg)
+    assert {sid: progress[sid].to_dict() for sid in previous} == history
+
+    del progress[current[1]]
+    assert not all_active_scenarios_production_ready(progress, cfg)
+    assert all_active_scenarios_production_ready(progress, cfg, muted_scenarios=[current[1]])
+    assert not all_active_scenarios_production_ready(progress, cfg, muted_scenarios=current)
 
 
 def test_r4_1_revoked_cert_stays_revoked_in_evaluate_after_md_failure(tmp_path: Path):

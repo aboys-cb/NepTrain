@@ -127,6 +127,10 @@ def load_route_structures(route: RouteConfig) -> list[tuple[str, Any]]:
     return items
 
 
+def _scenario_id(route: RouteConfig, structure_hash: str, temperature: float) -> str:
+    return f"{route.id}:{structure_hash}:T{temperature:g}:P{route.conditions.pressure_gpa:g}"
+
+
 def _required_production_replicas(config: ProjectConfig, route: RouteConfig) -> int:
     base = int(route.progression["replicas"]["production_ready"])
     if (
@@ -173,7 +177,7 @@ def plan_generation_attempts(
                 t_float = float(temp)
                 t_token = f"{t_float:g}"
                 is_prod_t = t_float in prod_temp_set
-                sid = f"{route.id}:{shash}:T{t_token}:P{route.conditions.pressure_gpa:g}"
+                sid = _scenario_id(route, shash, t_float)
                 rec = progress.get(sid)
                 if rec is None:
                     rec = ScenarioProgress(
@@ -347,13 +351,19 @@ def update_scenario_progress(
 
 def all_active_scenarios_production_ready(
     progress: Mapping[str, ScenarioProgress],
+    config: ProjectConfig,
     *,
     muted_scenarios: Sequence[str] = (),
 ) -> bool:
-    muted = set(muted_scenarios)
-    active = [
-        rec
-        for sid, rec in progress.items()
-        if sid not in muted and rec.is_production_temperature
-    ]
-    return bool(active) and all(rec.is_done for rec in active)
+    # History also contains retired seeds. Locked temperatures of current seeds
+    # still require certification even if they have no attempts this generation.
+    required: set[str] = set()
+    for route in config.sampling.routes:
+        for _, frame in load_route_structures(route):
+            shash = structure_id(frame)[:12]
+            required.update(_scenario_id(route, shash, t) for t in route.conditions.production_temperatures)
+    required.difference_update(muted_scenarios)
+    return bool(required) and all(
+        sid in progress and progress[sid].is_production_temperature and progress[sid].is_done
+        for sid in required
+    )

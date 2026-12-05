@@ -216,7 +216,7 @@ def run_evaluate_stage(
         evidence_accepted=evidence_ok,
     )
     prod_ready = all_active_scenarios_production_ready(
-        updated_progress, muted_scenarios=ctx.muted_scenarios
+        updated_progress, ctx.config, muted_scenarios=ctx.muted_scenarios
     )
 
     # Step 4: Final convergence assessment with post-evidence production_ready!

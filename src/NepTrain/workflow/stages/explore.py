@@ -96,23 +96,24 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
     )
 
     if not planned and not is_final:
+        ready = all_active_scenarios_production_ready(
+            progress, ctx.config, muted_scenarios=ctx.muted_scenarios
+        )
         maturity_file = atomic_write_json(
             stage_dir / "maturity.json",
             {
                 "generation": ctx.generation,
-                "production_ready": all_active_scenarios_production_ready(
-                    progress, muted_scenarios=ctx.muted_scenarios
-                ),
+                "production_ready": ready,
                 "scenarios": {k: v.to_dict() for k, v in progress.items()},
             },
         )
         return StageOutcome(
             artifacts={"plan": plan_file, "maturity": maturity_file},
-            metrics={"attempt_count": 0, "candidate_count": 0, "production_ready": True},
+            metrics={"attempt_count": 0, "candidate_count": 0, "production_ready": ready},
             pause_reason=PauseReason.COVERAGE_EXHAUSTED.value,
             pause_detail=(
-                "All active scenarios have already reached production_ready. "
-                "Edit workflow.convergence or add routes in project.yaml, then resume."
+                "All active scenarios reached production_ready." if ready
+                else "No active sampling attempts remain in the current configuration."
             ),
         )
 
