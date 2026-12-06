@@ -1130,7 +1130,7 @@ msgstr "Novelty only answers whether a structure is worth labeling in descriptor
 msgid "train → explore → select → label → evaluate → update\n"
 msgstr ""
 
-msgid "neptrain workflow status workflow\nneptrain workflow status workflow --jobs\nneptrain workflow status workflow --details\nneptrain workflow resume workflow\nneptrain workflow restart workflow --generation 3 --from label --dry-run\nneptrain workflow stop workflow\nneptrain workflow extend workflow 15\n"
+msgid "neptrain workflow status workflow\nneptrain workflow status workflow --jobs\nneptrain workflow status workflow --jobs --json\nneptrain workflow resume workflow\nneptrain workflow restart workflow --generation 3 --from label --dry-run\nneptrain workflow stop workflow\nneptrain workflow extend workflow 15\n"
 msgstr ""
 
 msgid "generations/0001/\n├── train/\n├── explore/\n├── select/\n├── label/\n├── evaluate/\n└── update/\n"
@@ -1258,3 +1258,9 @@ msgstr "The current experimental rule allows at most 5% of the time above thresh
 
 msgid "要在每代汇总卡片中附上本代 `05_evaluate/plots/evaluation-parity.png`，请在运行控制器的环境中设置 `NEPTRAIN_FEISHU_APP_ID` 和 `NEPTRAIN_FEISHU_APP_SECRET`。使用已启用机器人能力并获授权限 `im:resource` 的飞书自建应用上传图片，卡片仍发往现有群机器人 webhook。仅配置 webhook、当代没有图或上传失败时，发送文字摘要。"
 msgstr "To include the current generation’s `05_evaluate/plots/evaluation-parity.png` in its summary card, set `NEPTRAIN_FEISHU_APP_ID` and `NEPTRAIN_FEISHU_APP_SECRET` in the workflow controller environment. Use a Feishu custom app with the bot capability and the `im:resource` permission to upload the image. The existing group webhook delivers the card. With only a webhook, no chart for this generation, or a failed upload, the summary is sent as text."
+
+msgid "日常运行 `neptrain workflow status workflow` 查看当前代次、阶段、上次轮询保存的任务计数和最近一代评估。控制器停止后，缓存可能落后于 Slurm 的实际状态。"
+msgstr "Run `neptrain workflow status workflow` to see the generation, stage, cached task counts, and latest evaluation. When the controller is stopped, these counts can lag behind Slurm."
+
+msgid "加 `--jobs` 最多展示 12 条任务明细，大批任务优先展示失败和待收集项。用 `--jobs --json` 查看全部明细，用 `--json` 查看完整故障原因。"
+msgstr "Use `--jobs` for up to 12 task details. Larger lists show failed and uncollected tasks first. Use `--jobs --json` for the full list and `--json` for the full error message."

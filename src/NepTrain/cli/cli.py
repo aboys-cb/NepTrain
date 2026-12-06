@@ -135,7 +135,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_st = wf_sub.add_parser("status", help="Inspect read-only workflow status")
     p_st.add_argument("workflow_dir")
-    p_st.add_argument("--jobs", action="store_true", help="Include cached active job details")
+    p_st.add_argument("--jobs", action="store_true", help="Show up to 12 cached task details (all tasks with --json)")
     p_st.add_argument("--json", action="store_true")
 
     p_resm = wf_sub.add_parser("resume", help="Adopt project.yaml edits and resume workflow")

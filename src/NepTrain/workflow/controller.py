@@ -26,7 +26,7 @@ import shlex
 import shutil
 import tempfile
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 import uuid
 
 from NepTrain.config.loader import load_project_config, save_project_config
@@ -121,6 +121,15 @@ STAGE_HANDLERS: dict[StageName, Callable[[StageContext], StageOutcome]] = {
 
 
 ExecutorFactory = Callable[[ExecutionTarget], TaskExecutor]
+
+
+def _poll_batches(
+    groups: Iterable[tuple[ExecutionTarget, list[TaskItem]]],
+) -> Iterator[tuple[ExecutionTarget, list[TaskItem]]]:
+    # Bound filesystem probes, SSH argument size, and result collection per request.
+    for target, items in groups:
+        for start in range(0, len(items), 128):
+            yield target, items[start:start + 128]
 
 
 class WorkflowController:
@@ -1139,7 +1148,8 @@ class WorkflowController:
                     running_groups[gkey] = (pinned, [])
                 running_groups[gkey][1].append(item)
 
-        for _gkey, (target, items) in running_groups.items():
+        last_checkpoint = time.monotonic()
+        for target, items in _poll_batches(running_groups.values()):
             target_name = target.name
             executor = self._executor_for_target(target)
             handles = [TaskHandle.from_mapping(i.handle) for i in items if i.handle]
@@ -1224,6 +1234,10 @@ class WorkflowController:
                     self._transport_error = f"{target.name}: {error}"
                     logger.warning("Transient collect error on %s (will retry): %s", target_name, error)
 
+            if time.monotonic() - last_checkpoint >= 30:
+                self.store.save_state(state)
+                last_checkpoint = time.monotonic()
+        if running_groups:
             self.store.save_state(state)
 
         # 3. Check if all tasks reached terminal states (no pending/running/submitting/cancelling/cancelled_by_user).

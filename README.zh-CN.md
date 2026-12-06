@@ -354,15 +354,14 @@ neptrain workflow run workflow
 ```bash
 neptrain workflow status workflow
 neptrain workflow status workflow --jobs
-neptrain workflow status workflow --details
-neptrain workflow status workflow --verify
+neptrain workflow status workflow --jobs --json
 neptrain workflow resume workflow
 neptrain workflow restart workflow --from label --dry-run
 neptrain workflow stop workflow
 neptrain workflow extend workflow 15
 ```
 
-日常 `status` 使用文件元数据；排查内容损坏时加 `--verify` 重算记录的哈希。脚本用 `--json` 读取结果。
+加 `--jobs` 最多展示 12 条任务明细，大批任务优先展示失败和待收集项。用 `--jobs --json` 查看全部明细，用 `--json` 查看完整故障原因。
 `extend workflow 15` 把采样总预算设为 15，并返回本次实际增量及同时接纳的配置变更。
 批处理脚本可给 `run`、`resume` 或 `restart` 加 `--foreground` 等待控制器退出，也可用
 `--poll-interval SECONDS` 指定本次轮询间隔（至少 0.2 秒）。

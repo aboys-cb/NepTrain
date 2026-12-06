@@ -211,14 +211,16 @@ the configured passing streak, followed by final training.
 Inspect and control it with:
 
 ```bash
+neptrain workflow status workflow
 neptrain workflow status workflow --jobs
-neptrain workflow status workflow --details
-neptrain workflow status workflow --verify
+neptrain workflow status workflow --jobs --json
 neptrain workflow resume workflow
 neptrain workflow restart workflow --from label --dry-run
 neptrain workflow stop workflow
 neptrain workflow extend workflow 15
 ```
+
+Use `--jobs` for up to 12 task details. Larger lists show failed and uncollected tasks first. Use `--jobs --json` for the full list and `--json` for the full error message.
 
 Use `--json` for machine-readable control output. Stop the controller before
 extending the budget. Use `stop workflow --keep-jobs` to retain submitted jobs.

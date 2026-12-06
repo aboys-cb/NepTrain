@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import shlex
@@ -32,6 +33,7 @@ class WorkflowStatusReport:
     recent_evaluations: list[dict[str, Any]] = field(default_factory=list)
     active_jobs: list[dict[str, Any]] = field(default_factory=list)
     next_actions: list[str] = field(default_factory=list)
+    task_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -132,5 +134,6 @@ def inspect_workflow_status(
         muted_scenarios=list(state.muted_scenarios),
         recent_evaluations=evals[-5:],
         active_jobs=active_jobs,
+        task_counts=dict(Counter(t.status for t in state.active_run.tasks)) if state.active_run else {},
         next_actions=actions,
     )

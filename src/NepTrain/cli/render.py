@@ -238,6 +238,16 @@ def _render_doctor(data: Mapping[str, Any], *, color: bool) -> str:
     return "\n".join(lines)
 
 
+def _brief_status_detail(value: Any) -> str:
+    text = str(value or "")
+    if text.startswith("TimeoutExpired:"):
+        timeout = re.search(r"timed out after [\d.]+ seconds?$", text)
+        if timeout:
+            return f"Command {timeout.group()} (full reason: --json)"
+    text = " ".join(text.split())
+    return text if len(text) <= 180 else text[:156] + "… (full detail: --json)"
+
+
 def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
     wf_id = str(data.get("workflow_id") or "workflow")
     run_state = str(data.get("run_state") or "unknown")
@@ -255,6 +265,7 @@ def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
     else:
         muted_summary = ", ".join(str(x) for x in muted) or None
 
+    counts = sorted((data.get("task_counts") or {}).items())
     is_spin = bool(data.get("spin", False))
     lines = [
         f"{_section(f'NepTrain Workflow · {wf_id}', color=color)}  {_state_badge(run_state, enabled=color)}"
@@ -262,15 +273,13 @@ def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
     lines.extend(
         _kv_lines(
             [
-                ("Root", data.get("root")),
                 ("Mode", "spin" if is_spin else None),
                 ("Generation", gen_str),
                 ("Stage", data.get("current_stage")),
-                ("Controller PID", data.get("controller_pid")),
+                ("Tasks (cached)", ", ".join(f"{count} {state}" for state, count in counts) or None),
                 ("Pause Reason", data.get("pause_reason")),
-                ("Reason", data.get("reason")),
-                ("Latest Model", data.get("latest_model")),
-                ("Latest Train", data.get("latest_train")),
+                ("Reason", _brief_status_detail(data.get("reason")) or None),
+                ("Latest Model", data.get("latest_model") if run_state == "completed" else None),
                 ("Muted Scenarios", muted_summary),
             ],
             color=color,
@@ -280,8 +289,8 @@ def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
     evals = list(data.get("recent_evaluations") or [])
     if evals:
         lines.append("")
-        lines.append(_section("Evaluations", color=color))
-        lines.extend(_format_evaluations_table(evals, color=color, spin=is_spin))
+        lines.append(_section("Evaluations (latest)", color=color))
+        lines.extend(_format_evaluations_table(evals[-1:], color=color, spin=is_spin))
 
     jobs = list(data.get("active_jobs") or [])
     if jobs:
@@ -289,7 +298,10 @@ def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
         lines.append(_section("Active Jobs", color=color))
         headers = ["Stage", "Task", "Target", "JobID", "Status", "Tier", "Detail"]
         rows = []
-        for job in jobs:
+        if len(jobs) > 12:
+            jobs.sort(key=lambda j: (not str(j.get("status", "")).startswith("failed"), bool(j.get("collected"))))
+            lines.append(f"  Showing 12 of {len(jobs)} tasks (full list: --jobs --json)")
+        for job in jobs[:12]:
             st = str(job.get("status") or "")
             if st == "completed":
                 st_txt = _style(st, _GREEN, enabled=color)
@@ -307,7 +319,7 @@ def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
                     str(job.get("job_id") if job.get("job_id") is not None else "-"),
                     st_txt,
                     str(job.get("memory_tier", 0)),
-                    str(job.get("detail") or ""),
+                    _brief_status_detail(job.get("detail")),
                 ]
             )
         lines.extend(_table_lines(headers, rows, aligns=["left", "left", "left", "left", "left", "right", "left"], color=color))

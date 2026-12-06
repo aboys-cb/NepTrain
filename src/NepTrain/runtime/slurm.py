@@ -216,14 +216,18 @@ for raw in sys.argv[1:]:
 out = {"exec": {}, "squeue": {}, "sacct": {}, "scheduler_error": None}
 for tid, jid, bpath in items:
     ef = Path(bpath) / "execution.json"
-    if ef.is_file():
-        try:
-            out["exec"][tid] = json.loads(ef.read_text(encoding="utf-8"))
-        except Exception as e:
-            out["exec"][tid] = {"state": "FAILED", "error": f"unreadable execution.json: {e}"}
+    try:
+        record = json.loads(ef.read_text(encoding="utf-8"))
+        if isinstance(record, dict):
+            out["exec"][tid] = record
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        sys.exit(f"cannot read execution state: {e}")
+    except (UnicodeError, ValueError) as e:
+        out["exec"][tid] = {"state": "FAILED", "error": f"unreadable execution.json: {e}"}
 
 jids = sorted({jid for _, jid, _ in items if jid})
-base_ids = sorted({jid.split("_", 1)[0] for jid in jids})
 if jids:
     sq = subprocess.run(
         ["squeue", "-h", "-r", "-j", ",".join(jids), "-o", "%i|%T|%r"],
@@ -234,6 +238,12 @@ if jids:
             parts = line.split("|", 2)
             if len(parts) >= 2:
                 out["squeue"][parts[0].strip()] = {"state": parts[1].strip(), "reason": parts[2].strip() if len(parts) > 2 else ""}
+# Accounting is a fallback for jobs absent from both the queue and worker terminal records.
+base_ids = sorted({
+    jid.split("_", 1)[0] for tid, jid, _ in items if jid and jid not in out["squeue"]
+    and str(out["exec"].get(tid, {}).get("state", "")).upper() not in ("COMPLETED", "FAILED")
+})
+if base_ids:
     sa = subprocess.run(
         ["sacct", "-n", "-P", "-j", ",".join(base_ids), "--format=JobIDRaw,JobID,State,ExitCode"],
         capture_output=True, text=True

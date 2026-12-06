@@ -174,13 +174,16 @@ class Transport:
     ) -> subprocess.CompletedProcess[str]:
         """Execute a bash script cleanly via stdin with positional arguments."""
         if not self.is_remote:
-            completed = subprocess.run(
-                ["bash", "-s", "--", *args],
-                input=script,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            try:
+                completed = subprocess.run(
+                    ["bash", "-s", "--", *args],
+                    input=script,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise ExecutionError(f"Local script timed out after {timeout}s") from None
             if check and completed.returncode != 0:
                 raise ExecutionError((completed.stderr or completed.stdout).strip())
             return completed

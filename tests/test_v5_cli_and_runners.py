@@ -367,6 +367,16 @@ def test_cli_human_readable_renderers_and_json_contract(
     full = format_output(with_muted, kind="workflow_status", as_json=True)
     assert json.loads(full)["muted_scenarios"] == muted
 
+    legacy_error = "TimeoutExpired: Command " + "old-bundle-path " * 40000 + "timed out after 120 seconds"
+    large = {**st_payload, "reason": legacy_error,
+             "recent_evaluations": st_payload["recent_evaluations"] * 5,
+             "active_jobs": st_payload["active_jobs"] * 1000, "task_counts": {"running": 1000}}
+    compact = format_output(large, kind="workflow_status", color=False)
+    assert "timed out after 120 seconds" in compact and "old-bundle-path" not in compact
+    assert compact.count("8812_1") == 12 and compact.count("14 (+4)") == 1
+    assert "1000 running" in compact and "--jobs --json" in compact
+    assert json.loads(format_output(large, kind="workflow_status", as_json=True))["reason"] == legacy_error
+
     # Spin workflow always displays Mode: spin and MForce_RMSE column
     spin_payload = {
         **st_payload,

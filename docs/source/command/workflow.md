@@ -642,7 +642,7 @@ train → explore → select → label → evaluate → update
 ```bash
 neptrain workflow status workflow
 neptrain workflow status workflow --jobs
-neptrain workflow status workflow --details
+neptrain workflow status workflow --jobs --json
 neptrain workflow resume workflow
 neptrain workflow restart workflow --generation 3 --from label --dry-run
 neptrain workflow stop workflow
@@ -698,28 +698,9 @@ neptrain workflow restart workflow --generation 3 --from train --tasks all --for
 `diagnose`。CLI 不对这个有歧义的名称做猜测或静默转换，`--dry-run` 会列出实际
 复用和重算的阶段。
 
-日常查看用 `workflow status workflow`。默认核对记录的路径、已有大小信息及发布链接，读取小型配置和清单；历史训练集、模型和科学产物按元数据检查。怀疑文件被替换或内容损坏时，运行 `workflow status workflow --verify` 重新计算已记录的文件和目录依赖哈希。JSON 字段 `integrity_check` 分别为 `metadata` 和 `sha256`。状态页显示当前代次、数据集增长、近期采样评估及图片路径。以下为采样部分示意。
+日常运行 `neptrain workflow status workflow` 查看当前代次、阶段、上次轮询保存的任务计数和最近一代评估。控制器停止后，缓存可能落后于 Slurm 的实际状态。
 
-```text
-NepTrain · Fe-spin
-Path: /work/neptrain/Fe-spin
-Status: Running | Generation 3/6 | Sampling
-Controller heartbeat: 14:32:08 (8s ago) (not a job progress timestamp)
-
-Sampling progress:
-  default | P=0 (template pressure units)
-    300 K Trajectories complete | Healthy trajectories 2/2 | Target: Long
-    500 K In progress | Finished 0/4 | Running 3 | Queued 1 | Trajectory progress 1–9/10 ps (3/4 readable) | Target: Smoke
-    700 K ○ Not started
-```
-
-控制器心跳与任务检查时间分别标注；Job 状态是控制器最近一次检查的缓存，status 不额外查询调度器。ps 来自本机可读轨迹或日志以及模板 timestep，不使用墙钟时间估算。并行轨迹显示可读进度范围和读取数量；文件暂不可见时说明时间不可读，不将缺失值当作零，也不以最快一条代表整批。执行结束、轨迹正常、已记录等级和生产覆盖分别展示；仅尝试过某温度不能显示为完成。生产覆盖是历代已完成的轨迹证据，不声称每个后续模型都重新通过该温度的长时验证；原始记录保留通过时的模型哈希。
-
-精度主表使用新增结构的训练前预测误差，E/V 为 meV/atom、F 为 meV/Å、M 为 meV/μB。不同代次的评估结构不同，不打印升降百分比来暗示模型提升。最近评估的判据表列出当前值、配置阈值、最差元素与温压条件、异常残差比例、有效标签数和连续达标次数；生产覆盖缺口保留在收敛原因中。训练期间若能读取 loss.out，则显示最新有限训练记录及日志更新时间。
-
-`--details` 展开所有已有评估和可选辅助 test（仅供参考，统一使用 meV 单位）；默认保留最新提示，但不展开 test 精度。图片路径直接显示在状态页；已完成阶段没有有效绘图数据时说明未出图原因。`--json` 保留完整机器可读数据，不要求普通用户阅读报告 JSON。
-
-`--jobs` 按“代次 + 阶段 + attempt + 执行目标”压缩同一批任务，显示执行完成、运行、等待和失败计数。历史失败可能已由后续重试恢复；逐任务结构和检查时间保留在 `--json` 中。
+加 `--jobs` 最多展示 12 条任务明细，大批任务优先展示失败和待收集项。用 `--jobs --json` 查看全部明细，用 `--json` 查看完整故障原因。
 
 `--json` 的 stdout 包含一个对象。状态使用 `neptrain.workflow-status.v1`。运行与恢复使用 `neptrain.workflow-control.v1`，包含 `workflow_id`、`project`、`manifest` 和 `action`。重启、停止、扩代分别使用 `neptrain.workflow-restart.v1`、`neptrain.workflow-stop.v1`、`neptrain.workflow-extend.v1`。命令或参数被拒绝时返回码为 2，错误对象 `neptrain.workflow-error.v1` 包含 `command` 和 `error`。前台控制器已经运行并到达终态时，控制对象通过 `controller_exit_code` 报告控制器退出码。
 

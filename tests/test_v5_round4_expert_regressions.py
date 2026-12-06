@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 from typing import Any
@@ -44,6 +45,7 @@ from NepTrain.runtime.protocol import (
     TaskStatus,
 )
 from NepTrain.runtime.slurm import SlurmScheduler
+from NepTrain.runtime.transport import Transport
 from NepTrain.scientific.coverage import TrajectoryCoverage
 from NepTrain.scientific.data import ScientificDataError, structure_id
 from NepTrain.scientific.structures import read_structures
@@ -1356,3 +1358,63 @@ def test_r4_17_tampered_committed_model_detected_before_explore(tmp_path: Path):
     # Step 2 (explore): MUST fail loudly with checksum mismatch pointing to active_nep.txt!
     with pytest.raises(WorkflowError, match="checksum mismatch.*active_nep.txt"):
         ctrl.step()
+
+
+def test_poll_timeout_retains_handles_and_collects_other_batches(tmp_path, monkeypatch):
+    root = tmp_path / "workflow"
+    prepare_workflow(_build_project(tmp_path / "seed"), output_dir=root)
+    ws = WorkflowWorkspace(root)
+    sizes = []
+
+    class Executor:
+        def inspect_many(self, handles):
+            sizes.append(len(handles))
+            if len(sizes) == 1:
+                def timeout(argv, **kwargs):
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(subprocess, "run", timeout)
+                    Transport(ctrl.config.execution.targets["local"]).run_script("exit 0", *["bundle"] * 128)
+            return {h.task_id: TaskStatus("completed" if len(sizes) == 2 else "running") for h in handles}
+
+        def collect_many(self, handles):
+            assert [h.task_id for h in handles] == ["128"]
+
+    ctrl = WorkflowController(ws, executor_factory=lambda _: Executor())
+    state = ws.state_store.load_state()
+    tasks = []
+    for i in range(129):
+        h = TaskHandle(str(i), "slurm", "local", str(root / str(i)), job_id=f"23_{i}")
+        tasks.append(TaskItem(str(i), str(i), "local", h.local_bundle, status="running", handle=h.to_dict()))
+    state.active_run = StageRun(generation=1, stage="explore", tasks=tasks)
+    ctx = StageContext(ws, ctrl.config, ctrl.runtime, 1, "acquisition", 1, {}, {}, {})
+    assert ctrl._tick_active_run(state, ctx) is None
+    saved = ws.state_store.load_state().active_run.tasks
+    assert sizes == [128, 1] and saved[-1].collected
+    assert all(t.status == "running" and t.handle["job_id"] == f"23_{i}" for i, t in enumerate(saved[:-1]))
+    assert "timed out after 120s" in ctrl._transport_error and "bundle" not in ctrl._transport_error
+    assert ctrl._tick_active_run(state, ctx) is None
+    assert sizes == [128, 1, 128]
+
+
+def test_slurm_inspection_only_requests_missing_accounting(tmp_path, monkeypatch):
+    for cmd, body in {
+        "squeue": "echo '21_0|PENDING|Resources'",
+        "sacct": "echo \"$4\" >> \"$ACCOUNTING_LOG\"\necho '23_0|23_0|TIMEOUT|0:0'",
+    }.items():
+        script = tmp_path / cmd
+        script.write_text("#!/bin/sh\n" + body + "\n")
+        script.chmod(0o755)
+    log = tmp_path / "accounting.log"
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("ACCOUNTING_LOG", str(log))
+    (tmp_path / "execution.json").write_text('{"state":"COMPLETED"}')
+    scheduler = SlurmScheduler(Transport(ExecutionTarget(name="local", executor="slurm")))
+    entries = [("queued", "21_0", str(tmp_path)), ("done", "22_0", str(tmp_path))]
+    statuses = scheduler.inspect_many(entries)
+    assert statuses["queued"].state == "running" and statuses["done"].state == "completed"
+    assert not log.exists()
+    statuses = scheduler.inspect_many([*entries, ("missing", "23_0", str(tmp_path / "unseen"))])
+    assert statuses["missing"].failure_kind == "timeout"
+    assert log.read_text().splitlines() == ["23"]
