@@ -141,13 +141,13 @@ tutorial budget was consumed; it is not a failure.
 
 | Location | Contents |
 |---|---|
-| `generations/0001/train/` | Initial student, `training-convergence.png`, and `training-parity-train.png` |
+| `generations/g001/01_train/` | Initial student, `plots/training-convergence.png`, and `plots/training-parity-train.png` |
 | `generations/0001/explore/` | GPUMD trajectory and health report |
-| `generations/0001/select/` | FPS results and `selection-pca.png` |
+| `generations/g001/03_select/` | FPS results and `plots/selection-pca.png` |
 | `generations/0001/label/selected-labels.xyz` | New TACE labels |
 | `generations/0001/label/label-provenance.json` | Runner, model name, and SHA256 |
 | `generations/0001/update/` | Merged training set |
-| `generations/0001/evaluate/` | Prediction error on new labels before training on them, plus `acquisition-parity.png` |
+| `generations/g001/05_evaluate/` | Prediction error on new labels before training on them, plus `plots/evaluation-parity.png` |
 
 ## 8. Spin-teacher boundary
 

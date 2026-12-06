@@ -50,7 +50,7 @@
 作业进度来自 Controller 最近采集的记录，注意其更新时间。
 
 每个案例的结果路径相对于工作流目录（默认在项目目录下，以 `workflow.id` 命名）。
-在 `generations/<代号>/` 下，`train/` 查看训练曲线和对角线图，`select/selection-pca.png` 查看候选与选中结构分布，
-`evaluate/acquisition-parity.png` 查看新标签的训练前预测误差。TorchNEP 原生训练
+在 `generations/<代号>/` 下，`01_train/plots/` 查看训练曲线和对角线图，`03_select/plots/selection-pca.png` 查看候选与选中结构分布，
+`05_evaluate/plots/evaluation-parity.png` 查看新标签的训练前预测误差。TorchNEP 原生训练
 对角线图来自最后一个 epoch，可能与启用的 best 模型不同。无有效绘图数据时只生成
 说明原因的报告；JSON 用于脚本与追溯，日常看 status 和 PNG 即可。

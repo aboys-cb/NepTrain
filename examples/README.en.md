@@ -56,8 +56,8 @@ Use `--details` for all evaluations and optional test diagnostics, or `--jobs`
 for grouped tasks. Job progress uses the controller's cached observations; check their timestamps.
 
 Example result paths are relative to the workflow directory, named by `workflow.id` under the project directory by default.
-Under `generations/<number>/`, inspect `train/` for loss and parity plots, `select/selection-pca.png` for the
-candidate and selected distributions, and `evaluate/acquisition-parity.png` for
+Under `generations/<number>/`, inspect `01_train/plots/` for loss and parity plots, `03_select/plots/selection-pca.png` for the
+candidate and selected distributions, and `05_evaluate/plots/evaluation-parity.png` for
 predictions on new labels before training on them. Native TorchNEP parity uses
 the final epoch, which may differ from the activated best model. With no valid
 plot data, only a report explaining the reason is written. JSON is for scripts

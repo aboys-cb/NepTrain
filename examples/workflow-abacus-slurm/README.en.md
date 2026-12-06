@@ -156,12 +156,12 @@ neptrain workflow stop abacus-tutorial-workflow
 | Location | Contents |
 |---|---|
 | `generations/0001/explore/` | GPUMD trajectories and health report |
-| `generations/0001/select/` | FPS results and `selection-pca.png` |
+| `generations/g001/03_select/` | FPS results and `plots/selection-pca.png` |
 | `generations/0001/label/selected-labels.xyz` | New ABACUS labels |
 | `generations/0001/label/label-provenance.json` | INPUT, UPF/ORB hashes, and backend provenance |
 | `generations/0001/update/` | Merged training set |
-| `generations/0001/train/` | Sampling model, `training-convergence.png`, and `training-parity-train.png` |
-| `generations/0001/evaluate/` | Prediction error on new labels before training on them, plus `acquisition-parity.png` |
+| `generations/g001/01_train/` | Sampling model, `plots/training-convergence.png`, and `plots/training-parity-train.png` |
+| `generations/g001/05_evaluate/` | Prediction error on new labels before training on them, plus `plots/evaluation-parity.png` |
 
 The `evaluation:` configuration section controls optional diagnostics only and does not block progression. Acquisition accuracy thresholds live in
 `workflow.convergence`; the example values are for the tutorial only. Final training requires accuracy,

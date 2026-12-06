@@ -110,71 +110,85 @@ def _json_number(value: float | None) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _read_loss(path: Path) -> list[list[float]]:
+def _read_loss(path: Path, backend: str) -> tuple[list[list[float]], tuple[str, ...]]:
+    columns = _LOSS_COLUMNS
+    if backend == "torchnep":
+        columns = ("epoch", "total_loss", "energy_train", "force_train", "virial_train")
+    torch_names = {"rmse_e": "energy", "rmse_f": "force", "rmse_v": "virial"}
     rows: list[list[float]] = []
     for raw_line in path.read_text(
         encoding="utf-8",
         errors="replace",
     ).splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if line.startswith("#"):
+            header = line[1:].split()
+            if header[:1] == ["epoch"]:
+                names = []
+                for token in header:
+                    name = token.partition("(")[0]
+                    metric = name.removesuffix("_test")
+                    if metric in torch_names:
+                        split = "test" if name.endswith("_test") else "train"
+                        name = f"{torch_names[metric]}_{split}"
+                    names.append("total_loss" if name == "loss" else name)
+                columns = tuple(names)
+            elif header[:2] == ["columns", "generation"]:
+                columns = tuple(
+                    "total_loss" if name == "total" else name.removeprefix("rmse_")
+                    for name in header[1:]
+                )
+            continue
+        if not line:
             continue
         try:
             values = [float(token) for token in line.split()]
         except ValueError:
             continue
-        if len(values) >= 2 and all(
-            math.isfinite(value) for value in values
-        ):
+        if len(values) >= 2 and math.isfinite(values[0]):
             rows.append(values)
-    return rows
+    return rows, columns
 
 
 def _training_figure(
     rows: Sequence[Sequence[float]],
     backend: str,
+    columns: Sequence[str],
 ) -> tuple[Figure, list[str]]:
-    maximum_columns = max(len(row) for row in rows)
-    available = _LOSS_COLUMNS[:maximum_columns]
-    plotted: list[
-        tuple[str, str, str, list[float], list[float]]
-    ] = []
+    steps = [row[0] for row in rows]
+    plotted = []
     for name, color, linestyle in _TRAINING_SERIES:
-        if name not in available:
+        if name not in columns:
             continue
-        index = available.index(name)
+        index = columns.index(name)
         values = [
-            (row[0], row[index])
+            row[index] if len(row) > index and math.isfinite(row[index]) and row[index] > 0 else math.nan
             for row in rows
-            if len(row) > index and row[index] > 0
         ]
-        if len(values) >= 2:
-            plotted.append(
-                (
-                    name,
-                    color,
-                    linestyle,
-                    [value[0] for value in values],
-                    [value[1] for value in values],
-                )
-            )
+        if any(math.isfinite(y) for y in values):
+            plotted.append((name, color, linestyle, values))
     if not plotted:
         raise ValueError("loss.out has no plottable positive loss series")
 
     with matplotlib.rc_context(_MATPLOTLIB_STYLE):
         figure = Figure(figsize=(10, 6.2), layout="constrained")
         axis = figure.subplots()
-        for name, color, linestyle, steps, values in plotted:
+        for name, color, linestyle, values in plotted:
             axis.plot(
                 steps,
                 values,
                 label=name,
                 color=color,
                 linestyle=linestyle,
+                marker="." if sum(math.isfinite(y) for y in values) == 1 else None,
                 linewidth=2.0,
             )
         axis.set_yscale("log")
-        axis.set_xlabel("Training step")
+        if min(steps) < max(steps):
+            axis.set_xlim(min(steps), max(steps))
+        axis.xaxis.set_major_locator(MaxNLocator(integer=True))
+        axis.ticklabel_format(axis="x", style="plain", useOffset=False)
+        axis.set_xlabel("Epoch" if backend == "torchnep" else "Training step")
         axis.set_ylabel("Loss (log scale)")
         axis.set_title("Training convergence", loc="left", pad=30)
         axis.text(
@@ -193,7 +207,7 @@ def _training_figure(
         axis.spines["right"].set_visible(False)
         axis.legend(
             loc="upper left",
-            ncols=2,
+            bbox_to_anchor=(1.01, 1.0),
             frameon=True,
             framealpha=0.9,
             edgecolor="none",
@@ -227,13 +241,13 @@ def build_training_report(
         "name": loss_path.name,
         "sha256": file_sha256(loss_path),
     }
-    rows = _read_loss(loss_path)
+    rows, columns = _read_loss(loss_path, backend)
     report["parsed_rows"] = len(rows)
     if len(rows) < 2:
         report["reason"] = "loss.out contains fewer than two numeric rows"
         return ReportArtifacts(_write_json(report_path, report), None)
     try:
-        figure, series = _training_figure(rows, backend)
+        figure, series = _training_figure(rows, backend, columns)
     except ValueError as error:
         report["reason"] = str(error)
         return ReportArtifacts(_write_json(report_path, report), None)

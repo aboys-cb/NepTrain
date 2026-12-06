@@ -119,6 +119,8 @@ notifications:
 
 飞书按代汇总 MD、标注数、训练集大小和新标签 RMSE。预算耗尽、Slurm 永久拒绝提交以及科学检查触发的暂停会报告所在代数、阶段和原因。最终认证通过后发送完成通知和模型位置。
 
+要在每代汇总卡片中附上本代 `05_evaluate/plots/evaluation-parity.png`，请在运行控制器的环境中设置 `NEPTRAIN_FEISHU_APP_ID` 和 `NEPTRAIN_FEISHU_APP_SECRET`。使用已启用机器人能力并获授权限 `im:resource` 的飞书自建应用上传图片，卡片仍发往现有群机器人 webhook。仅配置 webhook、当代没有图或上传失败时，发送文字摘要。
+
 控制器连续 5 分钟无法通过 SSH 或调度器跟踪任务时发出告警，查询恢复后再通知一次。正常排队和短暂的查询失败无需处理。
 
 待发送卡片保存在 `.neptrain/notifications.pending/`，最近 50 条投递记录在 `.neptrain/notifications.json`。每轮投递最多尝试 3 次，仍未送达的卡片会在下次启动通知线程时重试。飞书已接收但响应丢失时可能重复送达。
@@ -852,27 +854,27 @@ webhook 会隐藏。
 每代目录直接对应用户关心的阶段：
 
 ```text
-generations/0001/
-├── train/
-├── explore/
-├── select/
-├── label/
-├── evaluate/
-└── update/
+generations/g001/
+├── 01_train/
+├── 02_explore/
+├── 03_select/
+├── 04_label/
+├── 05_evaluate/
+└── 06_dataset/
 ```
 
 旧 `active_learning_v3` workflow 保留 `validate/`，`adaptive_v2` workflow 仍使用原来的 `evaluate/diagnose/dataset` 目录；这些目录不会
 自动迁移。一个 generation 内只使用其 ledger 已记录的那套 stage sequence。
 
-训练模型、loss 和 stdout/stderr 等关键产物会发布到对应阶段目录；`calculation` 软链指向真实执行目录，便于直接排查。各阶段自动出图：
+当前工作流把生成的图归档到对应阶段的 `plots/`。训练曲线横轴覆盖 `loss.out` 实际记录的步数或 epoch 范围。某个指标缺失时，其余有效指标仍使用这一行。
 
-`train/training-convergence.png`：训练 loss 曲线。`train/training-parity-train.png`：训练集参考值与预测值的对角线图；训练器提供 test 输出时另有 `training-parity-test.png`。读取训练器的 `energy/force/virial/mforce_{train,test}.out`，不额外运行预测。TorchNEP 原生输出对应最后一个 epoch，图标题和报告会明确标注；它不一定是流程启用的 best 模型。
+`01_train/plots/training-convergence.png`：训练 loss 曲线。`01_train/plots/training-parity-train.png`：训练集参考值与预测值的对角线图；训练器提供 test 输出时另有 `training-parity-test.png`。读取训练器的 `energy/force/virial/mforce_{train,test}.out`，不额外运行预测。TorchNEP 原生输出对应最后一个 epoch，图标题和报告会明确标注；它不一定是流程启用的 best 模型。
 
-`evaluate/acquisition-parity.png`：本代采样模型对新标注结构的预测与参考值对比，这些结构尚未加入该模型的训练集。直接复用 evaluate 的预测结果。对角线图按可用数据展示 Energy、Force、Virial 和 magnetic force，包含理想对角线、RMSE 与绝对误差分布；能量和 virial 使用每原子单位。大数组只对显示点做确定性抽样，RMSE 仍使用全部有限数据。
+`05_evaluate/plots/evaluation-parity.png`：本代采样模型对新标注结构的预测与参考值对比，这些结构尚未加入该模型的训练集。直接复用 evaluate 的预测结果。对角线图按可用数据展示 Energy、Force、Virial 和 magnetic force，包含理想对角线、RMSE 与绝对误差分布；能量和 virial 使用每原子单位。大数组只对显示点做确定性抽样，RMSE 仍使用全部有限数据。
 
-`select/selection-pca.png`：蓝色表示排除训练集重叠、去重后的候选结构，橙色叠加本轮选中结构。使用筛选时已有的结构描述符，在同一个 PCA 基底中投影到 PC1/PC2，坐标轴标注解释方差。超过 20,000 个候选时，均匀抽样拟合 PCA 和绘制蓝色背景，全部选中结构仍会显示；报告保留全部候选的坐标和结构 ID。PCA 只用于显示，不改变 FPS 距离、筛选结果或收敛判断。独立 `neptrain select` 同样生成 `<输出文件去掉扩展名>.selection-pca.png`，背景为该命令过滤、去重后的候选池。
+`03_select/plots/selection-pca.png`：蓝色表示排除训练集重叠、去重后的候选结构，橙色叠加本轮选中结构。使用筛选时已有的结构描述符，在同一个 PCA 基底中投影到 PC1/PC2，坐标轴标注解释方差。超过 20,000 个候选时，均匀抽样拟合 PCA 和绘制蓝色背景，全部选中结构仍会显示；报告保留全部候选的坐标和结构 ID。PCA 只用于显示，不改变 FPS 距离、筛选结果或收敛判断。独立 `neptrain select` 同样生成 `<输出文件去掉扩展名>.selection-pca.png`，背景为该命令过滤、去重后的候选池。
 
-配置可选辅助测试集时，train 另有 `evaluation-parity.png`；配置参考阈值时还有 `evaluation-metrics.png`。这些辅助诊断不影响收敛，也不要求 test 必须存在。每张图都有对应 JSON 报告，记录来源、模型哈希（可用时）、点数和统计量；没有有效绘图数据时只输出注明原因的报告。
+配置辅助验证集并得到预测时，`01_train/plots/evaluation-parity.png` 展示该验证集的对角线图。这些辅助诊断不影响收敛，也不要求 test 必须存在。每张图都有对应 JSON 报告，记录来源、模型哈希（可用时）、点数和统计量；没有有效绘图数据时只输出注明原因的报告。
 
 内部 job 也只保留一层输入和一层输出。job 名称已经包含代数、阶段、route、
 attempt 和任务指纹，因此输出目录不再重复这些信息：

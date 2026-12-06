@@ -290,6 +290,7 @@ def run_evaluate_stage(
                 parity = build_parity_report(
                     plots_dir,
                     series=comp.comparisons,
+                    title="New labels · reference versus sampling-model prediction",
                     source={
                         "role": "new_labels_evaluation",
                         "generation": ctx.generation,

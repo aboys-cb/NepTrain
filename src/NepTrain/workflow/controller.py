@@ -65,6 +65,7 @@ from .stages.select import run_select_stage
 from .stages.train import (
     _prepare_training_dataset,
     finalize_train_stage,
+    publish_training_plots,
     maybe_reuse_previous_model,
     prepare_effective_train_config,
     run_train_stage,
@@ -706,6 +707,7 @@ class WorkflowController:
                 raise WorkflowError(f"g{gen:03d} train failed: {item.detail}")
             res_meta, artifacts = load_task_result(item.bundle_dir)
             self.workspace.link_run(gen, stage, Path(item.bundle_dir) / "output")
+            publish_training_plots(stage_dir / "plots", artifacts)
             return finalize_train_stage(
                 ctx,
                 stage_dir=stage_dir,

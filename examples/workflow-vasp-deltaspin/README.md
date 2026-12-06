@@ -61,10 +61,10 @@ neptrain workflow status fe-deltaspin-workflow --jobs
 
 ## 看什么结果
 
-- `generations/0001/train/`：`training-convergence.png` 与 `training-parity-train.png`。
-- `generations/0001/select/selection-pca.png`：候选与选中结构的二维分布。
+- `generations/g001/01_train/plots/`：`training-convergence.png` 与 `training-parity-train.png`。
+- `generations/g001/03_select/plots/selection-pca.png`：候选与选中结构的二维分布。
 - `generations/0001/label/`：真实收敛的 spin/mforce 标签与资源来源。
-- `generations/0001/evaluate/`：新增标签的训练前 E/F/M 预测误差及 `acquisition-parity.png`。
+- `generations/g001/05_evaluate/`：新增标签的训练前 E/F/M 预测误差及 `plots/evaluation-parity.png`。
 - `generations/0001/update/`：更新后的训练集；两个 route 的覆盖分别记录。
 - `workflow status`：说明欠缺的是精度、连续达标还是生产覆盖。
 

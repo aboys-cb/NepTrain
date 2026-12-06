@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 from pathlib import Path
 import queue
 import threading
@@ -76,6 +77,49 @@ def _local_timestamp() -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
 
 
+def _upload_parity_image(
+    client: urllib3.PoolManager, timeout: float, path: str, sha256: str,
+) -> str:
+    with Path(path).open("rb") as handle:
+        image = handle.read(10 * 1024 * 1024)
+    if not image or len(image) >= 10 * 1024 * 1024:
+        raise ValueError("image is empty or exceeds the Feishu upload limit")
+    if hashlib.sha256(image).hexdigest() != sha256:
+        raise ValueError("evaluation image changed after generation completion")
+
+    def post(endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        response = client.request(
+            "POST", "https://open.feishu.cn/open-apis/" + endpoint,
+            timeout=timeout, retries=False, redirect=False, **kwargs,
+        )
+        if response.status != 200:
+            raise ValueError(f"Feishu {endpoint}: HTTP {response.status}")
+        data = json.loads(response.data)
+        if not isinstance(data, dict) or data.get("code") != 0:
+            raise ValueError(f"Feishu {endpoint} request rejected")
+        return data
+
+    auth = post(
+        "auth/v3/tenant_access_token/internal",
+        json={
+            "app_id": os.environ["NEPTRAIN_FEISHU_APP_ID"],
+            "app_secret": os.environ["NEPTRAIN_FEISHU_APP_SECRET"],
+        },
+    )
+    token = auth.get("tenant_access_token")
+    if not isinstance(token, str) or not token:
+        raise ValueError("Feishu returned no tenant access token")
+    result = post(
+        "im/v1/images", headers={"Authorization": f"Bearer {token}"},
+        fields={"image_type": "message", "image": ("evaluation-parity.png", image, "image/png")},
+    )
+    data = result.get("data")
+    key = data.get("image_key") if isinstance(data, dict) else None
+    if not isinstance(key, str) or not key:
+        raise ValueError("Feishu returned no image key")
+    return key
+
+
 def send_feishu_card(
     config: FeishuConfig,
     *,
@@ -83,6 +127,7 @@ def send_feishu_card(
     lines: list[str],
     color: str = "blue",
     pool: urllib3.PoolManager | None = None,
+    image_key: str | None = None,
 ) -> tuple[bool, str]:
     """Send one Feishu interactive card and return (ok, redacted_detail)."""
     ts = str(int(time.time()))
@@ -102,6 +147,11 @@ def send_feishu_card(
             ],
         },
     }
+    if image_key:
+        payload["card"]["elements"].append({
+            "tag": "img", "img_key": image_key,
+            "alt": {"tag": "plain_text", "content": "New labels · reference versus prediction"},
+        })
     if config.secret:
         payload["timestamp"] = ts
         payload["sign"] = _sign(ts, config.secret)
@@ -151,7 +201,10 @@ class WorkflowNotifier:
         self._pool: urllib3.PoolManager | None = None
         self._thread: threading.Thread | None = None
 
-    def notify(self, title: str, lines: list[str], *, color: str = "blue") -> None:
+    def notify(
+        self, title: str, lines: list[str], *, color: str = "blue",
+        image: Mapping[str, str] | None = None,
+    ) -> None:
         if self.config is None:
             return
         try:
@@ -161,6 +214,7 @@ class WorkflowNotifier:
                 "title": redact_webhook_text(title, self.config),
                 "lines": [redact_webhook_text(line, self.config) for line in lines],
                 "color": color,
+                **({"image": image} if image else {}),
             })
             if self._thread is None:
                 for pending in sorted(self._pending.glob("*.json")):
@@ -245,11 +299,19 @@ class WorkflowNotifier:
                 0, f"MD complete: {explore.get('completed_attempts', 'unknown')}/"
                 f"{explore.get('attempt_count', 'unknown')} · DFT batches failed: {failed_batches}",
             )
+        image = None
+        evaluate = record.stages.get(StageName.EVALUATE.value)
+        if evaluate and os.getenv("NEPTRAIN_FEISHU_APP_ID") and os.getenv("NEPTRAIN_FEISHU_APP_SECRET"):
+            chart = evaluate.artifacts.get("eval_parity_chart")
+            digest = evaluate.artifact_hashes.get("eval_parity_chart")
+            if chart and digest:
+                image = {"path": chart, "sha256": digest}
         status = "partial results" if partial else "complete"
         self.notify(
             f"NepTrain · {workflow_id} · g{record.generation:03d}/{budget} {status}",
             lines,
             color="orange" if partial else "blue",
+            image=image,
         )
 
     def _run(self) -> None:
@@ -279,12 +341,33 @@ class WorkflowNotifier:
         if any(item.get("id") == path.stem and item.get("ok") for item in history):
             path.unlink()
             return
+        image = card.pop("image", None)
+        image_warning = ""
+        if image:
+            assert self._pool is not None and self.config is not None
+            try:
+                card["image_key"] = _upload_parity_image(
+                    self._pool, self.config.timeout_seconds, image["path"], image["sha256"],
+                )
+            except (OSError, ValueError, KeyError, urllib3.exceptions.HTTPError) as error:
+                image_warning = f"Evaluation image unavailable: {error}"
+                card["lines"].append(image_warning)
+            else:
+                atomic_write_json(path, card)
         for attempt in range(3):
             ok, detail = send_feishu_card(self.config, **card, pool=self._pool)
             if ok:
                 break
+            if card.get("image_key") and detail.startswith("Feishu code ") and "image" in detail.lower():
+                # An explicit rejection means no card was delivered; retry the summary without the image.
+                del card["image_key"]
+                image_warning = "Evaluation image rejected by Feishu."
+                card["lines"].append(image_warning)
+                atomic_write_json(path, card)
             if attempt < 2:
                 time.sleep(1)
+        if ok and image_warning:
+            detail = image_warning
         history.append({"id": path.stem, "time": _local_timestamp(), "title": card["title"], "ok": ok, "detail": detail})
         atomic_write_json(self.state_file, {"events": history[-50:]})
         if ok:

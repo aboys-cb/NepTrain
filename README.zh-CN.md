@@ -397,7 +397,9 @@ notifications:
     timeout_seconds: 5
 ```
 
-`neptrain doctor --project project.yaml` 会真实发送测试消息。正式通知覆盖成功启动和恢复、
+要在每代汇总卡片中附上本代 `05_evaluate/plots/evaluation-parity.png`，请在运行控制器的环境中设置 `NEPTRAIN_FEISHU_APP_ID` 和 `NEPTRAIN_FEISHU_APP_SECRET`。使用已启用机器人能力并获授权限 `im:resource` 的飞书自建应用上传图片，卡片仍发往现有群机器人 webhook。仅配置 webhook、当代没有图或上传失败时，发送文字摘要。
+
+`neptrain doctor --project project.yaml --check-notifications` 会真实发送测试消息。正式通知覆盖成功启动和恢复、
 主动暂停或停止、阶段重算、每代进度、故障和最终完成；正常恢复不会显示为停滞。
 卡片标题区分常规进度、部分结果、失败和最终完成。正文突出新标签的训练前误差或待处理事项，底部保留工作目录和上海时间。持续查询故障在五分钟后提醒一次，恢复后再通知一次。
 待发送消息落盘并在后台有限重试，通知失败不影响计算与收敛。`workflow status` 显示待发送、
@@ -656,17 +658,13 @@ workflow/
 需要重新开始时创建新的 workflow 目录，它会得到新的随机 instance id，不会复用
 旧 task/result。
 
-新流程每代目录直接是 `train/`、`explore/`、`select/`、`label/`、
-`evaluate/` 和 `update/`。既有 `active_learning_v3` workflow 保留 `validate/`，`adaptive_v2` workflow 保留原来的
-`evaluate/diagnose/dataset` 路径，不自动迁移。训练输出、loss 和模型发布到对应阶段
-目录，`calculation` 软链指向真实执行目录。各阶段自动生成 PNG 和对应 JSON 报告：
+当前工作流把生成的图归档到对应阶段的 `plots/`。训练曲线横轴覆盖 `loss.out` 实际记录的步数或 epoch 范围。某个指标缺失时，其余有效指标仍使用这一行。
 
-- `train/`：`training-convergence.png` 和 `training-parity-train.png`；训练器提供 test 输出时另有 `training-parity-test.png`。TorchNEP 原生 parity 对应最后一个 epoch，图中明确标注，可能与流程启用的 best 模型不同。
-- `evaluate/`：`acquisition-parity.png`，对比采样模型预测与本轮新标签，包含对角线、RMSE 和误差分布。
-- `select/`：`selection-pca.png`，蓝色候选、橙色选中结构，共用 PC1/PC2 坐标。超过 20,000 个候选时抽样拟合和显示背景，仍展示全部选中结构。只用于显示，不改变筛选或收敛。
+- `01_train/plots/`：`training-convergence.png` 和 `training-parity-train.png`；训练器提供 test 输出时另有 `training-parity-test.png`。TorchNEP 原生 parity 对应最后一个 epoch，图中明确标注，可能与流程启用的 best 模型不同。
+- `05_evaluate/plots/`：`evaluation-parity.png`，对比采样模型预测与本轮新标签，包含对角线、RMSE 和误差分布。
+- `03_select/plots/`：`selection-pca.png`，蓝色候选、橙色选中结构，共用 PC1/PC2 坐标。超过 20,000 个候选时抽样拟合和显示背景，仍展示全部选中结构。只用于显示，不改变筛选或收敛。
 
-配置可选辅助测试集时，train 还会发布 `evaluation-parity.png`；配置参考阈值时另有
-`evaluation-metrics.png`。无有效绘图数据时只生成说明原因的 JSON 报告，不要求 test 必须存在。
+配置辅助验证集并得到预测时，`01_train/plots/evaluation-parity.png` 展示该验证集的对角线图。无有效绘图数据时只生成说明原因的 JSON 报告，不要求 test 必须存在。
 
 开发阶段的确定性工作流 smoke：
 

@@ -45,11 +45,11 @@ No test dataset is required. `nep.in` explicitly selects Spin NEP Lite (`spin_mo
 training and inference must support the same format. The `dynspin/glsd/npt` template uses
 LAMMPS metal units: K, bar, and ps. GPUMD pressure values in GPa are not automatically converted.
 
-Inspect `generations/0001/label/` for spin/mforce labels and provenance, `evaluate/` for
-pre-training E/F/M errors and `acquisition-parity.png`, and `update/` for the enlarged dataset. Status explains missing
+Inspect `generations/0001/label/` for spin/mforce labels and provenance, `generations/g001/05_evaluate/` for
+pre-training E/F/M errors and `plots/evaluation-parity.png`, and `update/` for the enlarged dataset. Status explains missing
 accuracy, passing streaks, or production coverage independently for both routes.
-Also inspect `generations/0001/train/training-convergence.png` and
-`training-parity-train.png`, plus `generations/0001/select/selection-pca.png`.
+Also inspect `generations/g001/01_train/plots/training-convergence.png` and
+`training-parity-train.png`, plus `generations/g001/03_select/plots/selection-pca.png`.
 
 One generation, 10–80 MD steps, and illustrative thresholds only test the interface.
 `budget_exhausted` is expected and does not mean DeltaSpin failed or the model is accepted.

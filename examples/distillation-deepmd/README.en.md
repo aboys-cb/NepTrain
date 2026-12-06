@@ -153,13 +153,13 @@ neptrain workflow run deepmd-distillation-workflow --foreground
 
 | Location | Contents |
 |---|---|
-| `generations/0001/train/` | Initial student, `training-convergence.png`, and `training-parity-train.png` |
+| `generations/g001/01_train/` | Initial student, `plots/training-convergence.png`, and `plots/training-parity-train.png` |
 | `generations/0001/explore/` | GPUMD trajectory and `trajectory-health.json` |
-| `generations/0001/select/` | FPS-selected candidates and `selection-pca.png` |
+| `generations/g001/03_select/` | FPS-selected candidates and `plots/selection-pca.png` |
 | `generations/0001/label/selected-labels.xyz` | New DPA-3 labels |
 | `generations/0001/label/label-provenance.json` | Runner, head, model name, and SHA256 |
 | `generations/0001/update/` | Merged student training set |
-| `generations/0001/evaluate/` | Prediction error on new labels before training on them, plus `acquisition-parity.png` |
+| `generations/g001/05_evaluate/` | Prediction error on new labels before training on them, plus `plots/evaluation-parity.png` |
 
 `budget_exhausted` means the one-generation tutorial budget was consumed, not
 that the workflow failed. The configured sampling stages should complete; teacher or MD

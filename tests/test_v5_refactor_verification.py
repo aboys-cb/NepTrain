@@ -521,7 +521,9 @@ def test_distributed_slurm_array_oom_escalation_ssh_outage_and_partial_stop_resu
                     parent_checkpoint=None,
                     generation=1,
                 )
-                arts = {"model": m}
+                loss = out_dir / "loss.out"
+                loss.write_text("100 1.0\n200 0.5\n")
+                arts = {"model": m, "loss": loss}
                 if ckpt:
                     arts["checkpoint"] = ckpt
                 write_task_result(bundle_dir, task_id=desc["task_id"], artifacts=arts, metrics=met)
@@ -686,6 +688,10 @@ def test_distributed_slurm_array_oom_escalation_ssh_outage_and_partial_stop_resu
     s = ctrl.step()
     assert s.active_run is None
     assert (wf_dir / "generations" / "g001" / "01_train" / "plots" / "evaluation-parity.png").is_file()
+
+    plots = wf_dir / "generations" / "g001" / "01_train" / "plots"
+    assert json.loads((plots / "training-report.json").read_text())["last_step"] == 200
+    assert (plots / "training-convergence.png").is_file()
 
     # Tick 4 (explore) and Tick 5 (select): complete cleanly
     ctrl.step()

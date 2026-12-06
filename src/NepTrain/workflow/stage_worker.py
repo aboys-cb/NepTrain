@@ -21,6 +21,7 @@ from NepTrain.scientific.data import structure_id
 from NepTrain.scientific.select import compute_structure_descriptors
 from NepTrain.scientific.structures import read_structures
 from .stages.select import select_files
+from .stages.train import TRAINING_PLOT_FILES
 
 
 def _run_stage_train(root: Path, payload: dict[str, Any], inputs: dict[str, Path]) -> tuple[dict[str, Path], dict[str, Any]]:
@@ -59,6 +60,7 @@ def _run_stage_train(root: Path, payload: dict[str, Any], inputs: dict[str, Path
         artifacts["checkpoint"] = res.checkpoint_file
     if res.loss_file:
         artifacts["loss"] = res.loss_file
+    artifacts.update({name: res.raw.outputs[name] for name in TRAINING_PLOT_FILES if name in res.raw.outputs})
     return artifacts, dict(res.metrics)
 
 

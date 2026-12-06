@@ -145,13 +145,13 @@ neptrain workflow run tace-distillation-workflow --foreground
 
 | 位置 | 内容 |
 |---|---|
-| `generations/0001/train/` | 初始 Student、`training-convergence.png` 和 `training-parity-train.png` |
+| `generations/g001/01_train/` | 初始 Student、`plots/training-convergence.png` 和 `plots/training-parity-train.png` |
 | `generations/0001/explore/` | GPUMD 轨迹和健康报告 |
-| `generations/0001/select/` | FPS 结果和 `selection-pca.png` |
+| `generations/g001/03_select/` | FPS 结果和 `plots/selection-pca.png` |
 | `generations/0001/label/selected-labels.xyz` | TACE 新标签 |
 | `generations/0001/label/label-provenance.json` | runner、模型名和 SHA256 |
 | `generations/0001/update/` | 合并后的训练集 |
-| `generations/0001/evaluate/` | 新标签的训练前预测误差和 `acquisition-parity.png` |
+| `generations/g001/05_evaluate/` | 新标签的训练前预测误差和 `plots/evaluation-parity.png` |
 
 ## 8. Spin Teacher 边界
 

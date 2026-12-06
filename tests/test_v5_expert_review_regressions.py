@@ -43,7 +43,8 @@ from NepTrain.manual.runner import (
     run_manual_md,
     run_manual_train,
 )
-from NepTrain.runtime.bundle import build_task_bundle, write_execution_state, write_task_result
+from NepTrain.runtime.bundle import build_task_bundle, load_task_result, write_execution_state, write_task_result
+from NepTrain.runtime.content_addressing import file_sha256
 from NepTrain.runtime.persistence import atomic_write_json
 from NepTrain.runtime.protocol import ExecutionError, TaskHandle, TaskStatus
 from NepTrain.scientific.composition import reduced_composition
@@ -205,6 +206,25 @@ def _build_minimal_project(
 # ---------------------------------------------------------------------------
 
 
+def test_loss_axis_keeps_epochs_with_missing_optional_metrics(tmp_path):
+    from NepTrain.scientific.reporting import _read_loss, _training_figure
+
+    loss = tmp_path / "loss.out"
+    loss.write_text(
+        "# epoch loss rmse_e(eV/atom) rmse_f(eV/A) response_loss rmse_e_test(eV/atom)\n"
+        "1 2 0.3 0.4 nan 0.5\n2 1 0.2 inf nan 0.4\n3 0.5 0.1 0.2 0.01 0.3\n"
+        "nan 1 1 1 1 1\n"
+    )
+    rows, columns = _read_loss(loss, "torchnep")
+    figure, _ = _training_figure(rows, "torchnep", columns)
+    axis = figure.axes[0]
+    lines = {line.get_label(): line for line in axis.lines}
+    assert axis.get_xlim() == (1, 3)
+    np.testing.assert_array_equal(lines["total_loss"].get_xdata(), [1, 2, 3])
+    np.testing.assert_allclose(lines["force_train"].get_ydata(), [0.4, np.nan, 0.2])
+    np.testing.assert_allclose(lines["energy_test"].get_ydata(), [0.5, 0.4, 0.3])
+
+
 def test_p0_backend_dispatch_train_md_label_all_three_entrypoints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -234,13 +254,15 @@ def test_p0_backend_dispatch_train_md_label_all_three_entrypoints(
         ckpt = req.output_dir / "checkpoint.pt"
         ckpt.write_text("ckpt-bytes", encoding="utf-8")
         loss = req.output_dir / "loss.out"
-        loss.write_text("1 0.1 0.05 0.01 0.01 0.01 0.01 0.01 0.01\n", encoding="utf-8")
+        loss.write_text("100 0.2\n200 0.1\n")
+        energy = req.output_dir / "energy_train.out"
+        energy.write_text("1.1 1.0\n2.0 2.1\n")
         return TrainingResult(
             backend="gpumd",
             best_model=model,
             final_model=model,
             checkpoint=ckpt,
-            outputs={"loss.out": loss},
+            outputs={"loss.out": loss, "energy_train.out": energy},
         )
 
     monkeypatch.setattr("NepTrain.backends.training.runner._train_gpumd", fake_train_gpumd)
@@ -276,6 +298,10 @@ def test_p0_backend_dispatch_train_md_label_all_three_entrypoints(
     )
     assert p_model.is_file() and p_ckpt is not None and p_ckpt.is_file()
 
+    plots = p_model.parent / "plots"
+    assert json.loads((plots / "training-report.json").read_text())["first_step"] == 100
+    assert (plots / "training-parity-train.png").is_file()
+
     # 1c. stage_worker train
     train_bundle = build_task_bundle(
         tmp_path / "bundles",
@@ -285,6 +311,10 @@ def test_p0_backend_dispatch_train_md_label_all_three_entrypoints(
     )
     assert run_stage_worker(train_bundle.bundle_dir) == 0
     assert (train_bundle.bundle_dir / "output" / "nep.txt").is_file()
+    _, returned = load_task_result(train_bundle.bundle_dir)
+    for name in ("training-convergence.png", "training-report.json",
+                 "training-parity-train.png", "training-parity-train-report.json"):
+        assert returned[name].read_bytes() == (plots / name).read_bytes()
     assert len(train_calls) == 3
 
     # 2) MD boundary: stub ONLY leaf run_lammps so real run_md(MdRequest, "lammps") runs!
@@ -619,6 +649,56 @@ def test_p1_restart_from_train_clears_stale_label_active_run(tmp_path: Path):
     assert "active_model" in g1_train.artifacts
     assert "labeled" not in g1_train.artifacts
     assert "label_report" not in g1_train.artifacts
+
+
+@pytest.mark.parametrize("failure", [None, "upload", "card_image"])
+def test_generation_card_with_evaluate_image(tmp_path, monkeypatch, failure):
+    from NepTrain.workflow import notifications
+
+    chart = tmp_path / "evaluation-parity.png"
+    chart.write_bytes(b"test PNG")
+    record = GenerationRecord(1, stages={
+        name: CommittedStage(name) for name in ("explore", "select", "label", "train", "evaluate", "dataset")
+    })
+    evaluate = record.stages["evaluate"]
+    evaluate.artifacts["eval_parity_chart"] = str(chart)
+    evaluate.artifact_hashes["eval_parity_chart"] = file_sha256(chart)
+    record.stages["dataset"].metrics.update(
+        dataset_count=5, added_count=1, streak=0, required_streak=2, production_ready=False, metrics={},
+    )
+    monkeypatch.setenv("NEPTRAIN_FEISHU_APP_ID", "app")
+    monkeypatch.setenv("NEPTRAIN_FEISHU_APP_SECRET", "secret")
+    calls = []
+
+    def request(method, url, **kwargs):
+        calls.append((url, kwargs))
+        if url.endswith("/internal"):
+            data = {"code": 0, "tenant_access_token": "token"}
+        elif url.endswith("/images"):
+            data = {"code": 0, "data": {"image_key": "img_example"}} if failure != "upload" else {"code": 999}
+        elif failure == "card_image" and len(calls) == 3:
+            data = {"code": 200570, "msg": "invalid image key"}
+        else:
+            data = {"code": 0}
+        return SimpleNamespace(status=200, data=json.dumps(data).encode())
+
+    pool = SimpleNamespace(request=request, clear=lambda: None)
+    monkeypatch.setattr(notifications.urllib3, "PoolManager", lambda: pool)
+    monkeypatch.setattr(notifications.time, "sleep", lambda _: None)
+    notifier = WorkflowNotifier(FeishuConfig(webhook="https://example.test/webhook"), tmp_path / "events.json")
+    notifier.notify_generation("test", 1, record)
+    notifier.close()
+    auth, upload, *webhooks = calls
+    assert len(webhooks) == (2 if failure == "card_image" else 1)
+    assert auth[1]["json"] == {"app_id": "app", "app_secret": "secret"}
+    assert upload[1]["headers"]["Authorization"] == "Bearer token"
+    assert upload[1]["fields"]["image"] == (chart.name, chart.read_bytes(), "image/png")
+    elements = json.loads(webhooks[-1][1]["body"])["card"]["elements"]
+    assert "Training set: 5" in elements[0]["text"]["content"]
+    assert [e["img_key"] for e in elements if e["tag"] == "img"] == ([] if failure else ["img_example"])
+    if failure:
+        assert "Evaluation image" in elements[0]["text"]["content"]
+    assert json.loads(notifier.state_file.read_text())["events"][0]["ok"]
 
 
 def test_completed_acquisition_generation_sends_one_card(tmp_path: Path, monkeypatch):

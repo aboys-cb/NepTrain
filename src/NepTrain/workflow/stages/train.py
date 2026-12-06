@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import logging
 import re
 from typing import Any, Mapping, Sequence
 
@@ -295,6 +296,23 @@ def _run_optional_validation(
         }, None
 
 
+TRAINING_PLOT_FILES = (
+    "training-report.json", "training-convergence.png",
+    "training-parity-train-report.json", "training-parity-train.png",
+    "training-parity-test-report.json", "training-parity-test.png",
+)
+
+
+def publish_training_plots(plots_dir: Path, outputs: Mapping[str, Path]) -> None:
+    for name in TRAINING_PLOT_FILES:
+        destination = plots_dir / name
+        if name in outputs:
+            atomic_copy_file(outputs[name], destination)
+        else:
+            # An interrupted attempt may have left a chart for a now-absent split.
+            destination.unlink(missing_ok=True)
+
+
 def finalize_train_stage(
     ctx: StageContext,
     *,
@@ -356,18 +374,13 @@ def finalize_train_stage(
         ctx, active_model=active_model_path, train_xyz=train_xyz, plots_dir=plots_dir
     )
 
-    loss_chart: Path | None = None
-    if loss_file and loss_file.is_file():
+    loss_chart = plots_dir / "training-convergence.png"
+    # Older worker bundles return only the raw loss, without the trainer's reports.
+    if not (plots_dir / "training-report.json").is_file() and loss_file and loss_file.is_file():
         try:
-            tr_rep = build_training_report(
-                plots_dir,
-                loss_file=loss_file,
-                backend=ctx.config.training.backend,
-                model_file=stage_dir / "nep.txt",
-            )
-            loss_chart = tr_rep.chart
-        except Exception:
-            loss_chart = None
+            build_training_report(plots_dir, loss_path=loss_file, backend=ctx.config.training.backend)
+        except (OSError, ValueError) as error:
+            logging.getLogger(__name__).warning("Cannot render training loss from %s: %s", loss_file, error)
 
     eval_payload: dict[str, Any] = {
         "generation": ctx.generation,
@@ -396,7 +409,7 @@ def finalize_train_stage(
         artifacts["candidate_checkpoint"] = candidate_ckpt_path
     if val_chart and val_chart.is_file():
         artifacts["validation_parity_chart"] = val_chart
-    if loss_chart and loss_chart.is_file():
+    if loss_chart.is_file():
         artifacts["training_loss_chart"] = loss_chart
 
     pause_reason: str | None = None

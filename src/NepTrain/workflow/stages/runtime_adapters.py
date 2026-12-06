@@ -23,6 +23,7 @@ from NepTrain.scientific.descriptors import (
 from NepTrain.scientific.select import compute_structure_descriptors
 from NepTrain.scientific.structures import read_structures
 from NepTrain.scientific.xyz import write_extxyz
+from .train import publish_training_plots
 
 
 class ProductionRuntime:
@@ -57,6 +58,7 @@ class ProductionRuntime:
             use_compile=t.use_compile,
             seed=int(config.workflow.seed) + generation,
         )
+        publish_training_plots(output_model.parent / "plots", res.raw.outputs)
         return res.model_file, res.checkpoint_file, dict(res.metrics)
 
     def run_md_attempt(
