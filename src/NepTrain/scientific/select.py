@@ -127,6 +127,15 @@ def _filtered_rows(descriptors: np.ndarray, indices: list[int]) -> np.ndarray:
     return rows[indices]
 
 
+def _reusable_label_ids(references, backend, protocols) -> set[str]:
+    """Only a compatible label can suppress an exact DFT input as already labeled."""
+    if backend and protocols:
+        return known_labeled_structure_ids(
+            frame for frame in references if compatible_dft_reference(frame, backend, protocols)
+        )
+    return known_labeled_structure_ids(references)
+
+
 def resolve_selection_threshold(
     candidates: Sequence[Atoms],
     candidate_descriptors: np.ndarray,
@@ -138,26 +147,10 @@ def resolve_selection_threshold(
     compatible_dft_protocols: Sequence[str] = (),
     _candidate_ids: Sequence[str] | None = None,
 ) -> float:
-    """Resolve one canonical numeric novelty threshold using protocol-compatible references.
-
-    Shared by BOTH local ``stages/select.py`` and distributed ``stage_worker.py`` so
-    both paths feed the exact same threshold to ``build_coverage`` and ``select_structures``.
-    """
+    """Calibrate novelty against the training set in each candidate element group."""
     if novelty != "auto":
         return float(novelty)
-    if compatible_dft_backend and compatible_dft_protocols:
-        trusted_idx = [
-            i
-            for i, f in enumerate(references)
-            if compatible_dft_reference(f, compatible_dft_backend, compatible_dft_protocols)
-        ]
-        trusted_refs = [references[i] for i in trusted_idx]
-        trusted_desc = _filtered_rows(reference_descriptors, trusted_idx)
-    else:
-        trusted_refs = list(references)
-        trusted_desc = np.asarray(reference_descriptors, dtype=np.float64)
-
-    known_ids = known_labeled_structure_ids(trusted_refs) if trusted_refs else set()
+    known_ids = _reusable_label_ids(references, compatible_dft_backend, compatible_dft_protocols)
     kept_idx: list[int] = []
     filtered_cands: list[Atoms] = []
     seen: set[str] = set()
@@ -169,15 +162,15 @@ def resolve_selection_threshold(
         kept_idx.append(i)
         filtered_cands.append(f)
 
-    if len(trusted_refs) < 2 or not filtered_cands:
+    if len(references) < 2 or not filtered_cands:
         return 0.0
     cand_arr = _filtered_rows(candidate_descriptors, kept_idx)
     return float(
         adaptive_novelty_threshold(
             filtered_cands,
             cand_arr,
-            trusted_refs,
-            trusted_desc,
+            references,
+            reference_descriptors,
         )
     )
 
@@ -210,17 +203,7 @@ def select_structures(
     _read_selected=None,
 ) -> SelectionResult:
     """Select diverse, novel candidate structures via element-set hierarchical FPS."""
-    if compatible_dft_backend and compatible_dft_protocols:
-        trusted_ref_indices = [
-            idx
-            for idx, f in enumerate(references)
-            if compatible_dft_reference(f, compatible_dft_backend, compatible_dft_protocols)
-        ]
-        trusted_refs = [references[idx] for idx in trusted_ref_indices]
-    else:
-        trusted_ref_indices = list(range(len(references)))
-        trusted_refs = list(references)
-    known_ids = known_labeled_structure_ids(trusted_refs) if trusted_refs else set()
+    known_ids = _reusable_label_ids(references, compatible_dft_backend, compatible_dft_protocols)
     kept_indices: list[int] = []
     filtered_candidates: list[Atoms] = []
     seen_ids: set[str] = set()
@@ -238,7 +221,7 @@ def select_structures(
 
     cand_ids = tuple(filtered_ids)
     if candidate_descriptors is None or reference_descriptors is None:
-        all_elements = descriptor_elements([*trusted_refs, *filtered_candidates])
+        all_elements = descriptor_elements([*references, *filtered_candidates])
 
     if candidate_descriptors is None:
         cand_desc = compute_structure_descriptors(
@@ -254,7 +237,7 @@ def select_structures(
 
     if reference_descriptors is None:
         ref_desc = compute_structure_descriptors(
-            trusted_refs,
+            references,
             nep_model=nep_model,
             inference_backend=inference_backend,
             reduction=reduction,
@@ -262,7 +245,7 @@ def select_structures(
             soap_kwargs=soap_kwargs,
         )
     else:
-        ref_desc = _filtered_rows(reference_descriptors, trusted_ref_indices)
+        ref_desc = reference_descriptors
 
     if novelty == "auto":
         threshold = (
@@ -270,11 +253,11 @@ def select_structures(
                 adaptive_novelty_threshold(
                     filtered_candidates,
                     cand_desc,
-                    trusted_refs,
+                    references,
                     ref_desc,
                 )
             )
-            if len(trusted_refs) >= 2 and len(filtered_candidates) >= 1
+            if len(references) >= 2 and len(filtered_candidates) >= 1
             else 0.0
         )
     else:
@@ -313,8 +296,8 @@ def select_structures(
         cand_ids,
         strata,
         budget=max_selected,
-        reference_structures=trusted_refs if len(trusted_refs) else (),
-        reference_descriptors=ref_desc if len(trusted_refs) else None,
+        reference_structures=references,
+        reference_descriptors=ref_desc if len(references) else None,
         min_novelty=threshold,
         element_count_quotas=element_count_quotas or None,
         extra_budget=effective_extra,

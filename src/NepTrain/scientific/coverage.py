@@ -156,7 +156,7 @@ def build_coverage(
             "exact-only coverage requires a valid DFT reference for every input"
         )
     trusted = np.asarray(trusted, dtype=int)
-    ref_groups = _groups([element_set(training[i]) for i in trusted])
+    ref_groups = _groups(element_set(frame) for frame in training)
     last = np.full(len(unique), -1, dtype=np.intp)
     np.maximum.at(last, occurrence, np.arange(len(ids)))
     if features is None:
@@ -169,8 +169,9 @@ def build_coverage(
     reference_points = None
     if features is not None:
         reference_points = np.empty_like(references, dtype=dtype)
-        for key, group in ref_groups.items():
-            ix = trusted[group]
+        # The novelty threshold uses the full training set's descriptor scale.
+        # Only protocol-compatible rows enter the witness trees below.
+        for key, ix in ref_groups.items():
             center, scale = scales[key] = _group_scale(references[ix])
             reference_points[ix] = (references[ix] - center) / scale
 

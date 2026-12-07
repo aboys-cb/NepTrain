@@ -466,12 +466,22 @@ def test_r3_5_local_and_worker_select_parity_and_zero_novelty_coverage(
     )
     dft_backend, dft_protocols = _dft_protocol_context(base_ctx)
 
+    incar = ws.root / cfg.labeling.input_path
+    old_incar = tmp_path / "INCAR-old"
+    old_incar.write_text(incar.read_text() + "NELM = 120\n")
+    old_cfg = replace(cfg, labeling=replace(cfg.labeling, input_path=str(old_incar)))
+    _, old_protocols = _dft_protocol_context(replace(base_ctx, config=old_cfg))
+    assert old_protocols[0] not in dft_protocols
     refs = _labeled_al_frames(2, seed=31)
-    refs[0].info["neptrain_label_backend"] = dft_backend
-    refs[0].info["neptrain_dft_protocol_sha256"] = dft_protocols[0]
-    refs[1].info["neptrain_label_backend"] = dft_backend
-    refs[1].info["neptrain_dft_protocol_sha256"] = "incompatible-old-protocol-sha"
+    for frame, protocol in zip(refs, [dft_protocols[0], old_protocols[0]], strict=True):
+        frame.info.update(
+            neptrain_label_origin="dft",
+            neptrain_label_backend=dft_backend,
+            neptrain_dft_protocol_sha256=protocol,
+            phase="fcc",
+        )
     cand = _labeled_al_frames(1, seed=32)[0]
+    cand.info["phase"] = "fcc"
     cand.info["attempt_id"] = "att_001"
     cand.info["scenario_id"] = "sc_001"
     cand.info["route_id"] = "r1"
@@ -483,13 +493,13 @@ def test_r3_5_local_and_worker_select_parity_and_zero_novelty_coverage(
     write_extxyz(cand_path, [cand])
     model_path.write_text('{"noise_scale": 0.01}\n', encoding="utf-8")
 
-    # Deterministic descriptors: ref0=[0,0], ref1=[10,0] (incompatible), cand=[0.5,0]
+    # Deterministic descriptors: ref0=[0,0], ref1=[10,0] (incompatible), cand=[9.5,0]
     ref_ids = [structure_id(r) for r in refs]
     cand_id = structure_id(cand)
     desc_map = {
         ref_ids[0]: np.array([0.0, 0.0]),
         ref_ids[1]: np.array([10.0, 0.0]),
-        cand_id: np.array([0.5, 0.0]),
+        cand_id: np.array([9.5, 0.0]),
     }
 
     def _fake_desc(frames, **kwargs):
@@ -541,15 +551,22 @@ def test_r3_5_local_and_worker_select_parity_and_zero_novelty_coverage(
         },
     )
     assert run_stage_worker(bundle.bundle_dir) == 0
-    worker_data, _worker_arts = load_task_result(bundle.bundle_dir)
+    worker_data, worker_artifacts = load_task_result(bundle.bundle_dir)
     worker_metrics = worker_data["metrics"]
 
     assert local_out.metrics["novelty_threshold"] == pytest.approx(
         worker_metrics["novelty_threshold"]
     )
     assert local_out.metrics["selected_count"] == worker_metrics["selected_count"]
-    # With only ref0 compatible, adaptive threshold on 1 ref is 0.0 -> cand (dist=0.5) IS selected!
-    assert local_out.metrics["selected_count"] == 1
+    # Full-set scale is 5: the old label is 0.1 away, the reusable label is 1.9 away.
+    assert local_out.metrics["novelty_threshold"] == pytest.approx(2.0)
+    assert local_out.metrics["selected_count"] == 0
+    assert local_out.metrics["remaining_novelty"] == pytest.approx(0.1)
+    assert worker_metrics["remaining_novelty"] == pytest.approx(0.1)
+    for artifacts in (local_out.artifacts, worker_artifacts):
+        with np.load(artifacts["coverage"]) as coverage:
+            assert coverage["witness"].tolist() == [ref_ids[0]]
+            assert coverage["distance"].tolist() == pytest.approx([1.9])
 
     # Explicit novelty=0.0 on DFT MUST still emit coverage.npz on BOTH local and worker!
     cfg_zero = ProjectConfig.from_mapping(

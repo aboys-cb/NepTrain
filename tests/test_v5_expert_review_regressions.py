@@ -1085,7 +1085,7 @@ def test_regression_fps_auto_novelty_zero_selected_and_dft_protocol_dedup(tmp_pa
     eval_out = run_evaluate_stage(ctx)
     assert eval_out.metrics["evaluated_count"] == 0
 
-    # 3) DFT protocol dedup: teacher-labeled or incompatible-DFT reference MUST NOT skip candidate!
+    # 3) Only compatible labels deduplicate inputs, but all training frames anchor FPS.
     identical_cand = refs[0].copy()
     teacher_ref = refs[0].copy()
     teacher_ref.info["neptrain_label_origin"] = "teacher"
@@ -1112,7 +1112,8 @@ def test_regression_fps_auto_novelty_zero_selected_and_dft_protocol_dedup(tmp_pa
         compatible_dft_backend="vasp",
         compatible_dft_protocols=("proto_new",),
     )
-    assert len(res_incompat.selected_frames) == 1
+    assert res_incompat.report["eligible_count"] == 1
+    assert len(res_incompat.selected_frames) == 0
 
     res_compat = select_structures(
         [identical_cand],
@@ -1124,6 +1125,7 @@ def test_regression_fps_auto_novelty_zero_selected_and_dft_protocol_dedup(tmp_pa
         compatible_dft_backend="vasp",
         compatible_dft_protocols=("proto_new",),
     )
+    assert res_compat.report["eligible_count"] == 0
     assert len(res_compat.selected_frames) == 0
 
 
