@@ -97,6 +97,57 @@ def test_vasp_deltaspin_energy_label(tmp_path, monkeypatch, printed, free_energy
     assert manifest["result"]["energy_eV"] == expected
 
 
+@pytest.mark.parametrize(("printed", "free_energy", "expected"), [
+    ("-209.88737700581260", -209.88737701, -209.88737700581260),
+    (None, -209.88737701, -209.88737701),
+    ("********", -209.88737701, -209.88737701),
+    (None, None, None),
+    (None, float("nan"), None),
+])
+def test_vasp_non_deltaspin_energy_label(tmp_path, monkeypatch, printed, free_energy, expected):
+    """Non-DeltaSpin VASP modes must also store TOTEN (free_energy) as energy and record energy_sigma0."""
+    atoms = bulk("Si", "fcc", a=3.87, cubic=True)
+    incar = tmp_path / "INCAR"
+    incar.write_text(
+        "ENCUT = 600\nLNONCOLLINEAR = .TRUE.\nLSORBIT = .TRUE.\nLDELTASPIN = .FALSE.\nIBRION = -1\nNSW = 0\n",
+        encoding="utf-8",
+    )
+    sigma0 = -209.84077906
+
+    def calculate(calc, atoms, properties):
+        outcar = "  FREE ENERGIE OF THE ION-ELECTRON SYSTEM (eV)\n"
+        outcar += "  ---------------------------------------------------\n"
+        if printed is not None:
+            outcar += f"  free  energy   TOTEN  =         {printed} eV\n"
+        (Path(calc.directory) / "OUTCAR").write_text(outcar, encoding="utf-8")
+        calc.results = dict(energy=sigma0, forces=np.zeros((len(atoms), 3)), stress=np.zeros(6))
+        if free_energy is not None:
+            calc.results["free_energy"] = free_energy
+        calc.converged = True
+
+    monkeypatch.setattr(VaspInput, "calculate", calculate)
+    monkeypatch.setattr("NepTrain.backends.labeling.vasp.native.validate_vasp_resources",
+                        lambda *_: {"ase_setups": {}, "combined_sha256": "test"})
+    request = NativeVaspRequest(
+        work_dir=tmp_path, resource_dir=tmp_path, resource_manifest=tmp_path / "resources.json",
+        command="vasp_ncl", input_file=incar, use_gamma=True,
+        kpoint_mode="explicit", kspacing=None, ka=(4, 4, 4),
+    )
+    if expected is None:
+        with pytest.raises(NativeVaspError, match="free_energy"):
+            run_native_vasp(atoms, request, case_index=0)
+        return
+    frame = run_native_vasp(atoms, request, case_index=0)
+    output = tmp_path / "labeled.xyz"
+    write_spin_extxyz(output, [frame])
+    restored = ase_read(output)
+    assert restored.info["dft_electronic_mode"] == "noncollinear"
+    assert restored.get_potential_energy() == expected
+    assert restored.info["energy_sigma0"] == sigma0
+    manifest = json.loads(next(tmp_path.rglob("vasp-result.json")).read_text())
+    assert manifest["result"]["energy_eV"] == expected
+
+
 def test_vasp_deltaspin_parse_partial_atom_outcar_fixture():
     """Parse real 10-atom Bi2Fe2O6 partial-mask OUTCAR with induced O moments."""
     symbols = ["Bi", "Bi", "Fe", "Fe", "O", "O", "O", "O", "O", "O"]

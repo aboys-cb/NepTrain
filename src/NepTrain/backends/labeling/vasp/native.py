@@ -149,19 +149,23 @@ def run_native_vasp(
                 rtol=1e-4, atol=0,
             ):
                 raise deltaspin.DeltaSpinError("DeltaSpin tolerance differs between input and output")
-        energy, forces, virial = _validated_results(
+        energy_sigma0, forces, virial = _validated_results(
             calculator.results, len(atoms), atoms.get_volume(),
             virial=magnetic_result.virial if magnetic_result is not None else None,
         )
-        if magnetic_result is not None:
-            energy_sigma0 = energy
-            energy = magnetic_result.free_energy
-            if energy is None:
-                if calculator.results.get("free_energy") is None:
-                    raise NativeVaspError("VASP DeltaSpin result is missing free_energy")
-                energy = float(calculator.results["free_energy"])
-                if not np.isfinite(energy):
-                    raise NativeVaspError("VASP DeltaSpin free_energy is non-finite")
+        energy = magnetic_result.free_energy if magnetic_result is not None else None
+        if energy is None:
+            outcar_path = case_dir / "OUTCAR"
+            if outcar_path.is_file():
+                energy = deltaspin._read_free_energy(
+                    outcar_path.read_text(encoding="utf-8", errors="ignore")
+                )
+        if energy is None:
+            if calculator.results.get("free_energy") is None:
+                raise NativeVaspError("VASP result is missing free_energy")
+            energy = float(calculator.results["free_energy"])
+        if not np.isfinite(energy):
+            raise NativeVaspError("VASP free_energy is non-finite")
         forces = forces[resort]
     except Exception as error:
         _write_manifest(
@@ -180,8 +184,8 @@ def run_native_vasp(
     frame = atoms.copy()
     frame.info["virial"] = virial
     frame.info["dft_electronic_mode"] = electronic_mode
+    frame.info["energy_sigma0"] = energy_sigma0
     if magnetic_result is not None:
-        frame.info["energy_sigma0"] = energy_sigma0
         frame.set_array("spin", magnetic_result.projected[resort])
         frame.set_array("mforce", magnetic_result.mforce[resort])
         frame.set_array(
