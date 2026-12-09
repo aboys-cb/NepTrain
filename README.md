@@ -274,7 +274,7 @@ notifications:
     timeout_seconds: 5
 ```
 
-To include the current generation’s `05_evaluate/plots/evaluation-parity.png` in its summary card, set `NEPTRAIN_FEISHU_APP_ID` and `NEPTRAIN_FEISHU_APP_SECRET` in the workflow controller environment. Use a Feishu custom app with the bot capability and the `im:resource` permission to upload the image. The existing group webhook delivers the card. With only a webhook, no chart for this generation, or a failed upload, the summary is sent as text.
+To include the current generation’s `05_evaluate/plots/evaluation-parity.png` in its summary card, store the string fields `app_id` and `app_secret` in the controller account’s `~/.config/neptrain/feishu.json`. Set directory permissions to `700` and file permissions to `600`. The notifier reads credentials at upload time and keeps them out of the Slurm job environment. Use a Feishu custom app with the bot capability and the `im:resource` permission to upload the image. The existing group webhook delivers the card. With only a webhook, no chart for this generation, or a failed upload, the summary is sent as text.
 
 `neptrain doctor --project project.yaml --check-notifications` sends a real connectivity probe.
 Notifications cover successful startup/resume, user pause/stop, stage restarts,

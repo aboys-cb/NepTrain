@@ -666,8 +666,17 @@ def test_generation_card_with_evaluate_image(tmp_path, monkeypatch, failure):
     record.stages["dataset"].metrics.update(
         dataset_count=5, added_count=1, streak=0, required_streak=2, production_ready=False, metrics={},
     )
-    monkeypatch.setenv("NEPTRAIN_FEISHU_APP_ID", "app")
-    monkeypatch.setenv("NEPTRAIN_FEISHU_APP_SECRET", "secret")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("NEPTRAIN_FEISHU_APP_ID", raising=False)
+    monkeypatch.delenv("NEPTRAIN_FEISHU_APP_SECRET", raising=False)
+    if failure == "card_image":
+        monkeypatch.setenv("NEPTRAIN_FEISHU_APP_ID", "app")
+        monkeypatch.setenv("NEPTRAIN_FEISHU_APP_SECRET", "secret")
+    else:
+        credentials = tmp_path / ".config/neptrain/feishu.json"
+        credentials.parent.mkdir(mode=0o700, parents=True)
+        credentials.touch(mode=0o600)
+        credentials.write_text(json.dumps({"app_id": "app", "app_secret": "secret"}))
     calls = []
 
     def request(method, url, **kwargs):
@@ -699,6 +708,25 @@ def test_generation_card_with_evaluate_image(tmp_path, monkeypatch, failure):
     if failure:
         assert "Evaluation image" in elements[0]["text"]["content"]
     assert json.loads(notifier.state_file.read_text())["events"][0]["ok"]
+
+
+def test_private_feishu_credentials_are_never_exported(tmp_path, monkeypatch):
+    from NepTrain.workflow import notifications
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("NEPTRAIN_FEISHU_APP_SECRET", raising=False)
+    path = tmp_path / ".config/neptrain/feishu.json"
+    path.parent.mkdir(mode=0o700, parents=True)
+    path.write_text('{"app_id":"bot","app_secret":"test-secret"}')
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="owner-only"):
+        notifications._feishu_upload_credentials()
+    path.chmod(0o600)
+    assert notifications._feishu_upload_credentials()["app_id"] == "bot"
+    subprocess.run([sys.executable, "-c",
+                    "import os; assert 'NEPTRAIN_FEISHU_APP_SECRET' not in os.environ"], check=True)
 
 
 def test_completed_acquisition_generation_sends_one_card(tmp_path: Path, monkeypatch):

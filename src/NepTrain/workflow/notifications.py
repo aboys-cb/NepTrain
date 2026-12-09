@@ -20,6 +20,7 @@ import logging
 import os
 from pathlib import Path
 import queue
+import stat
 import threading
 import time
 from typing import Any, Mapping
@@ -77,6 +78,30 @@ def _local_timestamp() -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
 
 
+def _feishu_credentials_path() -> Path:
+    return Path.home() / ".config" / "neptrain" / "feishu.json"
+
+
+def _feishu_upload_credentials() -> dict[str, str]:
+    path = _feishu_credentials_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {
+            "app_id": os.environ["NEPTRAIN_FEISHU_APP_ID"],
+            "app_secret": os.environ["NEPTRAIN_FEISHU_APP_SECRET"],
+        }
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Feishu credentials must be a private owner-only file (0600)")
+        data = json.load(handle)
+    keys = ("app_id", "app_secret")
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k].strip() for k in keys):
+        raise ValueError("Feishu private configuration requires app_id and app_secret")
+    return {k: data[k] for k in keys}
+
+
 def _upload_parity_image(
     client: urllib3.PoolManager, timeout: float, path: str, sha256: str,
 ) -> str:
@@ -99,13 +124,7 @@ def _upload_parity_image(
             raise ValueError(f"Feishu {endpoint} request rejected")
         return data
 
-    auth = post(
-        "auth/v3/tenant_access_token/internal",
-        json={
-            "app_id": os.environ["NEPTRAIN_FEISHU_APP_ID"],
-            "app_secret": os.environ["NEPTRAIN_FEISHU_APP_SECRET"],
-        },
-    )
+    auth = post("auth/v3/tenant_access_token/internal", json=_feishu_upload_credentials())
     token = auth.get("tenant_access_token")
     if not isinstance(token, str) or not token:
         raise ValueError("Feishu returned no tenant access token")
@@ -301,7 +320,10 @@ class WorkflowNotifier:
             )
         image = None
         evaluate = record.stages.get(StageName.EVALUATE.value)
-        if evaluate and os.getenv("NEPTRAIN_FEISHU_APP_ID") and os.getenv("NEPTRAIN_FEISHU_APP_SECRET"):
+        if evaluate and (
+            _feishu_credentials_path().is_file()
+            or (os.getenv("NEPTRAIN_FEISHU_APP_ID") and os.getenv("NEPTRAIN_FEISHU_APP_SECRET"))
+        ):
             chart = evaluate.artifacts.get("eval_parity_chart")
             digest = evaluate.artifact_hashes.get("eval_parity_chart")
             if chart and digest:

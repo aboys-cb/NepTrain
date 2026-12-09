@@ -405,7 +405,7 @@ notifications:
     timeout_seconds: 5
 ```
 
-要在每代汇总卡片中附上本代 `05_evaluate/plots/evaluation-parity.png`，请在运行控制器的环境中设置 `NEPTRAIN_FEISHU_APP_ID` 和 `NEPTRAIN_FEISHU_APP_SECRET`。使用已启用机器人能力并获授权限 `im:resource` 的飞书自建应用上传图片，卡片仍发往现有群机器人 webhook。仅配置 webhook、当代没有图或上传失败时，发送文字摘要。
+要在每代汇总卡片中附上本代 `05_evaluate/plots/evaluation-parity.png`，请在控制器账号的 `~/.config/neptrain/feishu.json` 中填写字符串字段 `app_id` 和 `app_secret`，目录权限设为 `700`，文件权限设为 `600`。通知模块仅在上传时读取凭据，Slurm 作业环境不会继承文件中的密钥。使用已启用机器人能力并获授权限 `im:resource` 的飞书自建应用上传图片，卡片仍发往现有群机器人 webhook。仅配置 webhook、当代没有图或上传失败时，发送文字摘要。
 
 `neptrain doctor --project project.yaml --check-notifications` 会真实发送测试消息。正式通知覆盖成功启动和恢复、
 主动暂停或停止、阶段重算、每代进度、故障和最终完成；正常恢复不会显示为停滞。
