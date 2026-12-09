@@ -20,8 +20,9 @@ from NepTrain.workflow.scenario import (
     ScenarioProgress,
     all_active_scenarios_production_ready,
     update_scenario_progress,
+    plan_generation_attempts,
 )
-from NepTrain.workflow.state import StageName
+from NepTrain.workflow.state import PauseReason, StageName
 from . import StageContext, StageOutcome
 
 
@@ -153,6 +154,16 @@ def run_evaluate_stage(
         else []
     )
     all_md_ok = all(bool(a.get("completed")) for a in attempts_list)
+    if not all_md_ok and ctx.config.workflow.convergence:
+        minimum = ctx.config.workflow.convergence.production_min_successful_replicas
+        if minimum:
+            by_scenario = {}
+            for attempt in attempts_list:
+                by_scenario.setdefault(attempt["scenario_id"], []).append(attempt)
+            all_md_ok = all(all(a.get("completed") for a in rows) or
+                            (all(a.get("stage_level") == "production_ready" for a in rows) and
+                             len({a["replica"] for a in rows if a.get("completed")}) >= minimum)
+                            for rows in by_scenario.values())
 
     # Single-pass prediction reused for BOTH convergence assessment AND parity scatter plots!
     cached_pred: dict[str, Any] = dict(precomputed_predictions) if precomputed_predictions is not None else {}
@@ -201,6 +212,10 @@ def run_evaluate_stage(
         elif baseline_scenarios:
             cur.consecutive_failures = 0
             cur.last_failure_reason = ""
+        if sid in ctx.released_scenarios:
+            cur.diagnosis = {}
+            cur.consecutive_failures = 0
+            cur.last_failure_reason = ""
         progress_map[sid] = cur
     evidence_ok = (
         prelim.acquisition_accepted is True
@@ -215,9 +230,20 @@ def run_evaluate_stage(
         attempt_coverage=attempt_coverage,
         evidence_accepted=evidence_ok,
     )
+    from .diagnosis import apply_diagnosis
+    paused = apply_diagnosis(ctx, updated_progress, attempts_list, labeled_frames, cached_pred,
+                             active_model_sha, evidence_ok, select_report)
     prod_ready = all_active_scenarios_production_ready(
         updated_progress, ctx.config, muted_scenarios=ctx.muted_scenarios
     )
+
+    if paused and not prod_ready:
+        remaining, _ = plan_generation_attempts(ctx.config, generation=ctx.generation + 1,
+                history={sid: rec.to_dict() for sid, rec in updated_progress.items()}, muted_scenarios=ctx.muted_scenarios)
+        if remaining:
+            paused = []
+    elif prod_ready:
+        paused = []
 
     # Step 4: Final convergence assessment with post-evidence production_ready!
     assessment = assess_new_labels(
@@ -305,4 +331,6 @@ def run_evaluate_stage(
     return StageOutcome(
         artifacts=artifacts,
         metrics=report_payload,
+        pause_reason=PauseReason.MD_REPEATED_FAILURE.value if paused else None,
+        pause_detail="Inspect MD diagnosis in maturity.json: " + ", ".join(paused) if paused else "",
     )

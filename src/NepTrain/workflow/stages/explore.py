@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
 from ase import Atoms
 
 from NepTrain.backends.md.run import MdError
+from NepTrain.runtime.content_addressing import file_sha256
 from NepTrain.runtime.persistence import atomic_write_json, staged_output
 from NepTrain.scientific.candidate_pool import is_candidate_frame_usable
 from NepTrain.scientific.composition import reduced_composition
@@ -20,6 +22,7 @@ from NepTrain.workflow.scenario import (
     plan_generation_attempts,
     update_scenario_progress,
 )
+from NepTrain.workflow.restart import restart_source
 from NepTrain.workflow.state import PauseReason, StageName
 from . import StageContext, StageOutcome
 
@@ -82,7 +85,7 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
     planned, progress = plan_generation_attempts(
         ctx.config,
         generation=ctx.generation,
-        history=prev_history,
+        history=prev_history, released_scenarios=ctx.released_scenarios,
         muted_scenarios=ctx.muted_scenarios,
         finalization=is_final,
     )
@@ -107,12 +110,15 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
                 "scenarios": {k: v.to_dict() for k, v in progress.items()},
             },
         )
+        paused = [sid for sid, r in progress.items() if r.diagnosis.get("status") == "paused_for_diagnosis"
+                  and sid not in ctx.muted_scenarios]
         return StageOutcome(
             artifacts={"plan": plan_file, "maturity": maturity_file},
             metrics={"attempt_count": 0, "candidate_count": 0, "production_ready": ready},
-            pause_reason=PauseReason.COVERAGE_EXHAUSTED.value,
+            pause_reason=PauseReason.MD_REPEATED_FAILURE.value if paused else PauseReason.COVERAGE_EXHAUSTED.value,
             pause_detail=(
-                "All active scenarios reached production_ready." if ready
+                "Release diagnosed scenarios with --release-scenario: " + ", ".join(paused) if paused
+                else "All active scenarios reached production_ready." if ready
                 else "No active sampling attempts remain in the current configuration."
             ),
         )
@@ -126,9 +132,29 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
     runs_root = stage_dir / "runs"
     runs_root.mkdir(parents=True, exist_ok=True)
 
+    previous, _ = restart_source(stage_dir, ctx.workspace.root)
+    completed = {}
+    if previous and (previous / "attempts.json").is_file():
+        completed = {r["attempt_id"]: r for r in json.loads((previous / "attempts.json").read_text())["attempts"]
+                     if r.get("completed") and r.get("trajectory_file")}
     for attempt in planned:
         _, seed_atoms = route_structs[attempt.route_id][attempt.structure_index]
         run_dir = runs_root / attempt.display_name
+        old = completed.get(attempt.attempt_id)
+        saved_dir = previous / "runs" / attempt.display_name if previous else None
+        receipt = saved_dir / "completed.json" if saved_dir else None
+        if receipt and receipt.is_file():
+            old = json.loads(receipt.read_text())
+        if old and all(old.get(k) == v for k, v in attempt.to_dict().items()):
+            original = Path(old["trajectory_file"])
+            if original.is_relative_to(run_dir):
+                rel = original.relative_to(run_dir)
+                saved = previous / "runs" / attempt.display_name
+                if ((saved / rel).is_file() and (not old.get("trajectory_sha256")
+                        or file_sha256(saved / rel) == old["trajectory_sha256"])):
+                    shutil.copytree(saved, run_dir, dirs_exist_ok=True, copy_function=shutil.copyfile)
+                    attempts_report.append(old)
+                    continue
         try:
             res = ctx.runtime.run_md_attempt(
                 config=ctx.config,
@@ -176,9 +202,13 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
             **attempt.to_dict(),
             "run_dir": str(run_dir.relative_to(ctx.workspace.root)),
             "completed": bool(res.get("completed")),
+            "diagnostic": res.get("diagnostic", {}),
             "failure_reason": str(res.get("failure_reason", "")),
             "trajectory_file": res.get("trajectory_file"),
         }
+        if row["completed"] and row["trajectory_file"] and Path(row["trajectory_file"]).is_file():
+            row["trajectory_sha256"] = file_sha256(row["trajectory_file"])
+            atomic_write_json(run_dir / "completed.json", row)
         attempts_report.append(row)
     attempts_file = atomic_write_json(
         stage_dir / "attempts.json",
@@ -229,7 +259,7 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
     # certification before selection, labeling, coverage, and evaluation complete!
     failure_checked, diagnosis_needed = update_scenario_progress(
         progress,
-        [r for r in attempts_report if not r["completed"]],
+        attempts_report,
         active_model_sha256=str(active_model_sha or ""),
         config=ctx.config,
         evidence_accepted=False,

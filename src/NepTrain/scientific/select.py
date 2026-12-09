@@ -13,7 +13,7 @@ import numpy as np
 
 from NepTrain import NepTrainError
 from NepTrain.runtime.persistence import atomic_write_json
-from .data import compatible_dft_reference, known_labeled_structure_ids, structure_id
+from .data import compatible_dft_reference, known_labeled_structure_ids, matching_structure_id
 from .descriptors import (
     ELEMENTWISE_MEAN_STD,
     GLOBAL_MEAN,
@@ -154,7 +154,7 @@ def resolve_selection_threshold(
     kept_idx: list[int] = []
     filtered_cands: list[Atoms] = []
     seen: set[str] = set()
-    ids = map(structure_id, candidates) if _candidate_ids is None else _candidate_ids
+    ids = (matching_structure_id(f, known_ids) for f in candidates) if _candidate_ids is None else _candidate_ids
     for i, (f, sid) in enumerate(zip(candidates, ids, strict=True)):
         if sid in known_ids or sid in seen:
             continue
@@ -188,6 +188,8 @@ def select_structures(
     novelty: float | str = "auto",
     reduction: str = GLOBAL_MEAN,
     element_count_quotas: Mapping[str, int] | None = None,
+    source_strata: Sequence[str] | None = None,
+    rejected_out: str | Path | None = None,
     filter_unreasonable: bool = False,
     min_distance_factor: float = 0.6,
     seed: int = 0,
@@ -207,18 +209,22 @@ def select_structures(
     kept_indices: list[int] = []
     filtered_candidates: list[Atoms] = []
     seen_ids: set[str] = set()
-    ids = map(structure_id, candidates) if _candidate_ids is None else _candidate_ids
+    ids = (matching_structure_id(f, known_ids) for f in candidates) if _candidate_ids is None else _candidate_ids
     filtered_ids: list[str] = []
+    rejected = []
     for idx, (frame, sid) in enumerate(zip(candidates, ids, strict=True)):
         if sid in known_ids or sid in seen_ids:
             continue
         if filter_unreasonable and not is_structure_reasonable(frame, min_distance_factor):
+            rejected.append(frame)
             continue
         seen_ids.add(sid)
         kept_indices.append(idx)
         filtered_candidates.append(frame)
         filtered_ids.append(sid)
 
+    if rejected_out is not None:
+        write_extxyz(rejected_out, rejected)
     cand_ids = tuple(filtered_ids)
     if candidate_descriptors is None or reference_descriptors is None:
         all_elements = descriptor_elements([*references, *filtered_candidates])
@@ -267,6 +273,8 @@ def select_structures(
         str(f.info.get("scenario_id") or f.info.get("route_id") or "default")
         for f in filtered_candidates
     )
+    if source_strata is not None:
+        strata = tuple(source_strata[i] for i in kept_indices)
     filtered_missing: list[bool] | None = (
         [bool(extra_missing[orig_idx]) for orig_idx in kept_indices]
         if extra_missing is not None
@@ -337,6 +345,10 @@ def select_structures(
         "reference_count": len(references),
         "selected_count": len(selected_frames),
         "selected_ids": list(selected_ids),
+        "novel_pre_failure_attempts": sorted({str(f.info.get("scenario_attempt_id") or f.info.get("attempt_id"))
+              for f, novelty in zip(selected_frames, fps_res.selected_novelty)
+              if f.info.get("md_window") == "pre_failure" and novelty > threshold
+              and (f.info.get("scenario_attempt_id") or f.info.get("attempt_id"))}),
         "selected_indices": list(orig_indices),
         "novelty_threshold": threshold,
         "max_novelty": max_nov,
@@ -367,7 +379,7 @@ def select_structures(
 
 
 def select_from_files(
-    candidates_path: str | Path,
+    candidates_path: str | Path | Sequence[str | Path],
     *,
     base_path: str | Path | None = None,
     output_path: str | Path,
@@ -378,11 +390,30 @@ def select_from_files(
     out = Path(output_path).expanduser()
     if out.exists() and not force:
         raise SelectionError(f"output already exists: {out} (pass --force to overwrite)")
-    cand_frames = read_structures(candidates_path, exclude_output=out)
+    from .structures import iter_structure_file
+    paths = [candidates_path] if isinstance(candidates_path, (str, Path)) else candidates_path
+    cand_frames, strata = [], []
+    for path in map(Path, paths):
+        files = sorted({p for pat in ("*.xyz", "*.extxyz", "*.vasp", "POSCAR*")
+                        for p in path.rglob(pat) if p.is_file()}) if path.is_dir() else [path]
+        for src in files:
+            if src.resolve() == out.resolve():
+                if path.is_dir():
+                    continue
+                raise SelectionError(f"input and output refer to the same file: {src}")
+            for frame in iter_structure_file(src):
+                cand_frames.append(frame)
+                tags = [f"{tag}={frame.info[key]}" for tag, key in
+                        (("W", "md_window"), ("R", "route_id"), ("T", "temperature"), ("P", "pressure"))
+                        if key in frame.info]
+                strata.append("|".join(tags) or f"source={src.name}")
+    if not cand_frames:
+        raise SelectionError("no candidate structures found")
     ref_frames = read_structures(base_path, allow_empty=True) if base_path else []
     return select_structures(
         cand_frames,
         references=ref_frames,
+        source_strata=strata,
         output_path=out,
         **kwargs,
     )

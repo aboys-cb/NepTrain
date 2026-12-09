@@ -190,12 +190,14 @@ def dispatch_label(
     device: str = "auto",
     precision: str = "float32",
     n_cpu: int = 1,
+    teacher_profile: str = "ordinary",
     flat_single_case: bool = False,
 ) -> LabelResult:
     spec = registry.labeling(backend)
     effective_backend = "model" if spec.kind == "teacher" else backend
     settings: dict[str, Any] = {
         "n_cpu": max(1, int(n_cpu)),
+        "profile": teacher_profile,
         "use_gamma": bool(gamma_centered),
         "kpoint_mode": str(kpoint_mode),
         "flat_single_case": bool(flat_single_case),

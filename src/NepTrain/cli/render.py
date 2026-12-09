@@ -331,6 +331,13 @@ def _render_workflow_status(data: Mapping[str, Any], *, color: bool) -> str:
         for act in actions:
             lines.append(f"  {_style('$', _DIM, enabled=color)} {act}")
 
+    if data.get("config_error"):
+        lines.append(f"Invalid project draft: {data['config_error']}")
+    for problem in data.get("verification_errors", ()):
+        lines.append(f"Artifact verification failed: {problem}")
+    if data.get("show_history"):
+        for item in data.get("recent_evaluations", ()):
+            lines.append(f"g{item['generation']:03d}: {item['metrics']}")
     return "\n".join(lines)
 
 
@@ -351,6 +358,7 @@ def _render_workflow_lifecycle(data: Mapping[str, Any], *, color: bool) -> str:
                 ("Root", data.get("root")),
                 ("Generation", gen_txt),
                 ("Stage", data.get("stage")),
+                ("History", data.get("archive")),
                 ("Controller PID", data.get("controller_pid")),
                 ("Detail", data.get("detail")),
             ],
@@ -361,12 +369,12 @@ def _render_workflow_lifecycle(data: Mapping[str, Any], *, color: bool) -> str:
     changes = list(data.get("config_changes") or [])
     if changes:
         lines.append("")
-        lines.append(_section("Adopted Config Changes", color=color))
+        lines.append(_section("Config Changes", color=color))
         for ch in changes:
             if isinstance(ch, Mapping):
                 path = ch.get("path") or ch.get("field") or "?"
-                old = ch.get("old")
-                new = ch.get("new")
+                old = ch.get("before", ch.get("old"))
+                new = ch.get("after", ch.get("new"))
                 lines.append(f"  - {path}: {old!r} -> {new!r}")
             else:
                 lines.append(f"  - {ch}")
@@ -381,6 +389,12 @@ def _render_workflow_lifecycle(data: Mapping[str, Any], *, color: bool) -> str:
         lines.append(_section("Monitor", color=color))
         lines.append(f"  {_style('$', _DIM, enabled=color)} neptrain workflow status {root} --jobs")
 
+    if initial := data.get("initial_sampling"):
+        lines.append(f"First wave: {initial['trajectories']} trajectories; selection budget "
+                     f"{initial['max_selected']} + {initial['max_extra_selected']} extra.")
+    for attempt in data.get("sampling_preview", ()):
+        lines.append(f"{attempt['route']} / {attempt['structure']} / {attempt['temperature']:g} K / "
+                     f"{attempt['steps']} steps / replica {attempt['replica']} / {attempt['target']}")
     return "\n".join(lines)
 
 

@@ -123,6 +123,7 @@ class StageRun:
     attempt: int = 1
     tasks: list[TaskItem] = field(default_factory=list)
     started_at: str = field(default_factory=utc_now)
+    submission_limit: int | None = None
     input_checkpoint_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -131,6 +132,7 @@ class StageRun:
             "stage": self.stage,
             "attempt": self.attempt,
             "started_at": self.started_at,
+            "submission_limit": self.submission_limit,
             **({"input_checkpoint_sha256": self.input_checkpoint_sha256} if self.input_checkpoint_sha256 else {}),
             "tasks": [t.to_dict() for t in self.tasks],
         }
@@ -142,6 +144,7 @@ class StageRun:
             stage=str(data["stage"]),
             attempt=int(data.get("attempt", 1)),
             started_at=str(data.get("started_at", utc_now())),
+            submission_limit=data.get("submission_limit"),
             input_checkpoint_sha256=data.get("input_checkpoint_sha256"),
             tasks=[TaskItem.from_dict(t) for t in data.get("tasks", ())],
         )

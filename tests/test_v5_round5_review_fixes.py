@@ -188,6 +188,8 @@ def test_r5_1_label_project_inherits_protocol_and_allows_cli_override(
                 "backend": "vasp",
                 "input_path": "./INCAR",
                 "resource_path": str(pot_dir),
+                "structures_per_job": 3,
+                "max_concurrent": 5,
                 "potcar_manifest_path": "./vasp-resources.json",
                 "constrained_elements": ["Fe"],
                 "kpoint_mode": "explicit",
@@ -229,6 +231,8 @@ def test_r5_1_label_project_inherits_protocol_and_allows_cli_override(
     )
     assert rc == 0
     call = captured[-1]
+    assert call["structures_per_job"] == 3
+    assert call["max_concurrent"] == 5
     assert call["backend"] == "vasp"
     assert Path(call["input_file"]).resolve() == incar.resolve()
     assert Path(call["resource_dir"]).resolve() == pot_dir.resolve()
@@ -250,6 +254,8 @@ def test_r5_1_label_project_inherits_protocol_and_allows_cli_override(
             str(proj),
             "--input-file",
             str(override_incar),
+            "--structures-per-job", "2",
+            "--max-concurrent", "4",
             "--constrained-elements",
             "Fe",
             "Co",
@@ -261,6 +267,8 @@ def test_r5_1_label_project_inherits_protocol_and_allows_cli_override(
     assert rc2 == 0
     call2 = captured[-1]
     assert Path(call2["input_file"]).resolve() == override_incar.resolve()
+    assert call2["structures_per_job"] == 2
+    assert call2["max_concurrent"] == 4
     assert call2["constrained_elements"] == ("Fe", "Co")
     assert call2["hubbard"] == {"Fe": {"L": 2, "U": 4.0, "J": 0.5}}
 
@@ -270,11 +278,11 @@ def test_r5_1_label_project_inherits_protocol_and_allows_cli_override(
 # ---------------------------------------------------------------------------
 
 
-def test_r5_2_md_rejects_ambiguous_pressure_flag_and_requires_pressure_gpa():
+def test_md_rejects_mixing_backend_native_pressure_and_pressure_gpa():
     parser = _build_parser()
     with pytest.raises(SystemExit) as exc:
         parser.parse_args(
-            ["md", "in.xyz", "--model", "nep.txt", "--pressure", "1", "--ensemble", "npt", "-o", "out.xyz"]
+            ["md", "in.xyz", "--model", "nep.txt", "--pressure", "1", "--pressure-gpa", "2", "--ensemble", "npt", "-o", "out.xyz"]
         )
     assert exc.value.code == 2
 
@@ -937,3 +945,42 @@ def test_r5_11_and_12_default_workflow_dir_uses_id_and_rejects_unreachable_prod_
     )
     with pytest.raises(ConfigError, match="production_temperatures.*temperature_path"):
         load_project_config(bad_proj)
+
+
+def test_workflow_packs_equal_md_steps_before_mixing_remainders(tmp_path, monkeypatch):
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    project = _make_minimal_project(
+        tmp_path / "seed",
+        target_cfg={"local": {"executor": "process"}, "md": {"executor": "slurm", "tasks_per_job": 2}},
+        stage_targets={"sampling": "md"},
+    )
+    root = tmp_path / "wf"
+    prepare_workflow(project, root)
+    workspace = WorkflowWorkspace.locate(root)
+    target = load_project_config(workspace.project_file).execution.target_for_stage("sampling")
+    executor = SlurmExecutor(target)
+    controller = WorkflowController(workspace, executor_factory=lambda target: executor)
+    monkeypatch.setattr(executor.scheduler, "submit", lambda path: "902")
+    monkeypatch.setattr(executor, "inspect_many", lambda handles: {
+        handle.task_id: TaskStatus("running") for handle in handles
+    })
+    state = workspace.state_store.load_state()
+    steps = [100, 1000, 400, 1000, 410, 50, 1000]
+    items = []
+    for i, count in enumerate(steps):
+        bundle = workspace.tasks_dir / f"md-{i}"
+        bundle.mkdir(parents=True)
+        items.append(TaskItem(bundle.name, bundle.name, "md", str(bundle),
+                              payload={"attempt": {"steps": count, "seed": i}}))
+    state.active_run = StageRun(generation=1, stage=StageName.EXPLORE.value, tasks=items)
+    controller._tick_active_run(state, None)
+
+    saved = workspace.state_store.load_state().active_run.tasks
+    assert [task.payload["attempt"]["seed"] for task in saved] == list(range(len(steps)))
+    groups = {}
+    for task in saved:
+        index = task.payload["array_index"]
+        assert task.handle["job_id"] == f"902_{index}"
+        assert task.handle["local_bundle"] == task.bundle_dir
+        groups.setdefault(index, []).append(task.payload["attempt"]["steps"])
+    assert groups == {1: [1000, 1000], 2: [400, 410], 3: [100, 50], 4: [1000]}

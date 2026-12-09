@@ -111,6 +111,11 @@ NepTrain 的 XYZ 数据集统一使用 GPUMD 行序，九个胞 virial 分量的
 
 ## 独立运行一个步骤
 
+`neptrain md structures.xyz --project project.yaml --route heating --maturity long_stable`
+沿用该路线的温度、步数、模板和执行目标。路线唯一时可省略 `--route`。
+`neptrain train train.xyz --project project.yaml` 沿用项目训练配置。
+两条命令都可用 `--target` 或显式科学参数覆盖本次运行。
+
 ### 训练
 
 ```bash
@@ -306,6 +311,10 @@ neptrain task cancel runs/label-...
 `next_action`。
 
 ## 自动 workflow
+
+标注中断后用 `neptrain workflow restart workflow --from label --tasks failed --dry-run` 预览。
+去掉 `--dry-run` 后复用输入匹配的成功分片，重跑其余分片。`--tasks all` 可重算整组。
+Layout v5 将被回退的阶段、后续代和旧 ledger 存入 `.neptrain/history/restart-*/`。
 
 创建一个严格的 schema-v8 项目：
 

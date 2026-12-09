@@ -120,7 +120,13 @@ class WorkflowWorkspace:
             raise WorkflowError(
                 f"unsupported workflow layout version at {candidate}: expected v{LAYOUT_VERSION}"
             )
-        return cls(candidate)
+        ws = cls(candidate)
+        if (ws.internal_dir / "restart.json").is_file():
+            from .restart import finish_rewind
+            from NepTrain.runtime.persistence import file_lock
+            with file_lock(ws.control_lock):
+                finish_rewind(ws)
+        return ws
 
     # Top-level directories
     @property
@@ -174,6 +180,9 @@ class WorkflowWorkspace:
 
     @property
     def tasks_dir(self) -> Path:
+        epoch = self.internal_dir / "task-epoch"
+        if epoch.is_file():
+            return self.internal_dir / "attempts" / epoch.read_text().strip() / "tasks"
         return self.internal_dir / "tasks"
 
     @property

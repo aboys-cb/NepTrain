@@ -12,6 +12,11 @@ Slurm 任务默认提交后返回；需要等待产物再执行下一步时，�
 
 ## 训练
 
+已有项目时，`neptrain train train.xyz --project project.yaml` 使用 `training.config_path`、
+`backend`、`test_path`、`response_path`、`device`、`torch_backend`、`precision` 和
+`use_compile`。例如 `--no-compile` 会覆盖项目中的 `true`。
+项目文件里的相对路径从 YAML 所在目录解析，命令行给出的相对路径从当前目录解析。
+
 ```bash
 neptrain train train.xyz \
   --backend torchnep \
@@ -53,6 +58,13 @@ Slurm 训练 target 设置 `gpus_per_node: 4`，并在 `directives` 中设置 `-
 
 ## 批量 MD
 
+例如 `neptrain md starts.xyz --project project.yaml --route heating --maturity long_stable -o md.xyz`。
+该命令对指定路线的每个温度运行一次 `long_stable` 对应的步数。省略 `--maturity` 时使用
+`smoke_passed`。执行目标依次取 `--target`、`execution.sampling_route_targets`、
+采样阶段目标和项目默认目标。`--pressure-gpa` 对所有后端使用 GPa；旧写法
+`--pressure` 在 LAMMPS metal 中使用 bar，在 GPUMD 中使用 GPa。例如 LAMMPS 的
+`--pressure 10000` 与 `--pressure-gpa 1` 等价，两者只能选一个。
+
 ```bash
 neptrain md structures/ \
   --backend lammps \
@@ -60,12 +72,11 @@ neptrain md structures/ \
   --temperature 300 500 700 \
   --steps 100000 \
   --project project.yaml \
-  --target cpu \
   --max-concurrent 12 \
   -o trajectories.xyz
 ```
 
-Slurm target 会将“结构 × 温度”展开成带并发上限的 job array。
+当 `execution.stage_targets.sampling` 指向 Slurm 时，每个“结构 × 温度”组合运行一条轨迹。它们共享本次命令的 `--steps`。`--max-concurrent` 限制同时运行的数组元素数，默认 20。若 target 配置 `tasks_per_job: 2`，每个数组元素最多同时跑两条轨迹。加上 `--wait` 后，命令等待所有轨迹成功，再按输入结构和温度顺序合并输出。
 
 GPUMD 使用同一个命令面：
 
@@ -77,7 +88,6 @@ neptrain md structures/ \
   --ensemble npt \
   --pressure-gpa 0 \
   --steps 100000 \
-  --seed 20260727 \
   -o trajectories.xyz
 ```
 
@@ -167,11 +177,12 @@ neptrain label selected.xyz \
   --resources /shared/potpaw_PBE \
   --potcar-manifest vasp-resources.json \
   --project project.yaml \
-  --target label \
   --structures-per-job 1 \
   --max-concurrent 20 \
-  -o labeled.xyz
+  --wait -o labeled.xyz
 ```
+
+当项目的 `execution.stage_targets.labeling` 指向 Slurm 时，`--structures-per-job` 指定每个标注任务顺序计算的结构数，`--max-concurrent` 限制同时运行的数组元素数。命令行参数优先于项目的 `labeling` 配置。所有分片成功后，`--wait` 按输入顺序合并输出。本地 process 模式仍顺序计算。
 
 `--resources` 只给出资源根目录，不足以锁定赝势版本。VASP 还必须提供
 `--potcar-manifest`；ABACUS 必须提供 `--resource-manifest`。manifest 逐文件记录
@@ -291,7 +302,14 @@ neptrain task cancel runs/label-...
 `sacct`；在有界 accounting grace 之后仍不可见才标记 `LOST` 并允许 retry，
 不会无限显示 RUNNING。
 
-手动任务目录只保留两层用户可见结构：
+新建异步任务默认保存在 `.neptrain-tasks/`，也可用 `--workdir` 命名。
+`operation.json` 记录提交回执，各分片的输入与结果在 `tasks/<task-id>/`。
+在共享文件系统上最后完成的 worker 发布输出；SSH target 由 `task status` 或
+`task wait` 收集。已发布文件丢失时可用同一命令重新生成。重试会沿用已成功
+分片的作业号，并按原输入顺序合并。对于独立选帧，`--min-distance` 与
+`--min-novelty` 均为描述符新颖度，短键过滤系数使用 `--min-distance-factor`。
+
+旧版手动任务仍按其原目录读取：
 
 ```text
 label-50/

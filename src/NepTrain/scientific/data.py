@@ -206,6 +206,24 @@ def compatible_dft_reference(frame, backend, protocol, *, receipt=None):
     return True
 
 
+def _signed_zero_id(frame: Atoms) -> str | None:
+    arrays = [np.asarray(frame.positions), np.asarray(frame.cell)]
+    arrays.extend(frame.arrays[k] for k in ("spin", "initial_magmoms") if k in frame.arrays)
+    if any(np.any(np.signbit(a) & (np.abs(a) <= 0.5e-8)) for a in arrays):
+        from NepTrain.core.scientific_data import structure_id as historical_id
+        return historical_id(frame)
+    return None
+
+
+def matching_structure_id(frame: Atoms, known: set[str]) -> str:
+    current = structure_id(frame)
+    if known and current not in known:
+        legacy = _signed_zero_id(frame)
+        if legacy in known:
+            return legacy
+    return current
+
+
 def known_labeled_structure_ids(frames: Iterable[Atoms]) -> set[str]:
     """Recognize both a label's final state and its persisted DFT input.
 
@@ -216,6 +234,9 @@ def known_labeled_structure_ids(frames: Iterable[Atoms]) -> set[str]:
     known: set[str] = set()
     for frame in frames:
         known.add(structure_id(frame))
+        legacy = _signed_zero_id(frame)
+        if legacy:
+            known.add(legacy)
         if INPUT_STRUCTURE_ID_KEY in frame.info:
             known.update(labeled_input_structure_ids([frame]))
     return known

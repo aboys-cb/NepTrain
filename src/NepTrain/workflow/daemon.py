@@ -78,7 +78,7 @@ def is_controller_running(workspace: WorkflowWorkspace) -> bool:
     return read_controller_pid(workspace) is not None
 
 
-def run_controller_foreground(workspace: WorkflowWorkspace, start_event: str | None = None) -> WorkflowState:
+def run_controller_foreground(workspace: WorkflowWorkspace, start_event: str | None = None, *, poll_interval: float | None = None) -> WorkflowState:
     """Acquire daemon lock first, write PID, handle SIGTERM cleanly, and run controller."""
     stop_event = threading.Event()
 
@@ -99,7 +99,7 @@ def run_controller_foreground(workspace: WorkflowWorkspace, start_event: str | N
                         return False
 
                 return controller.run_until_stop(should_stop=stop_event.is_set, stop_requested=requested_by_cli,
-                                                 start_event=start_event)
+                                                 start_event=start_event, poll_interval=poll_interval)
             finally:
                 workspace.controller_pid.unlink(missing_ok=True)
     finally:
@@ -107,7 +107,7 @@ def run_controller_foreground(workspace: WorkflowWorkspace, start_event: str | N
         signal.signal(signal.SIGINT, prev_int)
 
 
-def spawn_controller_background(workspace: WorkflowWorkspace, start_event: str | None = None) -> int:
+def spawn_controller_background(workspace: WorkflowWorkspace, start_event: str | None = None, *, poll_interval: float | None = None) -> int:
     """Spawn a detached background controller process and verify it started."""
     if is_controller_running(workspace):
         pid = read_controller_pid(workspace)

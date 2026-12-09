@@ -6,6 +6,10 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import shlex
+import json
+from NepTrain.config.schema import ProjectConfig
+from NepTrain import NepTrainError
+from NepTrain.runtime.content_addressing import file_sha256
 from typing import Any
 
 from NepTrain.config.loader import load_project_config
@@ -28,6 +32,9 @@ class WorkflowStatusReport:
     completed_generations: int
     latest_model: str | None
     latest_train: str | None
+    show_history: bool = False
+    config_error: str = ""
+    verification_errors: list[str] = field(default_factory=list)
     spin: bool = False
     muted_scenarios: list[str] = field(default_factory=list)
     recent_evaluations: list[dict[str, Any]] = field(default_factory=list)
@@ -40,17 +47,43 @@ class WorkflowStatusReport:
 
 
 def inspect_workflow_status(
-    workflow_dir: str | Path, *, include_jobs: bool = False
+    workflow_dir: str | Path, *, include_jobs: bool = False, details: bool = False, verify: bool = False
 ) -> WorkflowStatusReport:
     ws = WorkflowWorkspace.locate(workflow_dir)
-    cfg = load_project_config(ws.project_file, resolve_paths=True)
+    config_error = ""
+    try:
+        cfg = load_project_config(ws.project_file, resolve_paths=True)
+    except (NepTrainError, ValueError, OSError) as exc:
+        approved = json.loads((ws.internal_dir / "approved_config.json").read_text())
+        approved["labeling"].pop("content_hashes", None)
+        cfg = ProjectConfig.from_mapping(approved)
+        config_error = str(exc)
     state = ws.state_store.load_state()
     ledger = ws.state_store.load_ledger()
     pid = read_controller_pid(ws)
 
     evals: list[dict[str, Any]] = []
+    verification_errors = []
+    def check(key, path, digest):
+        try:
+            if path.is_file() and file_sha256(path) == digest:
+                return
+        except OSError as error:
+            verification_errors.append(f"{key}: {error}")
+            return
+        verification_errors.append(f"{key}: {path}")
+
+    manifest = ws.internal_dir / "input-hashes.json"
+    if verify and manifest.exists():
+        for relative, digest in json.loads(manifest.read_text()).items():
+            check(relative, ws.root / relative, digest)
     completed = 0
     for gen_num, rec in sorted(ledger.generations.items()):
+        if verify:
+            for stage in rec.stages.values():
+                for key, digest in stage.artifact_hashes.items():
+                    path = Path(stage.artifacts[key])
+                    check(f"g{gen_num:03d}/{stage.stage}/{key}", path, digest)
         if rec.complete:
             completed += 1
         ev = rec.stages.get(StageName.EVALUATE.value)
@@ -82,6 +115,7 @@ def inspect_workflow_status(
             )
             actions.append(f"neptrain workflow resume {ws.root}")
         elif state.pause_reason == "md_repeated_failure":
+            actions.append(f"neptrain workflow resume {ws.root} --release-scenario <scenario_id>")
             actions.append(f"neptrain workflow mute-scenario {ws.root} <scenario_id>")
             actions.append(f"neptrain workflow resume {ws.root}")
         else:
@@ -132,7 +166,8 @@ def inspect_workflow_status(
         latest_train=str(latest_train) if latest_train.exists() else None,
         spin=bool(cfg.md.spin),
         muted_scenarios=list(state.muted_scenarios),
-        recent_evaluations=evals[-5:],
+        recent_evaluations=evals if details else evals[-5:],
+        show_history=details, config_error=config_error, verification_errors=verification_errors,
         active_jobs=active_jobs,
         task_counts=dict(Counter(t.status for t in state.active_run.tasks)) if state.active_run else {},
         next_actions=actions,

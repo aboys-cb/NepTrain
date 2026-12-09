@@ -100,6 +100,7 @@ def _run_stage_explore(root: Path, payload: dict[str, Any], inputs: dict[str, Pa
         "completed": bool(res.completed),
         "failure_reason": str(res.failure_reason or ""),
         "requested_steps": int(payload["steps"]),
+        "diagnostic": res.diagnostic_timing(inputs.get("template.in")) if getattr(res, "health_report", None) else {},
     }
 
 

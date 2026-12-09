@@ -21,7 +21,7 @@ from NepTrain.scientific.coverage import (
     build_coverage,
     save_selected_anchors,
 )
-from NepTrain.scientific.data import dft_protocol_ids, structure_id
+from NepTrain.scientific.data import INPUT_STRUCTURE_ID_KEY, dft_protocol_ids, matching_structure_id, structure_id
 from NepTrain.scientific.descriptors import descriptor_elements
 from NepTrain.scientific.select import resolve_selection_threshold, select_structures
 from NepTrain.scientific.structures import iter_structure_file, read_structures
@@ -150,6 +150,8 @@ def _select_files(out_dir, payload, inputs, describe, seeds, cleanup):
         TemporaryDirectory(dir=scratch_root, prefix="neptrain-select-")
     )
 
+    persisted_ids = {f.info[INPUT_STRUCTURE_ID_KEY] for f in references if INPUT_STRUCTURE_ID_KEY in f.info}
+
     def descriptor_blocks():
         for batch in chain([first], stream):
             if route_ids is not None:
@@ -170,7 +172,7 @@ def _select_files(out_dir, payload, inputs, describe, seeds, cleanup):
                         step,
                     )
                 )
-                c_ids.append(structure_id(frame))
+                c_ids.append(matching_structure_id(frame, persisted_ids))
             # A species introduced late may change the runtime's descriptor basis.
             # In that case finish indexing, then recompute in the final common basis.
             if all(set(key).issubset(elements) for key in groups):

@@ -89,3 +89,4 @@ class StageContext:
     current_artifacts: Mapping[str, Path]
     muted_scenarios: tuple[str, ...] = ()
     consecutive_rollbacks: int = 0
+    released_scenarios: tuple[str, ...] = ()

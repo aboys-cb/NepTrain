@@ -64,7 +64,7 @@ def rewrite_torchnep_finetune_config(
     if finetune_lr is not None:
         target_lr = float(finetune_lr)
     elif finetune_lr_scale is not None:
-        base_lr = template_lr if template_lr is not None else DEFAULT_TORCHNEP_FINETUNE_LR
+        base_lr = template_lr if template_lr is not None else 0.01
         target_lr = base_lr * float(finetune_lr_scale)
     else:
         target_lr = DEFAULT_TORCHNEP_FINETUNE_LR

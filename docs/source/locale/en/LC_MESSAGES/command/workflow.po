@@ -1264,3 +1264,18 @@ msgstr "Run `neptrain workflow status workflow` to see the generation, stage, ca
 
 msgid "加 `--jobs` 最多展示 12 条任务明细，大批任务优先展示失败和待收集项。用 `--jobs --json` 查看全部明细，用 `--json` 查看完整故障原因。"
 msgstr "Use `--jobs` for up to 12 task details. Larger lists show failed and uncollected tasks first. Use `--jobs --json` for the full list and `--json` for the full error message."
+
+msgid "train → explore → select → label → evaluate → dataset\n"
+msgstr "train → explore → select → label → evaluate → dataset\n"
+
+msgid "`resume` 从已有记录继续执行。`workflow status workflow --details --verify` 显示代次历史并校验已提交产物的 SHA-256。 在 Layout v5 中，`restart --generation N` 可回退到已开始的旧代，省略时取当前代。 重启会把该代从指定阶段起的文件、后续整代、当时的配置、账本和已发布结果保存到 `.neptrain/history/restart-*/`。可在 `.neptrain/ledger.json` 的 `audit_log` 查到归档位置。 控制器须先停止。切换阶段或代次前用 `--dry-run` 核对，正式操作中断后，下次打开工作区会完成同一笔回退。"
+msgstr "Use `resume` to continue a saved run. `workflow status workflow --details --verify` shows the generation history and checks committed artifact hashes. In Layout v5, `restart --generation N` can rewind an earlier generation, or defaults to the current one. Displaced stages, later generations, configuration, ledger and published results are archived under `.neptrain/history/restart-*/`. The archive path is recorded in the `audit_log` of `.neptrain/ledger.json`. Stop the controller first and inspect the scope with `--dry-run`. If interrupted, reopening the workspace finishes the recorded rewind."
+
+msgid "预览列出本代将回退的阶段、后续代、配置变化及任务策略。对 `label` 或 `explore` 任务组，默认 `--tasks failed` 保留已验证结果，并尝试收集已完成但尚未取回的结果。正式重启以成功校验和收集的数量为准；需要重试的任务使用新 attempt。`--tasks all` 重建整组。重启点之前的阶段保留；旧执行记录及下游结果归档。仍在运行、清理或状态不明的作业会列出作业号和查询结果。"
+msgstr "The preview identifies the stages, later generations, configuration changes and task policy. For label and explore, the default `--tasks failed` reuses verified successful results and attempts to collect finished jobs. Unfinished tasks are submitted again. `--tasks all` rebuilds the group. Earlier stages are retained and displaced work is archived."
+
+msgid "集群故障导致取消长期停留在 `COMPLETING`，或无法确认旧任务退出时，可以显式使用 `--force` 放弃旧 attempt。旧任务记录和文件保留用于排查，新任务使用独立执行目录，旧任务迟到的结果不再用于当前流程。`--tasks failed` 仍保留已经收集的成功结果。"
+msgstr "If cancellation remains in COMPLETING or cannot be confirmed, explicitly pass `--force` to abandon the old attempt. Its records and files remain available for inspection. Replacement jobs have separate execution directories. Late results cannot replace new outputs. With `--tasks failed`, verified successes are still reused."
+
+msgid "Layout v5 使用各命令的 JSON 输出字段，例如恢复结果的 `root`、`generation` 和 `stage`。已有 Layout v4 工作区按原协议读写。旧版状态使用 `neptrain.workflow-status.v1`。运行与恢复使用 `neptrain.workflow-control.v1`，包含 `workflow_id`、`project`、`manifest` 和 `action`。重启、停止、扩代分别使用 `neptrain.workflow-restart.v1`、`neptrain.workflow-stop.v1`、`neptrain.workflow-extend.v1`。命令或参数被拒绝时返回码为 2，错误对象 `neptrain.workflow-error.v1` 包含 `command` 和 `error`。前台控制器已经运行并到达终态时，控制对象通过 `controller_exit_code` 报告控制器退出码。"
+msgstr "Layout v5 returns fields specific to each JSON command, including `root`, `generation` and `stage` for recovery. Existing Layout v4 workspaces keep their protocols, including `neptrain.workflow-status.v1` for status and `neptrain.workflow-control.v1` for run/resume. Restart, stop and extend retain their versioned control schemas. Rejected commands exit with status 2 and a `neptrain.workflow-error.v1` object containing `command` and `error`. Foreground control results report the controller exit code."

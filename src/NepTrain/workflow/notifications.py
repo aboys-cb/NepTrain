@@ -317,7 +317,15 @@ class WorkflowNotifier:
     def _run(self) -> None:
         assert self.config is not None
         try:
-            while (path := self._queue.get()) is not None:
+            while True:
+                try:
+                    path = self._queue.get(timeout=60)
+                except queue.Empty:
+                    for pending in sorted(self._pending.glob("*.json")):
+                        self._queue.put(pending)
+                    continue
+                if path is None:
+                    break
                 try:
                     with file_lock(self.state_file.with_suffix(".delivery.lock")):
                         if path.is_file():

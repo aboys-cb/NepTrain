@@ -79,6 +79,7 @@ local_scheme = "no-local-version"  # or "node-and-date"
 [tool.setuptools.package-data]
 "NepTrain.backends.labeling.vasp" = ["INCAR", "INCAR.deltaspin"]
 "NepTrain.backends.labeling.abacus" = ["INPUT"]
+"NepTrain.core.md" = ["templates/*.in"]
 "NepTrain.backends.md" = ["templates/*.in"]
 
 

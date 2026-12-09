@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import argparse
 import json
 from pathlib import Path
@@ -10,11 +11,12 @@ from typing import Any, Sequence
 
 from NepTrain import NepTrainError, __version__
 from NepTrain.config.loader import load_project_config
-from NepTrain.config.schema import ExecutionTarget, validated_poll_interval
+from NepTrain.config.schema import DEFAULT_MAX_CONCURRENT, MATURITY_STAGES, ExecutionTarget, ProjectConfig, TrainingConfig, validated_poll_interval
 from NepTrain.manual.runner import (
     cancel_manual_operation,
     inspect_manual_operation,
     manual_operation_logs,
+    retry_manual_operation,
     run_manual_label,
     run_manual_md,
     run_manual_train,
@@ -61,11 +63,27 @@ def _emit(payload: Any, *, as_json: bool, kind: str | None = None) -> None:
     print(format_output(payload, kind=kind, as_json=as_json, stream=sys.stdout))
 
 
-def _resolve_target(project_path: str | None, stage: str) -> ExecutionTarget | None:
-    if not project_path:
-        return None
-    cfg = load_project_config(project_path, resolve_paths=True)
-    return cfg.execution.target_for_stage(stage)
+def _resolve_target(cfg: ProjectConfig | None, stage: str, name: str | None = None,
+                    route_id: str | None = None) -> ExecutionTarget | None:
+    if name:
+        if cfg is None or name not in cfg.execution.targets:
+            raise NepTrainError(f"unknown target {name!r}; select a target from --project")
+        return cfg.execution.targets[name]
+    return cfg.execution.target_for_stage(stage, route_id=route_id) if cfg else None
+
+
+def _sampling_route(cfg: ProjectConfig | None, name: str | None):
+    if cfg:
+        routes = cfg.sampling.routes
+        if len(routes) == 1 and name is None:
+            return routes[0]
+        for route in routes:
+            if route.id == name:
+                return route
+        raise NepTrainError("select --route from: " + ", ".join(r.id for r in routes))
+    if name:
+        raise NepTrainError("--route requires --project")
+    return None
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -73,18 +91,30 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="neptrain",
         description="Composable NEP training, MD, structure labeling, selection, and active-learning workflows.",
     )
-    parser.add_argument("--version", action="version", version=f"NepTrain {__version__}")
+    parser.add_argument("-v", "--version", action="version", version=f"NepTrain {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ---- smoke ----
     p_smoke = sub.add_parser("smoke", help="Run deterministic Layout v5 workflow smoke verification")
-    p_smoke.add_argument("--profile", default="ordinary", help="Smoke profile (ordinary)")
+    p_smoke.add_argument("--iterations", type=int, default=0)
+    p_smoke.add_argument("--max-selected", type=int, default=8)
+    p_smoke.add_argument("--force", action="store_true")
+    p_smoke.add_argument("--seed", type=int, default=20260721)
+    p_smoke.add_argument("--profile", choices=("ordinary", "spin", "recovery"), default="ordinary", help="Smoke profile (ordinary)")
     p_smoke.add_argument("--workflow", action="store_true", help="Run full active-learning workflow smoke")
     p_smoke.add_argument("-o", "--output", default=None, help="Directory for smoke workspace")
     p_smoke.add_argument("--json", action="store_true", help="Emit JSON output")
 
     # ---- doctor ----
     p_doc = sub.add_parser("doctor", help="Validate project configuration and runtime dependencies")
+    p_doc.add_argument("--training-backend", choices=("torchnep", "gpumd"))
+    p_doc.add_argument("--md-backend", choices=("gpumd", "lammps"))
+    p_doc.add_argument("--inference-backend", choices=("auto", "cpu", "cuda"))
+    p_doc.add_argument("--lmp", default="lmp")
+    p_doc.add_argument("--mpiexec", default="mpirun")
+    p_doc.add_argument("--mpi-ranks", type=int, default=1)
+    p_doc.add_argument("--model")
+    p_doc.add_argument("--structure")
     p_doc.add_argument("--project", default=None, help="Path to project.yaml")
     p_doc.add_argument(
         "--check-notifications",
@@ -111,7 +141,7 @@ def _build_parser() -> argparse.ArgumentParser:
     wf_sub = p_wf.add_subparsers(dest="workflow_command", required=True)
 
     p_init = wf_sub.add_parser("init", help="Create a starter project.yaml and templates")
-    p_init.add_argument("--profile", choices=("local", "slurm"), default="local")
+    p_init.add_argument("--profile", choices=("local", "slurm"), default="slurm")
     p_init.add_argument("--md-backend", choices=("lammps", "gpumd"), default="lammps")
     p_init.add_argument("--ensemble", choices=("npt", "nvt"), default="npt")
     p_init.add_argument("--spin", action="store_true")
@@ -129,17 +159,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run = wf_sub.add_parser("run", help="Prepare and start a workflow")
     p_run.add_argument("target", help="Path to project.yaml or prepared workflow directory")
     p_run.add_argument("-o", "--output", default=None, help="Output workflow directory")
+    p_run.add_argument("--initial-training")
+    p_run.add_argument("--workflow-id")
+    p_run.add_argument("--poll-interval", type=float)
     p_run.add_argument("--prepare-only", action="store_true")
     p_run.add_argument("--foreground", action="store_true")
     p_run.add_argument("--json", action="store_true")
 
     p_st = wf_sub.add_parser("status", help="Inspect read-only workflow status")
     p_st.add_argument("workflow_dir")
+    p_st.add_argument("--verify", action="store_true")
+    p_st.add_argument("--details", action="store_true")
     p_st.add_argument("--jobs", action="store_true", help="Show up to 12 cached task details (all tasks with --json)")
     p_st.add_argument("--json", action="store_true")
 
     p_resm = wf_sub.add_parser("resume", help="Adopt project.yaml edits and resume workflow")
     p_resm.add_argument("workflow_dir")
+    p_resm.add_argument("--release-scenario", action="append", default=[])
+    p_resm.add_argument("--poll-interval", type=float)
     p_resm.add_argument("--foreground", action="store_true")
     p_resm.add_argument("--allow-protocol-change", action="store_true")
     p_resm.add_argument("--json", action="store_true")
@@ -168,7 +205,10 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("train", "explore", "select", "label", "evaluate", "dataset"),
         required=True,
     )
+    p_rst.add_argument("--force", action="store_true", help="Isolate a new attempt even if a cancellation is unconfirmed")
+    p_rst.add_argument("--tasks", choices=("failed", "all"), default="failed")
     p_rst.add_argument("--generation", type=int, default=None)
+    p_rst.add_argument("--poll-interval", type=float)
     p_rst.add_argument("--dry-run", action="store_true")
     p_rst.add_argument("--foreground", action="store_true")
     p_rst.add_argument("--allow-protocol-change", action="store_true")
@@ -188,16 +228,18 @@ def _build_parser() -> argparse.ArgumentParser:
     # ---- train ----
     p_tr = sub.add_parser("train", help="Train a standalone NEP model")
     p_tr.add_argument("train_file")
-    p_tr.add_argument("--backend", choices=("torchnep", "gpumd"), default="torchnep")
-    p_tr.add_argument("--config", required=True, help="Path to nep.in")
-    p_tr.add_argument("-o", "--output", required=True, help="Output nep.txt path")
-    p_tr.add_argument("--device", default="cuda")
-    p_tr.add_argument("--torch-backend", default="bmm")
-    p_tr.add_argument("--precision", default="float32")
-    p_tr.add_argument("--test-file", default=None)
+    p_tr.add_argument("--backend", choices=("torchnep", "gpumd"), default=None)
+    p_tr.add_argument("--config", help="Path to nep.in")
+    p_tr.add_argument("-o", "--output", default="./nep.txt", help="Output nep.txt path")
+    p_tr.add_argument("--device", default=None)
+    p_tr.add_argument("--torch-backend", default=None)
+    p_tr.add_argument("--precision", default=None)
+    p_tr.add_argument("--test-file", "--test", default=None)
     p_tr.add_argument("--response-file", default=None)
-    p_tr.add_argument("--restart-file", default=None)
-    p_tr.add_argument("--seed", type=int, default=20260721)
+    p_tr.add_argument("--restart-file", "--restart", default=None)
+    p_tr.add_argument("--seed", type=int, default=None)
+    p_tr.add_argument("--compile", dest="use_compile", action=argparse.BooleanOptionalAction, default=None)
+    p_tr.add_argument("--target")
     p_tr.add_argument("--project", default=None)
     p_tr.add_argument("--workdir", default=None)
     p_tr.add_argument("--wait", action="store_true")
@@ -208,14 +250,16 @@ def _build_parser() -> argparse.ArgumentParser:
     # ---- md ----
     p_md = sub.add_parser("md", help="Run standalone MD sampling")
     p_md.add_argument("structures")
-    p_md.add_argument("--backend", choices=("lammps", "gpumd"), default="lammps")
-    p_md.add_argument("--model", required=True)
-    p_md.add_argument("--temperature", type=float, nargs="+", default=[300.0])
-    p_md.add_argument(
+    p_md.add_argument("--backend", choices=("lammps", "gpumd"), default=None)
+    p_md.add_argument("--model", default="./nep.txt")
+    p_md.add_argument("--temperature", type=float, nargs="+", default=None)
+    pressure = p_md.add_mutually_exclusive_group()
+    pressure.add_argument("--pressure", type=float, help="Backend-native pressure (bar for LAMMPS, GPa for GPUMD)")
+    pressure.add_argument(
         "--pressure-gpa",
         dest="pressure_gpa",
         type=float,
-        default=0.0,
+        default=None,
         help="Target pressure in GPa (automatically converted to bar for LAMMPS)",
     )
     p_md.add_argument(
@@ -224,12 +268,25 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="MD ensemble (defaults to npt when --pressure-gpa != 0, else nvt)",
     )
-    p_md.add_argument("--steps", type=int, default=10000)
+    p_md.add_argument("--steps", type=int, default=None)
     p_md.add_argument("--timestep", type=float, default=0.001)
-    p_md.add_argument("--spin", action="store_true")
+    p_md.add_argument("--spin", action=argparse.BooleanOptionalAction, default=None)
+    p_md.add_argument("--route")
+    p_md.add_argument("--target")
+    p_md.add_argument("--maturity", choices=MATURITY_STAGES, default=MATURITY_STAGES[0])
+    p_md.add_argument("--inference-backend", choices=("auto", "cpu", "cuda"))
+    p_md.add_argument("--seed", type=int)
+    p_md.add_argument("--spin-temperature", type=float)
+    p_md.add_argument("--mpi-ranks", type=int)
+    p_md.add_argument("--lmp")
+    p_md.add_argument("--mpiexec")
+    p_md.add_argument("--pre-failure-frames", type=int)
+    p_md.add_argument("--bad-tail-frames", type=int)
     p_md.add_argument("--template", default=None)
-    p_md.add_argument("-o", "--output", required=True)
+    p_md.add_argument("-o", "--output", default="./trajectory.xyz")
     p_md.add_argument("--project", default=None)
+    p_md.add_argument("--max-concurrent", type=int, default=DEFAULT_MAX_CONCURRENT,
+                      help="Maximum concurrent Slurm array elements (default: %(default)s)")
     p_md.add_argument("--workdir", default=None)
     p_md.add_argument("--wait", action="store_true")
     p_md.add_argument("--poll-interval", type=float, default=5.0)
@@ -238,35 +295,53 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # ---- select ----
     p_sel = sub.add_parser("select", help="Select diverse representative structures via FPS")
-    p_sel.add_argument("candidates")
-    p_sel.add_argument("--base", default=None, help="Existing training dataset to exclude/warm-start")
-    p_sel.add_argument("--nep", default=None, help="NEP model file (uses SOAP if omitted)")
-    p_sel.add_argument("--max-selected", type=int, default=32)
-    p_sel.add_argument("--novelty", default="auto")
-    p_sel.add_argument("--reduction", choices=("global_mean", "elementwise_mean_std"), default="global_mean")
-    p_sel.add_argument("--min-distance", type=float, default=0.6)
+    p_sel.add_argument("candidates", nargs="+")
+    p_sel.add_argument("--base", "-base", default=None, help="Existing training dataset to exclude/warm-start")
+    p_sel.add_argument("--nep", "-nep", default=None, help="NEP model file (uses SOAP if omitted)")
+    p_sel.add_argument("--max-selected", "-max", type=int, default=20)
+    p_sel.add_argument("--novelty", "--min-novelty", "--min-distance", "--min_distance", "-d", default="0.01")
+    p_sel.add_argument("--reduction", "--descriptor-reduction", choices=("global_mean", "elementwise_mean_std"), default="global_mean")
+    p_sel.add_argument("--min-distance-factor", type=float, default=0.6)
+    p_sel.add_argument("--filter", "-f", type=float, nargs="?", const=0.6)
+    p_sel.add_argument("--rejected-out")
+    p_sel.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
+    p_sel.add_argument("--r-cut", "--r_cut", "-r", type=float, default=6.0)
+    p_sel.add_argument("--n-max", "--n_max", "-n", type=int, default=8)
+    p_sel.add_argument("--l-max", "--l_max", "-l", type=int, default=6)
     p_sel.add_argument("--filter-unreasonable", action="store_true")
-    p_sel.add_argument("-o", "--output", "--out", dest="output", required=True)
+    p_sel.add_argument("-o", "--output", "--out", dest="output", default="./selected.xyz")
     p_sel.add_argument("--report", default=None)
     p_sel.add_argument("--force", action="store_true")
     p_sel.add_argument("--json", action="store_true")
 
     # ---- label ----
-    p_lb = sub.add_parser("label", help="Label structures with VASP, ABACUS, or teacher models")
+    p_lb = sub.add_parser("label", aliases=["dft"], help="Label structures with VASP, ABACUS, or teacher models")
     p_lb.add_argument("structures")
     p_lb.add_argument(
         "--backend",
-        choices=("vasp", "abacus", "mace", "deepmd", "tace", "model"),
+        choices=("vasp", "abacus", "mace", "deepmd", "tace", "model", "toy"),
         default=None,
     )
     p_lb.add_argument("--input-file", default=None)
     p_lb.add_argument("--resources", default=None)
     p_lb.add_argument("--manifest", "--potcar-manifest", "--resource-manifest", dest="manifest", default=None)
-    p_lb.add_argument("--model-path", default=None)
+    p_lb.add_argument("--model-path", "--model", default=None)
     p_lb.add_argument("--runner", default=None, help="External model-labeling runner command (required for --backend model)")
     p_lb.add_argument("--constrained-elements", nargs="*", default=None)
-    p_lb.add_argument("-o", "--output", required=True)
+    p_lb.add_argument("-o", "--output", default="./labeled.xyz")
+    p_lb.add_argument("--model-name")
+    p_lb.add_argument("--target")
+    p_lb.add_argument("--teacher-profile", choices=("spin", "ordinary"))
+    p_lb.add_argument("--device")
+    p_lb.add_argument("--precision")
+    p_lb.add_argument("--cpus", type=int)
+    p_lb.add_argument("--gamma", action=argparse.BooleanOptionalAction, default=None)
+    mesh = p_lb.add_mutually_exclusive_group()
+    mesh.add_argument("--ka", type=int, nargs="+")
+    mesh.add_argument("--kspacing", type=float)
     p_lb.add_argument("--project", default=None)
+    p_lb.add_argument("--structures-per-job", type=int, help="Structures per Slurm labeling task")
+    p_lb.add_argument("--max-concurrent", type=int, help="Maximum concurrent Slurm array elements")
     p_lb.add_argument("--workdir", default=None)
     p_lb.add_argument("--wait", action="store_true")
     p_lb.add_argument("--poll-interval", type=float, default=5.0)
@@ -276,18 +351,19 @@ def _build_parser() -> argparse.ArgumentParser:
     # ---- perturb ----
     p_pt = sub.add_parser("perturb", help="Generate deterministically perturbed structures")
     p_pt.add_argument("structures")
-    p_pt.add_argument("-n", "--num", type=int, default=50)
-    p_pt.add_argument("--cell-pert-fraction", type=float, default=0.03)
-    p_pt.add_argument("--max-displacement", type=float, default=0.1)
+    p_pt.add_argument("--append", "-a", action="store_true")
+    p_pt.add_argument("-n", "--num", type=int, default=20)
+    p_pt.add_argument("--cell-pert-fraction", "--cell-perturbation", "--cell", "-c", type=float, default=0.03)
+    p_pt.add_argument("--max-displacement", "--distance", "-d", type=float, default=0.1)
     p_pt.add_argument("--seed", type=int, default=42)
-    p_pt.add_argument("-o", "--output", "--out", dest="output", required=True)
+    p_pt.add_argument("-o", "--output", "--out", dest="output", default="./perturb.xyz")
     p_pt.add_argument("--force", action="store_true")
     p_pt.add_argument("--json", action="store_true")
 
     # ---- task ----
     p_tsk = sub.add_parser("task", help="Inspect, wait on, or cancel async standalone tasks")
     tsk_sub = p_tsk.add_subparsers(dest="task_command", required=True)
-    for name in ("status", "wait", "logs", "cancel"):
+    for name in ("status", "wait", "logs", "cancel", "retry"):
         pt = tsk_sub.add_parser(name)
         pt.add_argument("workdir")
         if name == "wait":
@@ -299,12 +375,15 @@ def _build_parser() -> argparse.ArgumentParser:
     data_sub = p_data.add_subparsers(dest="data_command", required=True)
     p_ms = data_sub.add_parser("migrate-spin", help="Normalize legacy spin datasets")
     p_ms.add_argument("source")
-    p_ms.add_argument("-o", "--output", required=True)
+    p_ms.add_argument("destination", nargs="?")
+    p_ms.add_argument("-o", "--output")
+    p_ms.add_argument("--force", action="store_true")
     p_ms.add_argument("--json", action="store_true")
 
     # ---- hidden internal workers ----
     p_wc = sub.add_parser("workflow-controller", help=argparse.SUPPRESS)
     p_wc.add_argument("workflow_dir")
+    p_wc.add_argument("--poll-interval", type=float)
     p_wc.add_argument("--start-event", choices=("resumed", "restarted", "recovered"))
 
     p_sw = sub.add_parser("stage-worker", help=argparse.SUPPRESS)
@@ -326,13 +405,61 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _v4_command(argv: Sequence[str]) -> bool:
+    """Identify existing on-disk protocols before interpreting version-specific options."""
+    if not argv:
+        return False
+    if argv[0] in {"controller", "stage-verify", "stage-verify-many"}:
+        return True
+    if argv[0] == "manual-worker":
+        return len(argv) == 3
+    if argv[0] in {"workflow", "task"} and len(argv) >= 3:
+        for raw in argv[2:]:
+            if raw.startswith("-"):
+                continue
+            target = Path(raw).expanduser()
+            if argv[0] == "workflow":
+                if target.name == "manifest.json" and target.parent.name == ".neptrain":
+                    target = target.parent.parent
+                elif target.is_file():
+                    target = target.parent
+                marker = target / ".neptrain/layout.json"
+                if marker.is_file():
+                    return json.loads(marker.read_text()).get("version") == 4
+            else:
+                marker = target / "operation.json"
+                if marker.is_file():
+                    return str(json.loads(marker.read_text()).get("protocol", "")).startswith("neptrain.manual-operation.")
+    if argv[0] == "stage-worker" and len(argv) >= 2:
+        marker = Path(argv[1]) / "task.json"
+        return marker.is_file() and json.loads(marker.read_text()).get("protocol") == "neptrain.stage-task.v3"
+    return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if _v4_command(argv):
+        from .v4.cli import main as v4_main
+        return v4_main(argv) or 0
     parser = _build_parser()
+    try:
+        import argcomplete
+    except ImportError:
+        pass
+    else:
+        argcomplete.autocomplete(parser)
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False))
 
     try:
         if args.command == "smoke":
+            if args.workflow or args.profile != "ordinary" or args.iterations or any(
+                flag in argv for flag in ("--seed", "--max-selected", "--force")
+            ):
+                from .v4.cli import run_smoke_command
+                args.output = args.output or "./outputs/smoke"
+                run_smoke_command(args)
+                return 0
             res = run_workflow_smoke(args.output)
             _emit(res, as_json=as_json, kind="smoke")
             return 0 if res["ok"] else 1
@@ -342,6 +469,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 project_path=args.project,
                 check_notifications=args.check_notifications,
             )
+            if args.project or args.model or args.structure or any(
+                flag in argv for flag in ("--training-backend", "--md-backend", "--inference-backend",
+                                          "--mpi-ranks", "--lmp", "--mpiexec")
+            ):
+                from .v4.doctor import run_doctor as probe_scientific_backends
+                from contextlib import redirect_stdout
+                from io import StringIO
+                from .doctor import DoctorCheck
+                stream = StringIO()
+                ok = True
+                with redirect_stdout(stream):
+                    try:
+                        probe_scientific_backends(args, project_config=(load_project_config(args.project).to_dict() if args.project else None))
+                    except SystemExit as exc:
+                        ok = False
+                        print(str(exc))
+                rep = type(rep)(ok=rep.ok and ok, checks=[*rep.checks, DoctorCheck(
+                    "backend-probes", "ok" if ok else "error", stream.getvalue().strip()
+                )])
             _emit(rep.to_dict(), as_json=as_json, kind="doctor")
             return 0 if rep.ok else 1
 
@@ -384,18 +530,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = start_workflow(
                     args.target,
                     output_dir=args.output,
-                    prepare_only=args.prepare_only,
+                    prepare_only=args.prepare_only, initial_training=args.initial_training,
+                    workflow_id=args.workflow_id, poll_interval=args.poll_interval,
                     foreground=args.foreground,
                 )
                 _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
                 return 0
             if wc == "status":
-                rep = inspect_workflow_status(args.workflow_dir, include_jobs=args.jobs)
+                rep = inspect_workflow_status(args.workflow_dir, include_jobs=args.jobs or args.details, details=args.details, verify=args.verify)
                 _emit(rep.to_dict(), as_json=as_json, kind="workflow_status")
-                return 0
+                return int(bool(rep.verification_errors))
             if wc == "resume":
                 res = resume_workflow(
-                    args.workflow_dir,
+                    args.workflow_dir, poll_interval=args.poll_interval, release_scenarios=tuple(args.release_scenario),
                     foreground=args.foreground,
                     allow_protocol_change=args.allow_protocol_change,
                 )
@@ -420,6 +567,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = restart_workflow(
                     args.workflow_dir,
                     from_stage=args.from_stage,
+                    tasks=args.tasks, poll_interval=args.poll_interval,
+                    force=args.force,
                     generation=args.generation,
                     dry_run=args.dry_run,
                     foreground=args.foreground,
@@ -442,20 +591,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "train":
             validated_poll_interval(args.poll_interval)
+            cfg = load_project_config(args.project, resolve_paths=True) if args.project else None
+            training = cfg.training if cfg else TrainingConfig()
             res = run_manual_train(
                 args.train_file,
-                config_file=args.config,
+                config_file=args.config or training.config_path,
                 output_path=args.output,
-                backend=args.backend,
-                device=args.device,
-                torch_backend=args.torch_backend,
-                precision=args.precision,
-                test_file=args.test_file,
-                response_file=args.response_file,
+                backend=args.backend or training.backend,
+                device=args.device or training.device,
+                torch_backend=args.torch_backend or training.torch_backend,
+                precision=args.precision or training.precision,
+                test_file=args.test_file or training.test_path,
+                response_file=args.response_file or training.response_path,
                 restart_file=args.restart_file,
-                seed=args.seed,
+                use_compile=training.use_compile if args.use_compile is None else args.use_compile,
+                seed=args.seed if args.seed is not None else (training.seed if training.seed is not None else (cfg.workflow.seed if cfg else 20260723)),
                 force=args.force,
-                target=_resolve_target(args.project, "training"),
+                target=_resolve_target(cfg, "training", args.target),
                 workdir=args.workdir,
                 wait=args.wait,
                 poll_interval=args.poll_interval,
@@ -465,20 +617,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "md":
             validated_poll_interval(args.poll_interval)
+            cfg = load_project_config(args.project, resolve_paths=True) if args.project else None
+            route = _sampling_route(cfg, args.route)
+            backend = args.backend or (cfg.md.backend if cfg else "lammps")
+            pressure = route.conditions.pressure_gpa if route else 0.0
+            if args.pressure_gpa is not None:
+                pressure = args.pressure_gpa
+            elif args.pressure is not None:
+                pressure = args.pressure / 10000 if backend == "lammps" else args.pressure
+            pool = cfg.sampling.candidate_pool if cfg else None
             res = run_manual_md(
                 args.structures,
                 model_file=args.model,
                 output_path=args.output,
-                backend=args.backend,
-                temperatures=args.temperature,
-                pressure_gpa=args.pressure_gpa,
+                backend=backend,
+                temperatures=args.temperature or (route.conditions.temperature_path if route else [300.0]),
+                pressure_gpa=pressure,
                 ensemble=args.ensemble,
-                steps=args.steps,
+                steps=args.steps if args.steps is not None else (route.progression["steps"][args.maturity] if route else 10000),
                 timestep=args.timestep,
-                spin=args.spin,
-                template_path=args.template,
+                spin=args.spin if args.spin is not None else bool(cfg and cfg.md.spin),
+                spin_temperature=args.spin_temperature,
+                inference_backend=args.inference_backend or (cfg.md.inference_backend if cfg else "auto"),
+                seed=args.seed if args.seed is not None else (cfg.workflow.seed if cfg else 20260721),
+                lmp_command=args.lmp, mpiexec=args.mpiexec, mpi_ranks=args.mpi_ranks,
+                pre_failure_frames=args.pre_failure_frames if args.pre_failure_frames is not None else (pool.pre_failure_frames if pool else 8),
+                bad_tail_frames=args.bad_tail_frames if args.bad_tail_frames is not None else (pool.bad_tail_frames if pool else 2),
+                health=asdict(pool.health) if pool else None,
+                template_path=args.template or (route.template_path if route else None),
                 force=args.force,
-                target=_resolve_target(args.project, "sampling"),
+                target=_resolve_target(cfg, "sampling", args.target, route.id if route else None),
+                max_concurrent=args.max_concurrent,
                 workdir=args.workdir,
                 wait=args.wait,
                 poll_interval=args.poll_interval,
@@ -496,26 +665,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_selected=args.max_selected,
                 novelty=nov,
                 reduction=args.reduction,
-                filter_unreasonable=args.filter_unreasonable,
-                min_distance_factor=args.min_distance,
-                report_path=args.report,
+                filter_unreasonable=args.filter_unreasonable or args.filter is not None,
+                rejected_out=args.rejected_out,
+                inference_backend=args.backend,
+                soap_kwargs={"r_cut": args.r_cut, "n_max": args.n_max, "l_max": args.l_max},
+                min_distance_factor=args.filter if args.filter is not None else args.min_distance_factor,
+                report_path=args.report or Path(args.output).with_suffix(".selection.json"),
                 force=args.force,
             )
             _emit(res.report, as_json=as_json, kind="select")
             return 0
 
-        if args.command == "label":
+        if args.command in {"label", "dft"}:
             validated_poll_interval(args.poll_interval)
             proj_cfg = (
                 load_project_config(args.project, resolve_paths=True)
                 if args.project
                 else None
             )
-            target = (
-                proj_cfg.execution.target_for_stage("labeling")
-                if proj_cfg is not None
-                else None
-            )
+            target = _resolve_target(proj_cfg, "labeling", args.target)
             lb = proj_cfg.labeling if proj_cfg is not None else None
             effective_backend = (
                 args.backend
@@ -539,7 +707,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             kpoint_mode = lb.kpoint_mode if inherit_lb else "auto"
             kpoints = lb.kpoints if inherit_lb else None
             kspacing = lb.kspacing if inherit_lb else None
-            gamma_centered = lb.gamma_centered if inherit_lb else True
+            gamma_centered = args.gamma if args.gamma is not None else bool(inherit_lb and lb.gamma_centered)
+            if args.ka:
+                if len(args.ka) not in {1, 3} or min(args.ka) < 1:
+                    raise NepTrainError("--ka expects one or three positive integers")
+                kpoint_mode, kpoints, kspacing = "kpoints", tuple(args.ka * 3 if len(args.ka) == 1 else args.ka), None
+            elif args.kspacing is not None:
+                kpoint_mode, kpoints, kspacing = "kspacing", None, args.kspacing
             constrained_elements = (
                 tuple(args.constrained_elements)
                 if args.constrained_elements is not None
@@ -547,10 +721,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             hubbard = lb.hubbard if inherit_lb else None
             model_path = args.model_path or (lb.model_path if inherit_lb else None)
-            model_name = lb.model_name if inherit_lb else None
+            model_name = args.model_name or (lb.model_name if inherit_lb else None)
             runner = args.runner or (lb.runner if inherit_lb else None)
-            device = lb.device if inherit_lb else "auto"
-            precision = lb.precision if inherit_lb else "float32"
+            device = args.device or (lb.device if inherit_lb else "auto")
+            precision = args.precision or (lb.precision if inherit_lb else "float32")
 
             res = run_manual_label(
                 args.structures,
@@ -559,6 +733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 input_file=input_file,
                 resource_dir=resource_dir,
                 manifest_file=manifest_file,
+                n_cpu=args.cpus, teacher_profile=args.teacher_profile or "ordinary",
                 kpoint_mode=kpoint_mode,
                 kpoints=kpoints,
                 kspacing=kspacing,
@@ -570,6 +745,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 runner=runner,
                 device=device,
                 precision=precision,
+                structures_per_job=(
+                    args.structures_per_job if args.structures_per_job is not None
+                    else (lb.structures_per_job if lb else None)
+                ),
+                max_concurrent=(
+                    args.max_concurrent if args.max_concurrent is not None
+                    else (lb.max_concurrent if lb else DEFAULT_MAX_CONCURRENT)
+                ),
                 force=args.force,
                 target=target,
                 workdir=args.workdir,
@@ -581,7 +764,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "perturb":
             out = Path(args.output).expanduser()
-            if out.exists() and not args.force:
+            if out.exists() and not (args.force or args.append):
                 raise NepTrainError(f"output already exists: {out} (pass --force to overwrite)")
             frames = perturb(
                 args.structures,
@@ -591,6 +774,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.seed,
                 exclude_output=out,
             )
+            if args.append and out.exists():
+                from NepTrain.scientific.structures import read_structures
+                frames = [*read_structures(out, allow_empty=True), *frames]
             write_extxyz(out, frames)
             _emit({"output": str(out), "generated_count": len(frames)}, as_json=as_json, kind="perturb")
             return 0
@@ -610,19 +796,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logs = manual_operation_logs(args.workdir)
                 _emit({"logs": logs}, as_json=as_json, kind="task_logs")
                 return 0
+            if tc == "retry":
+                res = retry_manual_operation(args.workdir)
+                _emit(res.to_dict(), as_json=as_json, kind="manual_task")
+                return 0
             if tc == "cancel":
                 res = cancel_manual_operation(args.workdir)
                 _emit(res.to_dict(), as_json=as_json, kind="manual_task")
                 return 0
 
         if args.command == "data" and args.data_command == "migrate-spin":
-            summary = migrate_spin_dataset(args.source, args.output)
+            if bool(args.output) == bool(args.destination):
+                raise NepTrainError("supply one migrate-spin destination")
+            summary = migrate_spin_dataset(args.source, args.output or args.destination, force=args.force)
             _emit(summary, as_json=as_json)
             return 0
 
         if args.command == "workflow-controller":
             ws = WorkflowWorkspace.locate(args.workflow_dir)
-            run_controller_foreground(ws, args.start_event)
+            run_controller_foreground(ws, args.start_event, poll_interval=args.poll_interval)
             return 0
 
         if args.command == "stage-worker":

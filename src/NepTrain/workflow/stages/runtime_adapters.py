@@ -104,6 +104,7 @@ class ProductionRuntime:
             "trajectory_file": str(res.trajectory) if res.trajectory.is_file() else None,
             "failure_reason": str(res.failure_reason or ""),
             "requested_steps": steps,
+            "diagnostic": res.diagnostic_timing(template_path) if getattr(res, "health_report", None) else {},
         }
 
     def label_batch(

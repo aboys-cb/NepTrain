@@ -50,3 +50,5 @@ examples/*/*-workflow/
 # In-place EXTXYZ reader build
 /src/NepTrain/_xyz*.so
 /src/NepTrain/_xyz*.pyd
+
+/.neptrain-tasks/

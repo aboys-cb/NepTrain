@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 from pathlib import Path
 from typing import Any
 
+from NepTrain.runtime.content_addressing import file_sha256
 from NepTrain.runtime.persistence import atomic_write_json
 from NepTrain.scientific.structures import read_structures
 from NepTrain.scientific.xyz import write_extxyz
+from NepTrain.workflow.restart import restart_source
 from NepTrain.workflow.state import StageName
 from . import StageContext, StageOutcome
 
@@ -41,6 +45,12 @@ def run_label_stage(ctx: StageContext) -> StageOutcome:
     batches_report: list[dict[str, Any]] = []
     failed_batches = 0
 
+    previous, _ = restart_source(stage_dir, ctx.workspace.root)
+    completed = set()
+    if previous and (previous / "report.json").is_file():
+        completed = {r["batch"] for r in json.loads((previous / "report.json").read_text())["batches"]
+                     if r.get("status") == "completed" and r["requested"] == r["labeled"]}
+
     for b_idx, start in enumerate(range(0, len(selected_frames), batch_size), start=1):
         chunk = selected_frames[start : start + batch_size]
         batch_dir = runs_root / f"batch_{b_idx:03d}"
@@ -49,18 +59,32 @@ def run_label_stage(ctx: StageContext) -> StageOutcome:
         out_xyz = batch_dir / "labeled.xyz"
         write_extxyz(in_xyz, chunk)
         try:
-            produced, count = ctx.runtime.label_batch(
-                config=ctx.config,
-                structures_file=in_xyz,
-                work_dir=batch_dir,
-                output_file=out_xyz,
-            )
+            old = previous / "runs" / batch_dir.name if previous else None
+            receipt = old / "completed.json" if old else None
+            saved = json.loads(receipt.read_text()) if receipt and receipt.is_file() else {}
+            verified = (file_sha256(old / "labeled.xyz") == saved.get("output_sha256")
+                        if saved and (old / "labeled.xyz").is_file() else b_idx in completed and not saved)
+            if (verified and old and (old / "labeled.xyz").is_file()
+                    and (old / "input.xyz").is_file()
+                    and (old / "input.xyz").read_bytes() == in_xyz.read_bytes()):
+                shutil.copytree(old, batch_dir, dirs_exist_ok=True, copy_function=shutil.copyfile)
+                produced, count = out_xyz, len(chunk)
+            else:
+                produced, count = ctx.runtime.label_batch(
+                    config=ctx.config,
+                    structures_file=in_xyz,
+                    work_dir=batch_dir,
+                    output_file=out_xyz,
+                )
             frames = read_structures(produced, allow_empty=True)
+            if len(frames) != len(chunk) or count != len(chunk):
+                raise ValueError(f"incomplete batch: expected {len(chunk)}, got {len(frames)}")
             # Preserve scenario/route provenance from selected frames.
             for src_f, lbl_f in zip(chunk, frames):
                 for key in ("route_id", "scenario_id", "attempt_id", "scenario_attempt_id"):
                     if key in src_f.info and key not in lbl_f.info:
                         lbl_f.info[key] = src_f.info[key]
+            atomic_write_json(batch_dir / "completed.json", {"output_sha256": file_sha256(produced)})
             all_labeled.extend(frames)
             batches_report.append(
                 {

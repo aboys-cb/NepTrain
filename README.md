@@ -111,6 +111,11 @@ In Python, use `NepTrain.core.xyz.read_atoms` to inspect the 3×3 tensor.
 
 ## Standalone steps
 
+Use `neptrain md structures.xyz --project project.yaml --route heating --maturity long_stable`
+to run the temperatures, duration, template and target configured for that route.
+`neptrain train train.xyz --project project.yaml` uses the project's training options.
+Pass `--target` or a scientific option to override its value for one run.
+
 Train one model:
 
 ```bash
@@ -173,6 +178,12 @@ publishes, checking the older task leaves the new output in place. The current
 owner can rebuild a missing output from its verified shards.
 
 ## Automated workflow
+
+To recover a partial labeling stage, preview with
+`neptrain workflow restart workflow --from label --tasks failed --dry-run`.
+Remove `--dry-run` to reuse matching successful batches and resubmit the rest.
+Use `--tasks all` to recalculate every batch. Layout v5 archives the displaced stages,
+later generations and prior ledger in `.neptrain/history/restart-*/`.
 
 Create a schema-v8 project:
 

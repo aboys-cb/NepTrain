@@ -217,6 +217,7 @@ class TrainingConfig:
     precision: str = "float32"
     use_compile: bool = False
     restart: bool = False
+    seed: int | None = None
     restart_steps: int | None = None
     finetune_lr: float | None = None
     finetune_lr_scale: float | None = None
@@ -238,6 +239,7 @@ class TrainingConfig:
                 "precision",
                 "use_compile",
                 "restart",
+                "seed",
                 "restart_steps",
                 "finetune_lr",
                 "finetune_lr_scale",
@@ -269,6 +271,7 @@ class TrainingConfig:
         )
         return cls(
             backend=backend,
+            seed=_req_int(data["seed"], "training.seed", minimum=0) if data.get("seed") is not None else None,
             initial_path=_req_str(data.get("initial_path", "./train.xyz"), "training.initial_path"),
             config_path=_req_str(data.get("config_path", "./nep.in"), "training.config_path"),
             test_path=_opt_str(data.get("test_path"), "training.test_path"),
@@ -479,6 +482,10 @@ class RouteConditionsConfig:
             )
             for i, t in enumerate(raw_temps)
         )
+        if len(set(temps)) != len(temps) or (len(temps) > 1 and
+                not (all(a < b for a, b in zip(temps, temps[1:])) or
+                     all(a > b for a, b in zip(temps, temps[1:])))):
+            raise ConfigError(f"sampling.routes[{route_id}].temperature_path must be strictly monotonic")
         raw_prod = data.get("production_temperatures")
         if raw_prod is None:
             prod_temps = temps
@@ -575,6 +582,10 @@ class RouteConfig:
             md_backend=md_backend,
         )
         progression = normalized_progression(data.get("progression"))
+        if schema_version == 8:
+            steps = list(progression["steps"].values())
+            if any(b <= a for a, b in zip(steps, steps[1:])):
+                raise ConfigError(f"route {route_id}: schema 8 progression steps must strictly increase")
         return cls(
             id=route_id,
             structures=structures,
@@ -862,7 +873,7 @@ class ConvergenceConfig:
     max_outlier_fraction: float | None = None
     min_selected: int = 1
     consecutive_generations: int = 1
-    production_min_coverage: float = 0.0
+    production_min_coverage: float = 1.0
     production_min_successful_replicas: int | None = None
 
     @classmethod
@@ -922,7 +933,7 @@ class ConvergenceConfig:
             else None
         )
         prod_cov = _req_float(
-            data.get("production_min_coverage", 0.0),
+            data.get("production_min_coverage", 1.0),
             "workflow.convergence.production_min_coverage",
             minimum=0.0,
         )
@@ -1400,6 +1411,7 @@ def resolve_project_paths(config: ProjectConfig, base_dir: Path) -> ProjectConfi
         torch_backend=t.torch_backend,
         precision=t.precision,
         use_compile=t.use_compile,
+        seed=t.seed,
         restart=t.restart,
         restart_steps=t.restart_steps,
         finetune_lr=t.finetune_lr,

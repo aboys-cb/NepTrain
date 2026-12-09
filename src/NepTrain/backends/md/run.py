@@ -67,6 +67,24 @@ class MdResult:
     failure_reason: str | None = None
     health_report: Path | None = None
 
+    def diagnostic_timing(self, template):
+        from .template import route_timestep_ps
+        import json
+
+        if not self.health_report:
+            return {}
+        health = json.loads(self.health_report.read_text())
+        halt = health.get("halt") or {}
+        codes = health.get("hard_reason_codes") or health.get("reason_codes") or []
+        if "max_spin_magnitude_above_limit" in codes:
+            codes = [*codes, *(f"spin:{v['element']}:{v['bound']}" for v in health["first_bad_spin_violations"])]
+        return dict(signature=halt.get("reason_code") or ",".join(sorted(codes)),
+                    bad_step=next((s for s in (halt.get("step"), health.get("first_hard_bad_step"),
+                                              health.get("first_bad_step")) if s is not None), None),
+                    dump_interval=health.get("dump_interval"),
+                    timestep_ps=route_timestep_ps({"template_path": template}, backend=self.backend,
+                                                  base_dir=Path.cwd()))
+
 
 def _template(request: MdRequest) -> str:
     if request.template_path is not None:
@@ -255,6 +273,9 @@ def _run_gpumd(
             md_frame_usable=window not in {"bad_tail", "spin_filtered"},
         )
     health_payload = health.to_dict()
+    sample_steps = [f.info.get("md_step", f.info.get("lammps_step")) for f in frames]
+    intervals = [b - a for a, b in zip(sample_steps, sample_steps[1:]) if a is not None and b is not None and b > a]
+    health_payload["dump_interval"] = int(np.median(intervals)) if intervals else None
     health_payload["process_failure_reason"] = process_failure
     health_path = request.output_dir / "trajectory-health.json"
     atomic_write_json(health_path, health_payload)

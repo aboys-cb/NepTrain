@@ -166,7 +166,7 @@ execution:
 
 在能运行 NepTrain 的 setup 脚本中加入 `module use /org/caep-xuben/share/makefiles` 和 `module load lammps/nep-cpu-release`。默认启动命令为 `mpirun -np 4 lmp …`。将 `mpi_ranks` 改为 2 后，每条用 `mpirun -np 2`；设为 1 时直接启动 `lmp`。如需指定程序，可通过 `NEPTRAIN_LMP_COMMAND` 和 `NEPTRAIN_MPIEXEC` 分别设置 LAMMPS 和 MPI 启动器。
 
-`tasks_per_job` 是单个作业内的轨迹上限。超过上限的轨迹分到后续 Slurm 数组元素，末组有几条就跑几条。工作流为同组轨迹划分互不重叠的逻辑 CPU，每个 MPI 进程使用一个 OpenMP 线程。单节点实际分配的 CPU 数须能容纳本组轨迹；资源不足时作业会在启动 LAMMPS 前报错。在 Sai 此分区让调度器按卡分配 CPU，省略 `cpus_per_task`。两个参数都省略时沿用原采样启动方式。
+`tasks_per_job` 是单个作业内的轨迹上限。超过上限的轨迹分到后续 Slurm 数组元素，末组有几条就跑几条。MD 采样优先用计划步数相同的轨迹凑满一组，余下轨迹按步数相邻配组。若有未满组，选择使各组步数跨度之和最小的位置，并将未满组排在提交清单末尾。工作流为同组轨迹划分互不重叠的逻辑 CPU，每个 MPI 进程使用一个 OpenMP 线程。单节点实际分配的 CPU 数须能容纳本组轨迹；资源不足时作业会在启动 LAMMPS 前报错。在 Sai 此分区让调度器按卡分配 CPU，省略 `cpus_per_task`。两个参数都省略时沿用原采样启动方式。
 
 默认情况下，全部 route 使用 `execution.stage_targets.sampling`。需要把某条
 route 送到另一台 Slurm 平台时，只写例外映射：
@@ -626,7 +626,7 @@ neptrain workflow run workflow
 输出目录默认使用 `workflow.id`。所有新建流程均按新版阶段顺序推进：
 
 ```text
-train → explore → select → label → evaluate → update
+train → explore → select → label → evaluate → dataset
 ```
 
 训练、MD 和 labeling stage 使用与独立命令相同的 Adapter 和 execution target。
@@ -649,7 +649,11 @@ neptrain workflow stop workflow
 neptrain workflow extend workflow 15
 ```
 
-`resume` 从已有记录继续执行。状态为 `stalled` 时，先检查该阶段日志并修正原因，再用 `restart --from STAGE --dry-run` 检查最近已开始代次的重算范围。可选的 `--generation N` 用于核对代数；代数不符或该代已经验收时命令会拒绝执行。确认预览后去掉 `--dry-run`。
+`resume` 从已有记录继续执行。`workflow status workflow --details --verify` 显示代次历史并校验已提交产物的 SHA-256。
+在 Layout v5 中，`restart --generation N` 可回退到已开始的旧代，省略时取当前代。
+重启会把该代从指定阶段起的文件、后续整代、当时的配置、账本和已发布结果保存到
+`.neptrain/history/restart-*/`。可在 `.neptrain/ledger.json` 的 `audit_log` 查到归档位置。
+控制器须先停止。切换阶段或代次前用 `--dry-run` 核对，正式操作中断后，下次打开工作区会完成同一笔回退。
 
 ```bash
 # 保留已经成功的 DFT shard，只重试失败或未完成的 shard
@@ -679,9 +683,9 @@ neptrain workflow restart workflow \
 继承历史不表示新轨迹已验收。
 已经存在采样候选池或未登记的采样任务时拒绝接纳这些编辑。
 
-预览列出保留和重算的阶段、配置和输入文件变化，以及保留、待收集和需重提的任务数。对 `label` 或 `explore` 任务组，默认 `--tasks failed` 保留已验证结果，并尝试收集已完成但尚未取回的结果。正式重启以成功校验和收集的数量为准；需要重试的任务使用新 attempt。`--tasks all` 重建整组。重启点之前的阶段保留；旧执行记录及下游结果归档。仍在运行、清理或状态不明的作业会列出作业号和查询结果。
+预览列出本代将回退的阶段、后续代、配置变化及任务策略。对 `label` 或 `explore` 任务组，默认 `--tasks failed` 保留已验证结果，并尝试收集已完成但尚未取回的结果。正式重启以成功校验和收集的数量为准；需要重试的任务使用新 attempt。`--tasks all` 重建整组。重启点之前的阶段保留；旧执行记录及下游结果归档。仍在运行、清理或状态不明的作业会列出作业号和查询结果。
 
-集群故障导致取消长期停留在 `COMPLETING`，或无法确认旧任务退出时，可以显式使用 `--force` 放弃旧 attempt。旧任务记录和文件保留用于排查，新任务使用递增的 attempt、新任务标识和独立目录，旧任务迟到的结果不再用于当前流程。`--tasks failed` 仍保留已经收集的成功结果。
+集群故障导致取消长期停留在 `COMPLETING`，或无法确认旧任务退出时，可以显式使用 `--force` 放弃旧 attempt。旧任务记录和文件保留用于排查，新任务使用独立执行目录，旧任务迟到的结果不再用于当前流程。`--tasks failed` 仍保留已经收集的成功结果。
 
 ```bash
 # Preview recovery from a stuck training job after stopping the controller.
@@ -702,7 +706,7 @@ neptrain workflow restart workflow --generation 3 --from train --tasks all --for
 
 加 `--jobs` 最多展示 12 条任务明细，大批任务优先展示失败和待收集项。用 `--jobs --json` 查看全部明细，用 `--json` 查看完整故障原因。
 
-`--json` 的 stdout 包含一个对象。状态使用 `neptrain.workflow-status.v1`。运行与恢复使用 `neptrain.workflow-control.v1`，包含 `workflow_id`、`project`、`manifest` 和 `action`。重启、停止、扩代分别使用 `neptrain.workflow-restart.v1`、`neptrain.workflow-stop.v1`、`neptrain.workflow-extend.v1`。命令或参数被拒绝时返回码为 2，错误对象 `neptrain.workflow-error.v1` 包含 `command` 和 `error`。前台控制器已经运行并到达终态时，控制对象通过 `controller_exit_code` 报告控制器退出码。
+Layout v5 使用各命令的 JSON 输出字段，例如恢复结果的 `root`、`generation` 和 `stage`。已有 Layout v4 工作区按原协议读写。旧版状态使用 `neptrain.workflow-status.v1`。运行与恢复使用 `neptrain.workflow-control.v1`，包含 `workflow_id`、`project`、`manifest` 和 `action`。重启、停止、扩代分别使用 `neptrain.workflow-restart.v1`、`neptrain.workflow-stop.v1`、`neptrain.workflow-extend.v1`。命令或参数被拒绝时返回码为 2，错误对象 `neptrain.workflow-error.v1` 包含 `command` 和 `error`。前台控制器已经运行并到达终态时，控制对象通过 `controller_exit_code` 报告控制器退出码。
 
 Controller 不依赖 Slurm `afterok`。失败后只重跑 ledger 中未完成的阶段；已完成
 workflow 使用 `resume` 是安全 no-op。`workflow run` 接受项目 YAML 或 workflow

@@ -47,6 +47,7 @@ from NepTrain.scientific.data import optional_dataset_issue
 from NepTrain.scientific.structures import read_structures
 from NepTrain.scientific.xyz import write_extxyz
 from .notifications import WorkflowNotifier
+from .restart import restart_source
 from .scenario import (
     PlannedAttempt,
     all_active_scenarios_production_ready,
@@ -130,6 +131,39 @@ def _poll_batches(
     for target, items in groups:
         for start in range(0, len(items), 128):
             yield target, items[start:start + 128]
+
+
+def _pack_md_by_steps(items: list[TaskItem], width: int) -> list[TaskItem]:
+    """Fill same-step groups first, then pack neighboring step counts together."""
+    by_steps: dict[int, list[TaskItem]] = {}
+    for item in items:
+        by_steps.setdefault(item.payload["attempt"]["steps"], []).append(item)
+    full_groups = []
+    remainder = []
+    for steps in sorted(by_steps, reverse=True):
+        tasks = by_steps[steps]
+        split = len(tasks) - len(tasks) % width
+        full_groups.extend(tasks[:split])
+        remainder.extend(tasks[split:])
+    partial = len(remainder) % width
+    if not partial or len(remainder) <= width:
+        return full_groups + remainder
+
+    step_counts = [item.payload["attempt"]["steps"] for item in remainder]
+
+    def gap(boundary: int) -> int:
+        return step_counts[boundary - 1] - step_counts[boundary]
+
+    # Moving the partial group past one full group changes only their shared boundary.
+    # Maximize gaps between groups to minimize the sum of step ranges within groups.
+    best_start = best_gain = gain = 0
+    for start in range(0, len(remainder) - partial, width):
+        gain += gap(start + width) - gap(start + partial)
+        if gain > best_gain:
+            best_start, best_gain = start + width, gain
+    end = best_start + partial
+    # Slurm packs by fixed width, so the underfilled group must be submitted last.
+    return full_groups + remainder[:best_start] + remainder[end:] + remainder[best_start:end]
 
 
 class WorkflowController:
@@ -341,6 +375,29 @@ class WorkflowController:
 
     def _checkpoint_stage_inputs(self, generation: int, stage: StageName, tasks: list[TaskItem]) -> StageRun:
         path = self.workspace.stage_dir(generation, stage) / "task-inputs.zip"
+        _, reusable = restart_source(path.parent, self.workspace.root)
+        for task in tasks:
+            bundle = Path(task.bundle_dir)
+            archived = reusable.get(bundle.name)
+            if archived is None:
+                continue
+            try:
+                result, artifacts = load_task_result(archived)
+            except PermanentExecutionError:
+                continue
+            if result["task_id"] != Path(task.bundle_dir).name:
+                continue
+            if stage == StageName.EXPLORE and not result.get("metrics", {}).get("completed"):
+                continue
+            if stage == StageName.LABEL and (
+                "labeled" not in artifacts or len(read_structures(artifacts["labeled"], allow_empty=True))
+                != task.payload["requested"]
+            ):
+                continue
+            for artifact in artifacts.values():
+                atomic_copy_file(artifact, bundle / artifact.relative_to(archived))
+            atomic_write_json(bundle / "result.json", result)
+            task.status, task.collected = "completed", True
         digest = checkpoint_bundles(path, (Path(task.bundle_dir) for task in tasks))
         return StageRun(generation, stage.value, tasks=tasks, input_checkpoint_sha256=digest)
 
@@ -433,7 +490,7 @@ class WorkflowController:
             planned, progress = plan_generation_attempts(
                 ctx.config,
                 generation=gen,
-                history=prev_history,
+                history=prev_history, released_scenarios=ctx.released_scenarios,
                 muted_scenarios=ctx.muted_scenarios,
                 finalization=is_final,
             )
@@ -457,12 +514,15 @@ class WorkflowController:
                         "scenarios": {k: v.to_dict() for k, v in progress.items()},
                     },
                 )
+                paused = [sid for sid, r in progress.items() if r.diagnosis.get("status") == "paused_for_diagnosis"
+                          and sid not in ctx.muted_scenarios]
                 return StageOutcome(
                     artifacts={"plan": plan_file, "maturity": maturity_file},
                     metrics={"attempt_count": 0, "candidate_count": 0, "production_ready": ready},
-                    pause_reason=PauseReason.COVERAGE_EXHAUSTED.value,
+                    pause_reason=PauseReason.MD_REPEATED_FAILURE.value if paused else PauseReason.COVERAGE_EXHAUSTED.value,
                     pause_detail=(
-                        "All active scenarios reached production_ready." if ready
+                        "Release diagnosed scenarios with --release-scenario: " + ", ".join(paused) if paused
+                        else "All active scenarios reached production_ready." if ready
                         else "No active sampling attempts remain in the current configuration."
                     ),
                 )
@@ -739,7 +799,7 @@ class WorkflowController:
             _, progress = plan_generation_attempts(
                 ctx.config,
                 generation=gen,
-                history=prev_history,
+                history=prev_history, released_scenarios=ctx.released_scenarios,
                 muted_scenarios=ctx.muted_scenarios,
                 finalization=is_final,
             )
@@ -749,6 +809,7 @@ class WorkflowController:
                 run_link = self.workspace.link_run(
                     gen, stage, Path(item.bundle_dir) / "output", run_name=item.display_name
                 )
+                metrics = {}
                 completed = False
                 failure_reason = item.detail
                 traj_file: Path | None = None
@@ -764,6 +825,7 @@ class WorkflowController:
                         "run_dir": str(run_link.relative_to(self.workspace.root)),
                         "completed": completed,
                         "failure_reason": failure_reason,
+                        "diagnostic": metrics.get("diagnostic", {}),
                         "trajectory_file": str(traj_file) if traj_file else None,
                     }
                 )
@@ -801,7 +863,7 @@ class WorkflowController:
             candidate_count = write_candidates(candidates_file, attempts_report, ctx.config.sampling.excluded_compositions)
             failure_checked, diagnosis_needed = update_scenario_progress(
                 progress,
-                [r for r in attempts_report if not r["completed"]],
+                attempts_report,
                 active_model_sha256=str(ctx.current_artifacts.get("active_model_sha256") or ""),
                 config=ctx.config,
                 evidence_accepted=False,
@@ -1042,7 +1104,23 @@ class WorkflowController:
         inst_prefix = self._workflow_instance_id()[:8]
         remote_ns = self._remote_namespace()
 
+        slots = self.config.labeling.max_concurrent - sum(
+            t.status in {"running", "submitting", "cancelling"} for t in run.tasks
+        )
         for target_name, items in launchable_by_target.items():
+            if stage == StageName.LABEL:
+                if slots <= 0:
+                    break
+                # One homogeneous array enforces its own limit through Slurm %N.
+                # For overlapping arrays or individual launches, reserve actual slots.
+                target = self.config.execution.targets[target_name]
+                if (slots < self.config.labeling.max_concurrent or len(launchable_by_target) > 1
+                        or not hasattr(self._executor_for_target(target), "launch_array")
+                        or len({t.memory_tier for t in items}) > 1):
+                    items = items[:slots]
+            if run.submission_limit:
+                items = items[:run.submission_limit]
+            slots -= len(items)
             target = self.config.execution.targets[target_name]
             target_snapshot = {"name": target.name, **target.to_dict()}
             executor = self._executor_for_target(target)
@@ -1052,6 +1130,9 @@ class WorkflowController:
                     and hasattr(executor, "launch_array")
                     and all(i.memory_tier == items[0].memory_tier for i in items)
                 ):
+                    pack_width = max(1, int(target.tasks_per_job or 1))
+                    if stage == StageName.EXPLORE and pack_width > 1:
+                        items = _pack_md_by_steps(items, pack_width)
                     bundles = [Path(i.bundle_dir) for i in items]
                     cmds = [self._worker_command(target, b) for b in bundles]
                     max_conc = (
@@ -1061,7 +1142,6 @@ class WorkflowController:
                     )
                     nonce = uuid.uuid4().hex[:6]
                     arr_tag = f"nep-{inst_prefix}-g{run.generation:03d}-{stage.value[:6]}-a{items[0].attempts + 1}-{nonce}"
-                    pack_width = max(1, int(target.tasks_per_job or 1))
                     num_groups = (len(items) + pack_width - 1) // pack_width
                     use_array_indices = not (pack_width > 1 and num_groups == 1)
                     for idx, item in enumerate(items):
@@ -1116,6 +1196,8 @@ class WorkflowController:
                         item.detail = ""
                         item.failure_kind = None
             except SubmissionDeferred as deferred:
+                if len(items) > 1:
+                    run.submission_limit = max(1, len(items) // 2)
                 for item in items:
                     if item.status == "submitting" and item.handle is None:
                         item.status = "pending"
@@ -1393,6 +1475,8 @@ class WorkflowController:
             current_artifacts=curr_artifacts,
             muted_scenarios=tuple(state.muted_scenarios),
             consecutive_rollbacks=rollbacks,
+            released_scenarios=tuple(sid for event in ledger.audit_log if event.get("action") == "release_scenarios"
+                                     and event.get("effective_generation") == gen for sid in event["scenarios"]),
         )
 
         # Distributed Slurm / SSH execution path
@@ -1418,6 +1502,7 @@ class WorkflowController:
         # `workflow accept` re-runs explore cleanly instead of reading a stale failure!
         skip_commit = next_stage == StageName.EXPLORE and (
             outcome.pause_reason == PauseReason.COVERAGE_EXHAUSTED.value
+            or (outcome.pause_reason == PauseReason.MD_REPEATED_FAILURE.value and not outcome.metrics.get("attempt_count"))
             or (
                 rec.kind == "finalization"
                 and outcome.pause_reason == PauseReason.ACTIVATION_REGRESSION.value
@@ -1504,7 +1589,7 @@ class WorkflowController:
         finally:
             self.notifier.close()
 
-    def cancel_active_jobs(self) -> int:
+    def cancel_active_jobs(self, *, collect_finished: bool = False) -> int:
         """Reconcile any unconfirmed submissions, cancel all running jobs on their PINNED
         submission targets, and mark unfinished tasks cancelled_by_user.
 
@@ -1540,10 +1625,31 @@ class WorkflowController:
                 item.detail = "stopped before launch"
                 cancelled_count += 1
 
+        def collect_terminal(executor, item, handle):
+            try:
+                executor.collect(handle)
+            except PermanentExecutionError as error:
+                item.status, item.detail = "failed_runtime", str(error)
+            else:
+                item.status, item.collected = "completed", True
+
         for _gkey, (target, items) in running_groups.items():
             target_name = target.name
             executor = self._executor_for_target(target)
             handles = [TaskHandle.from_mapping(i.handle) for i in items if i.handle]
+            if collect_finished:
+                observed = executor.inspect_many(handles)
+                for item, handle in zip(items, handles):
+                    if observed[handle.task_id].state == "completed":
+                        collect_terminal(executor, item, handle)
+                    elif observed[handle.task_id].state in {"failed", "cancelled"}:
+                        item.status = "failed_runtime"
+                        item.detail = observed[handle.task_id].detail
+                self.store.save_state(state)
+                items = [item for item in items if item.status in {"running", "cancelling"}]
+                handles = [TaskHandle.from_mapping(item.handle) for item in items]
+                if not items:
+                    continue
             try:
                 executor.cancel_many(handles)
             except ExecutionError as error:
@@ -1573,7 +1679,10 @@ class WorkflowController:
                     item.detail = "cancelled by workflow stop"
                     cancelled_count += 1
                 elif st is not None and st.state == "completed":
-                    # Job finished before cancellation took effect: keep handle so resume collects it.
+                    # Job finished before cancellation took effect.
+                    if collect_finished:
+                        collect_terminal(executor, item, h)
+                        continue
                     item.status = "running"
                     item.detail = "completed during workflow stop; awaiting collection"
                 else:

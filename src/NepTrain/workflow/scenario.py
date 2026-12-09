@@ -14,7 +14,7 @@ Fixes:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -60,6 +60,8 @@ class ScenarioProgress:
     consecutive_failures: int = 0
     last_failure_reason: str = ""
     certified_model_sha256: str | None = None
+    diagnosis: dict[str, Any] = field(default_factory=dict)
+    confident: bool = False
     certified_replicas: int = 0
     certified_steps: int = 0
     certified_route_fingerprint: str | None = None
@@ -95,15 +97,22 @@ class ScenarioProgress:
             consecutive_failures=int(data.get("consecutive_failures", 0)),
             last_failure_reason=str(data.get("last_failure_reason", "")),
             certified_model_sha256=data.get("certified_model_sha256"),
+            diagnosis=dict(data.get("diagnosis") or {}),
+            confident=bool(data.get("confident", False)),
             certified_replicas=int(data.get("certified_replicas", 0)),
             certified_steps=int(data.get("certified_steps", 0)),
             certified_route_fingerprint=data.get("certified_route_fingerprint"),
         )
 
 
-def route_fingerprint(route: RouteConfig) -> str:
+def route_fingerprint(route: RouteConfig, *, maturity: bool = False) -> str:
     tmpl = Path(route.template_path)
     tmpl_sha = file_sha256(tmpl) if tmpl.is_file() else route.template_path
+    if maturity and tmpl.is_file():
+        from NepTrain.core.sampling_route import _maturity_template
+        import hashlib
+        text = _maturity_template(tmpl.read_text())
+        tmpl_sha = hashlib.sha256(text.encode()).hexdigest()
     return canonical_sha256(
         {
             "id": route.id,
@@ -116,11 +125,16 @@ def route_fingerprint(route: RouteConfig) -> str:
 
 
 def load_route_structures(route: RouteConfig) -> list[tuple[str, Any]]:
+    seen = set()
     items: list[tuple[str, Any]] = []
     for raw in route.structures:
         path = Path(raw)
         frames = read_structures(path)
         for idx, frame in enumerate(frames):
+            sid = structure_id(frame)
+            if sid in seen:
+                continue
+            seen.add(sid)
             stem = path.stem if path.is_file() else f"{path.name}_{idx}"
             label = stem if len(frames) == 1 else f"{stem}_{idx}"
             items.append((label, frame))
@@ -137,7 +151,7 @@ def _required_production_replicas(config: ProjectConfig, route: RouteConfig) -> 
         config.workflow.convergence is not None
         and config.workflow.convergence.production_min_successful_replicas is not None
     ):
-        return max(base, int(config.workflow.convergence.production_min_successful_replicas))
+        return int(config.workflow.convergence.production_min_successful_replicas)
     return base
 
 
@@ -148,6 +162,7 @@ def plan_generation_attempts(
     history: Mapping[str, Mapping[str, Any]] | None = None,
     muted_scenarios: Sequence[str] = (),
     finalization: bool = False,
+    released_scenarios: Sequence[str] = (),
 ) -> tuple[list[PlannedAttempt], dict[str, ScenarioProgress]]:
     """Schedule MD attempts with sequential temperature-path unlocking."""
     muted = set(muted_scenarios)
@@ -156,12 +171,19 @@ def plan_generation_attempts(
         for sid, raw in history.items():
             progress[str(sid)] = ScenarioProgress.from_dict(raw)
 
+    for sid in released_scenarios:
+        if sid in progress:
+            progress[sid].diagnosis = {}
+            progress[sid].consecutive_failures = 0
+            progress[sid].last_failure_reason = ""
     planned: list[PlannedAttempt] = []
+    health_hash = canonical_sha256(vars(config.sampling.candidate_pool.health))
     counter = 0
     for route in config.sampling.routes:
         structs = load_route_structures(route)
         prod_temp_set = {float(t) for t in route.conditions.production_temperatures}
         cur_route_fp = route_fingerprint(route)
+        maturity_fp = route_fingerprint(route, maturity=True)
         req_prod_steps = int(route.progression["steps"]["production_ready"])
         req_prod_reps = _required_production_replicas(config, route)
         for s_idx, (s_name, frame) in enumerate(structs):
@@ -173,6 +195,7 @@ def plan_generation_attempts(
                 temps_to_check = route.conditions.temperature_path
 
             prev_unlocked = True
+            confident_streak = 0
             for temp in temps_to_check:
                 t_float = float(temp)
                 t_token = f"{t_float:g}"
@@ -198,7 +221,7 @@ def plan_generation_attempts(
                         reps_stale = rec.certified_replicas < req_prod_reps
                         fp_stale = (
                             rec.certified_route_fingerprint is not None
-                            and rec.certified_route_fingerprint != cur_route_fp
+                            and rec.certified_route_fingerprint not in (cur_route_fp, maturity_fp)
                         )
                         if steps_stale or reps_stale or fp_stale:
                             rec.certified_model_sha256 = None
@@ -206,24 +229,39 @@ def plan_generation_attempts(
                             rec.level_index = min(rec.level_index, len(MATURITY_STAGES) - 1)
 
                 if sid in muted:
+                    confident_streak = 0
                     prev_unlocked = True
                     continue
 
+                if rec.diagnosis and (rec.diagnosis.get("route_fingerprint", maturity_fp) != maturity_fp or
+                        (rec.diagnosis.get("baseline") or {}).get("health_hash", health_hash) != health_hash):
+                    rec.diagnosis = {}
+                    rec.consecutive_failures = 0
+                if rec.diagnosis.get("status") == "paused_for_diagnosis" and not finalization:
+                    prev_unlocked = False
+                    confident_streak = 0
+                    continue
                 if finalization:
                     stage_level = "short_stable"
                     steps = int(route.progression["steps"]["short_stable"])
                     replicas = 1
                 else:
-                    if not prev_unlocked:
+                    if not prev_unlocked and rec.level_index == 0 and not rec.consecutive_failures:
                         continue
-                    # Next temperature in temperature_path unlocks only after THIS temperature passes smoke_passed!
-                    prev_unlocked = rec.level_index >= 1
+                    prev_unlocked = (prev_unlocked and not rec.consecutive_failures and
+                                     (rec.level_index >= 1 or confident_streak >= 2))
+                    confident_streak = confident_streak + 1 if rec.confident and rec.level_index >= 1 else 0
                     if rec.is_done:
                         continue
                     stage_level = rec.current_stage_name()
                     steps = int(route.progression["steps"][stage_level])
+                    baseline = rec.diagnosis.get("baseline")
+                    if baseline:
+                        from NepTrain.core.scenario_diagnosis import crossing_step
+                        margin = crossing_step(baseline["bad_step"], baseline.get("comparison_dump_interval", baseline["dump_interval"]))
+                        steps = min(steps, max(margin, baseline["bad_step"] + route.progression["steps"]["smoke_passed"]))
                     replicas = (
-                        _required_production_replicas(config, route)
+                        max(req_prod_reps, int(route.progression["replicas"]["production_ready"]))
                         if stage_level == "production_ready"
                         else int(route.progression["replicas"][stage_level])
                     )
@@ -253,6 +291,8 @@ def plan_generation_attempts(
                             scenario_structure_id=full_shash,
                         )
                     )
+    if finalization and all_active_scenarios_production_ready(progress, config, muted_scenarios=muted_scenarios):
+        planned = [a for a in planned if progress[a.scenario_id].is_done]
     return planned, progress
 
 
@@ -291,17 +331,32 @@ def update_scenario_progress(
             continue
         completed_rows = [r for r in rows if bool(r.get("completed"))]
         all_ok = bool(rows) and len(completed_rows) == len(rows)
+        route = routes_by_id.get(rec.route_id)
+        min_reps = _required_production_replicas(config, route) if config and route else 1
+        if rec.current_stage_name() == "production_ready" and route:
+            # Distinct replicas are required even if the input listed a structure twice.
+            eligible = [r for r in completed_rows if attempt_coverage is None or
+                        attempt_coverage.get(str(r["attempt_id"]), False)]
+            distinct = {r.get("replica", r["attempt_id"]): r for r in eligible}
+            all_ok = all_ok or len(distinct) >= min_reps
+            completed_rows = list(distinct.values())
         if not all_ok:
             rec.consecutive_failures += 1
             reasons = [str(r.get("failure_reason") or "md_failed") for r in rows if not r.get("completed")]
             rec.last_failure_reason = reasons[0] if reasons else "md_failed"
-            if rec.consecutive_failures >= max_consecutive_failures:
+            measured = any((r.get("diagnostic") or {}).get("bad_step") is not None
+                           and (r.get("diagnostic") or {}).get("timestep_ps")
+                           and (r.get("diagnostic") or {}).get("dump_interval") for r in rows)
+            if not measured and rec.consecutive_failures >= max_consecutive_failures:
                 diagnosis_needed.append(sid)
             continue
 
         rec.consecutive_failures = 0
         rec.last_failure_reason = ""
         if rec.is_done:
+            continue
+        if route and any(int(r.get("steps", r.get("requested_steps", route.progression["steps"][rec.current_stage_name()])))
+                         < route.progression["steps"][rec.current_stage_name()] for r in completed_rows):
             continue
 
         stage_name = rec.current_stage_name()
@@ -340,7 +395,7 @@ def update_scenario_progress(
                     or 0
                 )
                 if route is not None:
-                    rec.certified_route_fingerprint = route_fingerprint(route)
+                    rec.certified_route_fingerprint = route_fingerprint(route, maturity=True)
         else:
             # Intermediate stages advance only when evidence is not rejected.
             if evidence_accepted:
@@ -357,13 +412,19 @@ def all_active_scenarios_production_ready(
 ) -> bool:
     # History also contains retired seeds. Locked temperatures of current seeds
     # still require certification even if they have no attempts this generation.
-    required: set[str] = set()
+    muted = set(muted_scenarios)
+    threshold = (config.workflow.convergence.production_min_coverage
+                 if config.workflow.convergence else 1.0) or 1.0
+    evaluated = False
     for route in config.sampling.routes:
-        for _, frame in load_route_structures(route):
-            shash = structure_id(frame)[:12]
-            required.update(_scenario_id(route, shash, t) for t in route.conditions.production_temperatures)
-    required.difference_update(muted_scenarios)
-    return bool(required) and all(
-        sid in progress and progress[sid].is_production_temperature and progress[sid].is_done
-        for sid in required
-    )
+        starts = [structure_id(f)[:12] for _, f in load_route_structures(route)]
+        for temperature in route.conditions.production_temperatures:
+            required = {_scenario_id(route, h, temperature) for h in starts} - muted
+            if not required:
+                continue
+            evaluated = True
+            ready = sum(sid in progress and progress[sid].is_production_temperature
+                        and progress[sid].is_done for sid in required)
+            if ready < threshold * len(required):
+                return False
+    return evaluated

@@ -556,6 +556,9 @@ def run_lammps(
             md_frame_usable=window not in {"bad_tail", "spin_filtered"},
         )
     health_payload = health.to_dict()
+    sample_steps = [f.info.get("md_step", f.info.get("lammps_step")) for f in frames]
+    intervals = [b - a for a, b in zip(sample_steps, sample_steps[1:]) if a is not None and b is not None and b > a]
+    health_payload["dump_interval"] = int(np.median(intervals)) if intervals else None
     health_payload["process_failure_reason"] = failure_reason
     health_payload["halt"] = (
         halt_event.to_dict() if halt_event is not None else None

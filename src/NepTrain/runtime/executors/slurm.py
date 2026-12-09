@@ -228,13 +228,26 @@ exit "$status"
         submit_path = f"{array_dir}/.array-{batch_tag}.submit.sh"
         self.transport.upload_text(submit_path, script, mode="0755")
         base_job_id = self.scheduler.submit(submit_path)
+        return self.array_handles(locals_resolved, remote_bundles, base_job_id, memory_tier=memory_tier)
+
+    def array_handles(
+        self,
+        local_bundles: Sequence[Path],
+        remote_bundles: Sequence[str],
+        base_job_id: str,
+        *,
+        memory_tier: int = 0,
+    ) -> list[TaskHandle]:
+        """Map a submitted or recovered array job to its ordered worker bundles."""
+        width = max(1, int(self.target.tasks_per_job or 1))
+        num_groups = (len(local_bundles) + width - 1) // width
         handles: list[TaskHandle] = []
         for idx, (local_b, remote_b) in enumerate(
-            zip(locals_resolved, remote_bundles)
+            zip(local_bundles, remote_bundles)
         ):
             group_idx = (idx // width) + 1
             job_id = (
-                f"{base_job_id}_{group_idx}" if array_spec is not None else base_job_id
+                f"{base_job_id}_{group_idx}" if num_groups > 1 else base_job_id
             )
             handles.append(
                 TaskHandle(
@@ -248,7 +261,7 @@ exit "$status"
                     memory_tier=memory_tier,
                     metadata={
                         "array_base_job_id": base_job_id,
-                        "array_index": group_idx if array_spec is not None else None,
+                        "array_index": group_idx if num_groups > 1 else None,
                         "tasks_per_job": width,
                         "group_index": group_idx,
                         "group_count": num_groups,

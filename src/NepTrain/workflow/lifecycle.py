@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 from pathlib import Path
-import shutil
 from typing import Any
 
+from NepTrain.config.schema import validated_poll_interval
+from NepTrain.scientific.data import validate_labeled_frames
+from NepTrain.scientific.spin import validate_spin_dataset
+from NepTrain.scientific.structures import read_structures
+from .scenario import plan_generation_attempts
 from NepTrain.config.diff import config_with_content_hashes, review_config_changes
 from NepTrain.config.loader import (
     load_project_config,
     update_yaml_field_preserving_comments,
 )
-from NepTrain.runtime.content_addressing import canonical_sha256
+from NepTrain.runtime.content_addressing import canonical_sha256, file_sha256
 from NepTrain.runtime.persistence import atomic_write_json, atomic_write_text, file_lock
+from .restart import archive_rewind
 from .controller import WorkflowController
 from .daemon import (
     is_controller_running,
@@ -25,8 +30,6 @@ from .daemon import (
 )
 from .stages import WorkflowRuntime
 from .state import (
-    ACQUISITION_STAGES,
-    FINALIZATION_STAGES,
     GenerationRecord,
     LedgerState,
     PauseReason,
@@ -50,6 +53,10 @@ class LifecycleResult:
     controller_pid: int | None = None
     config_changes: list[dict[str, Any]] = field(default_factory=list)
     detail: str = ""
+    archive: str | None = None
+    restart_plan: dict[str, Any] = field(default_factory=dict)
+    initial_sampling: dict[str, Any] = field(default_factory=dict)
+    sampling_preview: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -84,11 +91,37 @@ def _load_approved_config(ws: WorkflowWorkspace) -> dict[str, Any] | None:
 def prepare_workflow(
     project_yaml: str | Path,
     output_dir: str | Path,
+    *, initial_training: str | Path | None = None, workflow_id: str | None = None,
 ) -> LifecycleResult:
     """Create a fresh Layout v5 workspace and freeze initial inputs."""
     cfg = load_project_config(project_yaml, resolve_paths=True)
+    if initial_training is not None:
+        cfg = replace(cfg, training=replace(cfg.training, initial_path=str(Path(initial_training).resolve())))
+    if workflow_id:
+        cfg = replace(cfg, workflow=replace(cfg.workflow, id=workflow_id))
+    required = [cfg.training.config_path, *(r.template_path for r in cfg.sampling.routes)]
+    for path in required:
+        if not Path(path).is_file():
+            raise WorkflowError(f"required workflow input missing: {path}")
+    for path in (cfg.training.initial_path, cfg.training.supplement_path):
+        if path:
+            frames = read_structures(path)
+            validate_labeled_frames(frames, require_virial=cfg.schema_version == 8)
+            total, spin = validate_spin_dataset(frames, require_mforce=True)
+            if bool(spin) != cfg.md.spin or spin not in (0, total):
+                raise WorkflowError(f"spin labels do not match project md.spin: {path}")
+    attempts, _ = plan_generation_attempts(cfg, generation=1)
+    preview = [dict(route=a.route_id, structure=a.structure_name, temperature=a.temperature,
+                    steps=a.steps, replica=a.replica,
+                    target=cfg.execution.target_for_stage("sampling", route_id=a.route_id).name)
+               for a in attempts]
     ws = WorkflowWorkspace.create(output_dir)
+    atomic_write_json(ws.internal_dir / "source.json", {"project": str(Path(project_yaml).resolve()),
+                      "config_sha256": canonical_sha256(cfg.to_dict())})
     snap = ws.snapshot_initial_inputs(cfg)
+    atomic_write_json(ws.internal_dir / "input-hashes.json", {
+        str(p.relative_to(ws.root)): file_sha256(p) for p in ws.inputs_dir.rglob("*") if p.is_file()
+    })
     resolved_snap = load_project_config(ws.project_file, resolve_paths=True)
     cfg_sha = _save_approved_config(ws, resolved_snap.to_dict())
 
@@ -108,6 +141,10 @@ def prepare_workflow(
         root=str(ws.root),
         run_state=state.run_state,
         generation=1,
+        sampling_preview=preview,
+        initial_sampling=dict(trajectories=len(attempts), max_selected=cfg.sampling.selection.max_selected,
+                              max_extra_selected=cfg.sampling.selection.max_extra_selected,
+                              convergence_enabled=cfg.workflow.convergence is not None),
         detail=f"Prepared Layout v5 workflow at {ws.root}",
     )
 
@@ -116,6 +153,7 @@ def _adopt_project_edits(
     ws: WorkflowWorkspace,
     *,
     allow_protocol_change: bool = False,
+    validate_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Review and adopt edits made to project.yaml against the approved baseline."""
     state = ws.state_store.load_state()
@@ -144,7 +182,7 @@ def _adopt_project_edits(
         has_committed_labels=ledger.has_committed_labels(),
         allow_protocol_change=allow_protocol_change,
     )
-    if diff.has_changes:
+    if diff.has_changes and not validate_only:
         state.config_revision += 1
         state.config_sha256 = _save_approved_config(
             ws, new_dict, preserve_content_hashes=True
@@ -166,19 +204,36 @@ def start_workflow(
     target: str | Path,
     *,
     output_dir: str | Path | None = None,
+    initial_training: str | Path | None = None,
+    workflow_id: str | None = None,
     prepare_only: bool = False,
+    poll_interval: float | None = None,
     foreground: bool = False,
     runtime: WorkflowRuntime | None = None,
 ) -> LifecycleResult:
     """Prepare (if given project.yaml) and start a workflow."""
+    if poll_interval is not None:
+        poll_interval = validated_poll_interval(poll_interval)
     src = Path(target).expanduser().resolve()
     if src.is_file():
         if output_dir is not None:
             out = Path(output_dir).expanduser().resolve()
         else:
             cfg = load_project_config(src, resolve_paths=False)
-            out = (src.parent / cfg.workflow.id).expanduser().resolve()
-        prep = prepare_workflow(src, out)
+            out = (src.parent / (workflow_id or cfg.workflow.id)).expanduser().resolve()
+        source_file = out / ".neptrain" / "source.json"
+        if source_file.is_file():
+            provenance = json.loads(source_file.read_text())
+            original = load_project_config(src)
+            if initial_training:
+                original = replace(original, training=replace(original.training, initial_path=str(Path(initial_training).resolve())))
+            if workflow_id:
+                original = replace(original, workflow=replace(original.workflow, id=workflow_id))
+            if provenance != {"project": str(src), "config_sha256": canonical_sha256(original.to_dict())}:
+                raise WorkflowError(f"workspace belongs to another project or revision: {out}")
+            return start_workflow(out, foreground=foreground, prepare_only=prepare_only, runtime=runtime,
+                                  poll_interval=poll_interval)
+        prep = prepare_workflow(src, out, initial_training=initial_training, workflow_id=workflow_id)
         if prepare_only:
             return prep
         ws = WorkflowWorkspace.locate(out)
@@ -214,9 +269,9 @@ def start_workflow(
 
     if foreground or runtime is not None:
         if runtime is not None:
-            final_state = WorkflowController(ws, runtime=runtime).run_until_stop()
+            final_state = WorkflowController(ws, runtime=runtime).run_until_stop(poll_interval=poll_interval)
         else:
-            final_state = run_controller_foreground(ws)
+            final_state = run_controller_foreground(ws, poll_interval=poll_interval)
         return LifecycleResult(
             workflow_id=final_state.workflow_id,
             action="run",
@@ -227,7 +282,7 @@ def start_workflow(
             detail=final_state.reason,
         )
 
-    pid = spawn_controller_background(ws)
+    pid = spawn_controller_background(ws, poll_interval=poll_interval)
     state = ws.state_store.load_state()
     return LifecycleResult(
         workflow_id=state.workflow_id,
@@ -243,12 +298,16 @@ def start_workflow(
 def resume_workflow(
     workflow_dir: str | Path,
     *,
+    poll_interval: float | None = None,
     foreground: bool = False,
     allow_protocol_change: bool = False,
+    release_scenarios: tuple[str, ...] = (),
     _start_event: str | None = None,
     runtime: WorkflowRuntime | None = None,
 ) -> LifecycleResult:
     """Adopt any project.yaml edits and resume a paused/stopped/failed workflow."""
+    if poll_interval is not None:
+        poll_interval = validated_poll_interval(poll_interval)
     ws = WorkflowWorkspace.locate(workflow_dir)
     with file_lock(ws.control_lock):
         if is_controller_running(ws):
@@ -274,6 +333,19 @@ def resume_workflow(
                     task.status = "pending"
                     task.failure_kind = None
                     task.detail = "retrying after user resumed from submission rejection"
+        if release_scenarios:
+            ids = set(release_scenarios)
+            from .scenario import plan_generation_attempts
+            _, known = plan_generation_attempts(load_project_config(ws.project_file), generation=state.current_generation)
+            if ids - (set(known) | set(state.muted_scenarios)):
+                raise WorkflowError("unknown scenario: " + ", ".join(sorted(ids - set(known) - set(state.muted_scenarios))))
+            state.muted_scenarios = [sid for sid in state.muted_scenarios if sid not in ids]
+            ledger = ws.state_store.load_ledger()
+            current = ledger.get_generation(state.current_generation)
+            effective = state.current_generation + int(bool(current and "evaluate" in current.stages))
+            ledger.audit_log.append({"action": "release_scenarios", "effective_generation": effective, "scenarios": sorted(ids),
+                                     "generation": state.current_generation, "timestamp": utc_now()})
+            ws.state_store.save_ledger(ledger)
         start_event = _start_event or ("recovered" if state.run_state == "running" else "resumed")
         state.run_state = WorkflowRunState.RUNNING.value
         state.pause_reason = None
@@ -282,9 +354,9 @@ def resume_workflow(
 
     if foreground or runtime is not None:
         if runtime is not None:
-            final_state = WorkflowController(ws, runtime=runtime).run_until_stop(start_event=start_event)
+            final_state = WorkflowController(ws, runtime=runtime).run_until_stop(start_event=start_event, poll_interval=poll_interval)
         else:
-            final_state = run_controller_foreground(ws, start_event)
+            final_state = run_controller_foreground(ws, start_event, poll_interval=poll_interval)
         return LifecycleResult(
             workflow_id=final_state.workflow_id,
             action="resume",
@@ -296,7 +368,7 @@ def resume_workflow(
             detail=final_state.reason,
         )
 
-    pid = spawn_controller_background(ws, start_event)
+    pid = spawn_controller_background(ws, start_event, poll_interval=poll_interval)
     state = ws.state_store.load_state()
     return LifecycleResult(
         workflow_id=state.workflow_id,
@@ -366,6 +438,9 @@ def restart_workflow(
     *,
     from_stage: str,
     generation: int | None = None,
+    tasks: str = "failed",
+    force: bool = False,
+    poll_interval: float | None = None,
     dry_run: bool = False,
     foreground: bool = False,
     allow_protocol_change: bool = False,
@@ -373,6 +448,10 @@ def restart_workflow(
     executor_factory: Any = None,
 ) -> LifecycleResult:
     """Rewind the latest generation (or specified generation) to ``from_stage`` and rerun cleanly."""
+    if poll_interval is not None:
+        poll_interval = validated_poll_interval(poll_interval)
+    if tasks not in {"failed", "all"}:
+        raise WorkflowError("restart tasks must be failed or all")
     target_stage = StageName(from_stage)
     ws = WorkflowWorkspace.locate(workflow_dir)
     with file_lock(ws.control_lock):
@@ -410,18 +489,29 @@ def restart_workflow(
                     f"{active_st.value!r} has an active run"
                 )
         to_drop = [s.value for s in seq[idx:]]
+        changes = _adopt_project_edits(ws, allow_protocol_change=allow_protocol_change, validate_only=True)
         if dry_run:
+            later = sorted(g for g in ledger.generations if g > gen)
+            active = state.active_run
+            jobs = ([dict(item=item.item_id, status=item.status, collected=item.collected,
+                          job_id=(item.handle or {}).get("job_id")) for item in active.tasks]
+                    if active and (active.generation > gen or
+                        (active.generation == gen and active.stage in to_drop)) else [])
+            plan = dict(tasks=tasks, force=force, preserved_stages=[s.value for s in seq[:idx]],
+                        archived_stages=to_drop, later_generations=later, active_jobs=jobs)
             return LifecycleResult(
                 workflow_id=state.workflow_id,
                 action="restart-dry-run",
+                restart_plan=plan,
                 root=str(ws.root),
                 run_state=state.run_state,
                 generation=gen,
                 stage=target_stage.value,
-                detail=f"Would rewind g{gen:03d} and rerun stages: {', '.join(to_drop)}",
+                config_changes=changes,
+                detail=(f"Would archive g{gen:03d} stages {', '.join(to_drop)} and later generations {later}. "
+                        f"Task policy: {tasks}. Active submissions are reconciled when applied."),
             )
 
-        changes = _adopt_project_edits(ws, allow_protocol_change=allow_protocol_change)
         # Cancel/clear any in-flight active_run belonging to dropped stages or newer generations
         # so old label/explore tasks can NEVER be committed as the rewound stage!
         state_now = ws.state_store.load_state()
@@ -436,9 +526,9 @@ def restart_workflow(
                     t.status == "submitting" and t.handle is None
                     for t in state_now.active_run.tasks
                 )
-                if has_submitting:
+                if has_submitting and not force:
                     resolved = ctrl.reconcile_submitting_tasks(state_now)
-                    if not resolved:
+                    if not resolved and not force:
                         raise WorkflowError(
                             "cannot restart while interrupted Slurm submission reconciliation "
                             "is unresolved; retry once scheduler is reachable"
@@ -452,8 +542,8 @@ def restart_workflow(
                         for t in state_now.active_run.tasks
                     )
                 )
-                if has_live:
-                    ctrl.cancel_active_jobs()
+                if has_live and not force:
+                    ctrl.cancel_active_jobs(collect_finished=True)
                 state_now = ws.state_store.load_state()
                 still_active = (
                     state_now.active_run is not None
@@ -463,46 +553,17 @@ def restart_workflow(
                         for t in state_now.active_run.tasks
                     )
                 )
-                if still_active:
+                if still_active and not force:
                     raise WorkflowError(
                         "cannot restart while remote Slurm cancellation is still unconfirmed; "
                         "retry after scheduler confirms job termination"
                     )
-                state_now.active_run = None
-                ws.state_store.save_state(state_now)
 
-        # Drop any generations strictly newer than `gen` plus stages from `target_stage` onward.
-        for newer in [g for g in list(ledger.generations) if g > gen]:
-            ledger.generations.pop(newer, None)
-            shutil.rmtree(ws.generation_dir(newer), ignore_errors=True)
-        for st_name in to_drop:
-            rec.stages.pop(st_name, None)
-            st_dir = ws.stage_dir(gen, st_name)
-            shutil.rmtree(st_dir, ignore_errors=True)
-        rec.complete = False
-        rec.accepted = None
-        rec.disposition = None
-        gen_cfg = ws.generation_config_file(gen)
-        gen_cfg.unlink(missing_ok=True)
-        ledger.audit_log.append(
-            {
-                "timestamp": utc_now(),
-                "action": "restart",
-                "generation": gen,
-                "from_stage": target_stage.value,
-                "dropped_stages": to_drop,
-            }
-        )
-        ws.state_store.save_ledger(ledger)
 
-        state = ws.state_store.load_state()
-        state.current_generation = gen
-        state.current_stage = target_stage.value
-        state.active_run = None
-        state.run_state = WorkflowRunState.STOPPED.value
-        state.pause_reason = None
-        state.reason = f"Rewound g{gen:03d} to {target_stage.value}."
-        ws.state_store.save_state(state)
+        ledger = ws.state_store.load_ledger()
+        rec = ledger.get_generation(gen) or rec
+        archive = archive_rewind(ws, state_now, ledger, rec, to_drop, tasks=tasks, changes=changes,
+                                 force=force, pre_cancel_state=state.to_dict())
 
     result = resume_workflow(
         ws.root,
@@ -510,10 +571,12 @@ def restart_workflow(
         allow_protocol_change=allow_protocol_change,
         runtime=runtime,
         _start_event="restarted",
+        poll_interval=poll_interval,
     )
     return LifecycleResult(
         workflow_id=result.workflow_id,
         action="restart",
+        archive=str(ws.root / archive),
         root=result.root,
         run_state=result.run_state,
         generation=result.generation,
