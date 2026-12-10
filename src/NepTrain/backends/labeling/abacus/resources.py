@@ -114,6 +114,7 @@ def _read_manifest(path: Path) -> dict[str, Any]:
 def validate_abacus_manifest_elements(
     manifest_path: str | Path,
     element_orders: Iterable[Iterable[str]],
+    *, require_orbitals: bool = False,
 ) -> dict[str, Any]:
     path = Path(manifest_path).expanduser().resolve()
     manifest = _read_manifest(path)
@@ -127,6 +128,10 @@ def validate_abacus_manifest_elements(
         raise AbacusResourceError(
             "ABACUS resource manifest is missing elements: " + ", ".join(missing)
         )
+    if require_orbitals:
+        missing_orbitals = sorted(e for e in required if not manifest["elements"][e].get("orbital"))
+        if missing_orbitals:
+            raise AbacusResourceError("ABACUS resource manifest is missing orbital for " + ", ".join(missing_orbitals))
     return {
         "protocol": _PROTOCOL,
         "manifest_sha256": file_sha256(path),

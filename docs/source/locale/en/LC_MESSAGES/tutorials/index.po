@@ -160,8 +160,8 @@ msgstr "[Fe spin workflow](https://github.com/aboys-cb/NepTrain/tree/master/exam
 msgid "目标磁矩、磁力标签、LAMMPS spin NPT 与多 route"
 msgstr "Target moments, magnetic-force labels, LAMMPS spin NPT, and multiple routes"
 
-msgid "普通 VASP 示例还提供 `project-lammps.yaml`，用于对照 GPUMD 与 LAMMPS NPT。 所有案例配置均为 `schema_version: 8`。"
-msgstr "The ordinary VASP example also provides `project-lammps.yaml` to compare GPUMD and LAMMPS NPT. All example configurations use `schema_version: 8`."
+msgid "普通 VASP 示例还提供 `project-lammps.yaml`，用于对照 GPUMD 与 LAMMPS NPT。 所有案例配置均为 `schema_version: 9`。"
+msgstr "The ordinary VASP example also provides `project-lammps.yaml` to compare GPUMD and LAMMPS NPT. All example configurations use `schema_version: 9`."
 
 msgid "准备并启动一代采样流程；"
 msgstr "Prepare and start one sampling generation;"

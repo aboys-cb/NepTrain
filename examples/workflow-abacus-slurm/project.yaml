@@ -1,4 +1,4 @@
-schema_version: 8
+schema_version: 9
 
 training:
   backend: torchnep
@@ -21,7 +21,7 @@ sampling:
         - ./structures
       template_path: ./gpumd-npt.in
       conditions:
-        pressure: 0  # GPUMD NPT: GPa
+        pressure_gpa: 0
         temperature_path:
           - 300
       progression:
@@ -43,10 +43,13 @@ labeling:
   backend: abacus
   input_path: ./INPUT
   resource_path: /REPLACE/WITH/YOUR/abacus-resources
-  resource_manifest_path: ./abacus-resources.json
+  # Unique matches are automatic. To select among multiple files, uncomment the applicable lines.
+  # resources:
+  #   Al:
+  #     pseudopotential: Al_ONCV_PBE.upf
+  #     orbital: Al.orb  # LCAO
   kpoint_mode: auto
   structures_per_job: 1
-  max_concurrent: 2
 
 # Optional diagnostic test; it does not control workflow convergence.
 evaluation:
@@ -94,7 +97,6 @@ execution:
       time: 01:00:00
       cpus_per_task: 32
       setup_script: ./env-abacus.sh
-      labeling_resource_path: /REPLACE/WITH/YOUR/abacus-resources
       environment:
         NEPTRAIN_ABACUS_COMMAND: srun abacus
     local:

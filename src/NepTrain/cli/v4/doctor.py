@@ -8,7 +8,7 @@ def _doctor_resource_contract(config, project):
     """Resolve the authoritative resource contract for a labeling Adapter."""
 
     backend = str(config.get("labeling", {}).get("backend", "vasp"))
-    if backend in {"model", "toy"}:
+    if backend not in {"vasp", "abacus"}:
         return None
     labeling = config["labeling"]
     execution = config["execution"]
@@ -347,13 +347,17 @@ def run_doctor(args, *, project_config=None):
             },
         }
         try:
-            resource_contract = _doctor_resource_contract(config, project)
+            # The project checker already reported missing/ambiguous selections.
+            resolved = config.get("labeling", {})
+            resource_contract = (_doctor_resource_contract(config, project)
+                                 if project_config is None or resolved.get("potcar_manifest_path")
+                                 or resolved.get("resource_manifest_path") else None)
         except (KeyError, OSError, RuntimeError, ValueError) as error:
             resource_contract = None
             failures.append("labeling resource contract")
             print(f"FAIL Labeling resource manifest: {error}")
             print(
-                "  Fill in the required elements, file paths, and actual SHA256 hashes in the manifest; see the example for your backend."
+                "  Check labeling.resource_path and any explicit resource choices in project.yaml."
             )
         labeling = config.get("labeling", {})
         labeling_backend = str(labeling.get("backend", "vasp"))

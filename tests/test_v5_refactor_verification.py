@@ -413,7 +413,8 @@ def test_backfilled_production_stage_features(tmp_path: Path):
     assert "mag -2.2" in stru_text
 
 
-def test_distributed_slurm_array_oom_escalation_ssh_outage_and_partial_stop_resume(tmp_path: Path):
+@pytest.mark.parametrize("limit", [None, 2])
+def test_distributed_slurm_array_oom_escalation_ssh_outage_and_partial_stop_resume(tmp_path: Path, limit):
     """End-to-end distributed controller test proving:
     - OOM memory_ladder escalation on `train` (not hardcoded to `select`)
     - Transient SSH ExecutionError never kills running jobs
@@ -470,7 +471,7 @@ def test_distributed_slurm_array_oom_escalation_ssh_outage_and_partial_stop_resu
                 ],
                 "selection": {"max_selected": 3, "novelty": 0.0},
             },
-            "labeling": {"backend": "toy", "structures_per_job": 1, "max_concurrent": 2},
+            "labeling": {"backend": "toy", "structures_per_job": 1, **({"max_concurrent": limit} if limit else {})},
             "evaluation": {"validation_path": "./val.xyz"},
             "workflow": {"id": "dist-test", "max_model_generations": 1, "seed": 42},
             "execution": {
@@ -612,6 +613,8 @@ def test_distributed_slurm_array_oom_escalation_ssh_outage_and_partial_stop_resu
         def launch_array(self, bundle_dirs, *, worker_commands, max_concurrent=None, memory_tier=0, job_name="arr"):
             self.counter += 1
             base_id = 2000 + self.counter
+            if bundle_dirs[0].name.startswith("stage_label"):
+                assert max_concurrent == limit
             self.array_submissions.append(len(bundle_dirs))
             handles = []
             for idx, b in enumerate(bundle_dirs, start=1):

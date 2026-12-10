@@ -2,6 +2,8 @@
 
 # Fe DeltaSpin、LAMMPS NPT 与多 route
 
+想从空目录自己建项目，可从主 README 复制包含 `workflow init`、种子标注和启动命令的完整例子。 [快速开始](../../README.zh-CN.md#workflow-quickstart)
+
 本例补充普通 Al 教程没有覆盖的三件事：约束磁矩标注、带自旋的 NPT、两个 route 的独立覆盖。
 使用 16 原子 bcc Fe，分别从共线和倾斜磁矩初态开始；目标磁矩为教程取值，不是已验证的 Fe 磁性模型。
 
@@ -16,10 +18,9 @@ Slurm 配置方法见 [VASP 教程](../workflow-vasp-slurm/README.md)。
 cd examples/workflow-vasp-deltaspin
 python -m pip install -e '../..[torchnep]'
 python make_candidates.py
-cp vasp-resources.example.json vasp-resources.json
 ```
 
-填写 `project.yaml` 中的 POTCAR 根目录，以及资源清单中 Fe/POTCAR 的真实 SHA256、TITEL 和发行版。
+填写 `labeling.resource_path`。示例选择 Fe/POTCAR，可按所需变体修改。
 按所在环境设置 LAMMPS 插件；VASP 默认选择 `vasp_ncl`，自定义 launcher 可设置 `NEPTRAIN_VASP_COMMAND`。
 
 `make_candidates.py` 生成 12 个未标注结构、`structures/fm.xyz` 和 `structures/canted.xyz`。
@@ -49,23 +50,29 @@ PY
 
 ```bash
 neptrain label seed-train.xyz --backend vasp --project project.yaml --wait --output train.xyz
-neptrain doctor --project project.yaml
-neptrain workflow run project.yaml --prepare-only
-neptrain workflow run fe-deltaspin-workflow
+neptrain workflow run project.yaml
 neptrain workflow status fe-deltaspin-workflow --jobs
 ```
 
 没有配置 test，流程仍可运行。`nep.in` 明确选择 Spin NEP Lite（`spin_mode 1`）；所有后端必须支持同一模型格式。
-`lammps-spin-npt.in` 使用 `dynspin/glsd/npt`。LAMMPS `units metal` 下温度为 K、压强为 bar、时间为 ps；
-框架按模板填充值，不与 GPUMD 的 GPa 混用。
+`lammps-spin-npt.in` 使用 `dynspin/glsd/npt`。LAMMPS `units metal` 下温度为 K、时间为 ps。项目的 `pressure_gpa` 使用 GPa，NepTrain 在渲染模板时换算成 bar。
+
+## 用 GPUMD 运行同一结构
+
+模型发布后，在已加载支持 TSPIN 的 GPUMD 的计算节点上执行。两次都使用本例的非共线 Fe 起始结构，分别输出固定晶胞和零外压轨迹。
+
+```bash
+neptrain md structures/canted.xyz --backend gpumd --spin --ensemble nvt --steps 100 --model fe-deltaspin-workflow/latest/nep.txt -o tspin-nvt.xyz
+neptrain md structures/canted.xyz --backend gpumd --spin --ensemble npt --pressure-gpa 0 --steps 100 --model fe-deltaspin-workflow/latest/nep.txt -o tspin-npt.xyz
+```
 
 ## 看什么结果
 
 - `generations/g001/01_train/plots/`：`training-convergence.png` 与 `training-parity-train.png`。
 - `generations/g001/03_select/plots/selection-pca.png`：候选与选中结构的二维分布。
-- `generations/0001/label/`：真实收敛的 spin/mforce 标签与资源来源。
+- `generations/g001/04_label/`：真实收敛的 spin/mforce 标签与资源来源。
 - `generations/g001/05_evaluate/`：新增标签的训练前 E/F/M 预测误差及 `plots/evaluation-parity.png`。
-- `generations/0001/update/`：更新后的训练集；两个 route 的覆盖分别记录。
+- `generations/g001/06_dataset/`：更新后的训练集；两个 route 的覆盖分别记录。
 - `workflow status`：说明欠缺的是精度、连续达标还是生产覆盖。
 
 本例一代预算、10–80 步轨迹和示范阈值只用于验证接口。预期可能为 `budget_exhausted`；
@@ -73,3 +80,33 @@ neptrain workflow status fe-deltaspin-workflow --jobs
 独立验证能量/磁性力导数、磁矩定义及 NPT 稳定性。
 
 本仓库的自动测试覆盖配置、结构生成和输入渲染；真实 VASP、LAMMPS 和自旋训练仍需在配置好的计算环境中验证。
+
+## 在这台集群上换材料
+
+在新材料目录放好自己的 train.xyz 和起始结构。按新材料核对训练参数与标注设置。
+
+```bash
+neptrain workflow init --from ../workflow-vasp-deltaspin/project.yaml
+neptrain workflow run project.yaml
+```
+
+## 在 Slurm 上新建 GPUMD 自旋项目
+
+在本示例目录运行下面的命令，新项目会写到独立目录。需要各向同性 NPT 时，选择 `--ensemble npt`，并把目录名换成 `Fe-npt`。
+
+```bash
+python make_candidates.py --output-dir Fe-nvt
+cp nep.in Fe-nvt/nep.in
+neptrain workflow init --profile slurm \
+  --labeling-backend vasp --training-backend torchnep --md-backend gpumd \
+  --spin --ensemble nvt --directory Fe-nvt
+cd Fe-nvt
+```
+
+在 `project.yaml` 填写 GPU、CPU 分区与 `labeling.resource_path`。在 `env-gpu.sh` 加载 TorchNEP 和支持 TSPIN 的 GPUMD，在 `env-cpu.sh` 加载 DeltaSpin VASP 环境。
+
+```bash
+neptrain label seed-train.xyz --project project.yaml --wait -o train.xyz
+neptrain workflow run project.yaml -o run
+neptrain workflow status run --jobs
+```

@@ -12,16 +12,15 @@ Slurm 任务默认提交后返回；需要等待产物再执行下一步时，�
 
 ## 训练
 
+在没有项目文件的材料目录运行 `neptrain train train.xyz`。普通训练会按数据中的元素生成缺少的 `nep.in`；有自定义输入时直接放在当前目录或传 `--config PATH`。自旋、响应和续训需要匹配的训练输入。
+
 已有项目时，`neptrain train train.xyz --project project.yaml` 使用 `training.config_path`、
 `backend`、`test_path`、`response_path`、`device`、`torch_backend`、`precision` 和
 `use_compile`。例如 `--no-compile` 会覆盖项目中的 `true`。
 项目文件里的相对路径从 YAML 所在目录解析，命令行给出的相对路径从当前目录解析。
 
 ```bash
-neptrain train train.xyz \
-  --backend torchnep \
-  --config nep.in \
-  -o nep.txt
+neptrain train train.xyz
 ```
 
 加入 target 后提交 GPU 作业：
@@ -72,11 +71,10 @@ neptrain md structures/ \
   --temperature 300 500 700 \
   --steps 100000 \
   --project project.yaml \
-  --max-concurrent 12 \
   -o trajectories.xyz
 ```
 
-当 `execution.stage_targets.sampling` 指向 Slurm 时，每个“结构 × 温度”组合运行一条轨迹。它们共享本次命令的 `--steps`。`--max-concurrent` 限制同时运行的数组元素数，默认 20。若 target 配置 `tasks_per_job: 2`，每个数组元素最多同时跑两条轨迹。加上 `--wait` 后，命令等待所有轨迹成功，再按输入结构和温度顺序合并输出。
+当 `execution.stage_targets.sampling` 指向 Slurm 时，每个“结构 × 温度”组合运行一条轨迹。它们共享本次命令的 `--steps`。默认由 Slurm 决定同时运行的数组元素数，可用 `--max-concurrent N` 设置上限。若 target 配置 `tasks_per_job: 2`，每个数组元素最多同时跑两条轨迹。加上 `--wait` 后，命令等待所有轨迹成功，再按输入结构和温度顺序合并输出。
 
 GPUMD 使用同一个命令面：
 
@@ -117,27 +115,16 @@ run {{ steps }}
 两种 backend 都会输出 `trajectory-health.json` 并标注稳定段、炸前帧和坏尾帧；
 GPUMD 非零退出但已有完整 dump 帧时也会回收这些帧。
 
-GPUMD 磁性采样需要支持自旋演化的 GPUMD、NEP-Spin 势和带 `spin:R:3` 的初始结构。
-使用 `--spin --template run.in`，在模板内选择 TSPIN、GLSD 或其他可用积分器，并在
-`dump_xyz` 中请求 `spin`。若同时请求 `mforce`，NepTrain 将预测磁力写为 `nep_mforce`，
-供轨迹健康检查使用。`{{ spin_temperature }}` 默认取任务温度，可用 `--spin-temperature`
-覆盖，适用于模板中需要显式传入自旋温度的命令。
-
-以下 `run.in` 使用固定晶胞的 TSPIN 自旋晶格动力学。
-
-```text
-potential {{ model_file }}
-velocity {{ temperature }} seed {{ seed }}
-ensemble nvt_tspin {{ temperature }} {{ temperature }} 100 mass_factor 0.001 seed {{ seed }}
-time_step 0.1
-dump_xyz {{ dump_interval }} {{ trajectory_file }} force spin mforce
-run {{ steps }}
-```
+使用支持 TSPIN 的 GPUMD、NEP-Spin 势和带 `spin:R:3` 的结构时，`--spin` 默认启用 TSPIN 自旋晶格动力学：
 
 ```bash
-neptrain md spin.xyz --backend gpumd --spin --model nep.txt \
-  --template run.in --temperature 300 --steps 1000 -o spin-trajectory.xyz
+neptrain md spin.xyz --backend gpumd --spin --ensemble nvt --temperature 300 --steps 100 -o nvt.xyz
+neptrain md spin.xyz --backend gpumd --spin --ensemble npt --temperature 300 --pressure-gpa 0 --steps 100 -o npt.xyz
 ```
+
+独立命令从当前目录读取 `nep.txt`。NVT 固定晶胞，NPT 使用各向同性 MTTK 控压。两者默认时间步长 0.1 fs，`mass_factor 0.001`，自旋与晶格共用目标温度。无模板时可用 `--timestep` 指定时间步长（ps）。生成的模板请求 `force spin mforce`，轨迹保留自旋，力和磁力用于轨迹健康检查。
+
+`workflow init --md-backend gpumd --spin` 会将所选系综的 TSPIN 输入写入 `gpumd.in`。已有自定义积分方案可继续使用 `--template run.in`；自定义模板中 `{{ spin_temperature }}` 默认取任务温度，也可用 `--spin-temperature` 指定。
 
 ## 手动采样
 
@@ -170,45 +157,22 @@ NEP 描述符；未提供时使用 SOAP（需安装 `NepTrain[soap]`），可用
 
 ## 批量标注
 
+独立运行时，当前目录中的 `INCAR` 对应 VASP，`INPUT` 对应 ABACUS。两者都有时传 `--backend` 选择。资源唯一时运行 `neptrain label selected.xyz --resources ./potentials` 即可。若有多个候选，在命令末尾加 `--resource Fe=Fe_pv/POTCAR`。ABACUS 的选择也使用库内相对路径，例如 `--resource Fe=Fe.upf --resource Fe=Fe.orb`。
+
 ```bash
 neptrain label selected.xyz \
   --backend vasp \
   --input-file INCAR \
   --resources /shared/potpaw_PBE \
-  --potcar-manifest vasp-resources.json \
   --project project.yaml \
   --structures-per-job 1 \
-  --max-concurrent 20 \
   --wait -o labeled.xyz
 ```
 
-当项目的 `execution.stage_targets.labeling` 指向 Slurm 时，`--structures-per-job` 指定每个标注任务顺序计算的结构数，`--max-concurrent` 限制同时运行的数组元素数。命令行参数优先于项目的 `labeling` 配置。所有分片成功后，`--wait` 按输入顺序合并输出。本地 process 模式仍顺序计算。
+当项目的 `execution.stage_targets.labeling` 指向 Slurm 时，`--structures-per-job` 指定每个标注任务顺序计算的结构数。默认由 Slurm 调度整个数组；需要限流时可设置 `--max-concurrent N` 或项目中的 `labeling.max_concurrent`。命令行参数优先于项目的 `labeling` 配置。所有分片成功后，`--wait` 按输入顺序合并输出。本地 process 模式仍顺序计算。
 
-`--resources` 只给出资源根目录，不足以锁定赝势版本。VASP 还必须提供
-`--potcar-manifest`；ABACUS 必须提供 `--resource-manifest`。manifest 逐文件记录
-相对路径和 SHA256，VASP 还记录精确 `TITEL`、family 和 release。例如：
+指定资源目录即可自动解析。使用项目时从 `labeling.resource_path` 继承，多候选在 `labeling.resources` 中选择。已有清单可继续使用。
 
-```json
-{
-  "protocol": "neptrain.vasp-resources.v1",
-  "family": "PBE",
-  "release": "2025-01",
-  "elements": {
-    "Fe": {
-      "path": "Fe_pv/POTCAR",
-      "sha256": "<64 hex characters>",
-      "titel": "PAW_PBE Fe_pv 02Aug2007"
-    }
-  }
-}
-```
-
-本地 target 在 prepare 时校验真实文件；远程 target 必须在
-`execution.targets.<name>.labeling_resource_path` 写目标机绝对路径，并先运行
-`neptrain doctor --project project.yaml`。worker 在真正启动 VASP/ABACUS 前会再校验一次。
-VASP 路径只接受 `Fe/POTCAR` 或 `Fe_pv/POTCAR` 这样的单层 setup 目录，并由
-NepTrain 显式写入 ASE `setups`；不会校验 manifest 中的一个文件，却让 ASE
-按默认规则读取另一个文件。
 VASP 的 `ISPIN=2` 仍只生成普通 energy/force/virial 标签。带 DeltaSpin 扩展的 VASP 6
 可通过 `LDELTASPIN=.TRUE.` 标注完整 `spin/mforce`，并支持 SOC；配置和 INCAR
 写法见 [VASP DeltaSpin](vasp-deltaspin.md)。

@@ -394,6 +394,8 @@ def select_from_files(
     paths = [candidates_path] if isinstance(candidates_path, (str, Path)) else candidates_path
     cand_frames, strata = [], []
     for path in map(Path, paths):
+        if not path.exists():
+            raise SelectionError(f"Missing candidates: {path}. Supply a trajectory XYZ or run 'neptrain md STRUCTURES'.")
         files = sorted({p for pat in ("*.xyz", "*.extxyz", "*.vasp", "POSCAR*")
                         for p in path.rglob(pat) if p.is_file()}) if path.is_dir() else [path]
         for src in files:
@@ -408,7 +410,12 @@ def select_from_files(
                         if key in frame.info]
                 strata.append("|".join(tags) or f"source={src.name}")
     if not cand_frames:
-        raise SelectionError("no candidate structures found")
+        raise SelectionError("No candidate structures found. Supply a trajectory XYZ, POSCAR, or directory of structures.")
+    if base_path and not Path(base_path).exists():
+        raise SelectionError(f"Missing reference structures: {base_path}. Supply the training set with --base PATH or omit --base.")
+    model = kwargs.get("nep_model")
+    if model is not None and not Path(model).is_file():
+        raise SelectionError(f"Missing NEP model: {model}. Pass --nep PATH to a trained model or omit --nep for SOAP.")
     ref_frames = read_structures(base_path, allow_empty=True) if base_path else []
     return select_structures(
         cand_frames,

@@ -182,8 +182,8 @@ def _run_gpumd(
     atoms = request.atoms
     try:
         if request.spin:
-            if request.template_path is None:
-                raise MdError("GPUMD spin MD requires a custom run.in template")
+            if request.template_path is None and request.spin_temperature not in (None, request.temperature):
+                raise MdError("TSPIN uses one temperature for spins and lattice. Use --temperature or supply a custom --template.")
             if not validate_spin_structure(atoms, require_mforce=False):
                 raise MdError("GPUMD spin MD requires spin:R:3 in the input structure")
             if not np.issubdtype(atoms.arrays[SPIN_KEY].dtype, np.floating):
@@ -198,6 +198,7 @@ def _run_gpumd(
                 steps=request.steps,
                 timestep_fs=timestep_fs,
                 seed=request.seed,
+                spin=request.spin,
             )
         else:
             run.read_run(request.template_path)

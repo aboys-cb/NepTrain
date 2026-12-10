@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 import uuid
 
 from NepTrain.config.loader import load_project_config, save_project_config
-from NepTrain.config.schema import ExecutionTarget, ProjectConfig
+from NepTrain.config.schema import DEFAULT_PROCESS_LABEL_CONCURRENCY, ExecutionTarget, ProjectConfig
 from NepTrain.runtime.bundle import SharedBundleInput, build_task_bundle, load_task_result
 from NepTrain.runtime.bundle_recovery import checkpoint_bundles, restore_pending_bundles
 from NepTrain.runtime.content_addressing import canonical_sha256, file_sha256
@@ -1104,7 +1104,12 @@ class WorkflowController:
         inst_prefix = self._workflow_instance_id()[:8]
         remote_ns = self._remote_namespace()
 
-        slots = self.config.labeling.max_concurrent - sum(
+        label_limit = self.config.labeling.max_concurrent
+        if label_limit is None:
+            # Slurm schedules the full group. Process workers still share host resources.
+            label_target = self.config.execution.target_for_stage("labeling")
+            label_limit = DEFAULT_PROCESS_LABEL_CONCURRENCY if label_target.executor == "process" else len(run.tasks)
+        slots = label_limit - sum(
             t.status in {"running", "submitting", "cancelling"} for t in run.tasks
         )
         for target_name, items in launchable_by_target.items():
@@ -1114,7 +1119,7 @@ class WorkflowController:
                 # One homogeneous array enforces its own limit through Slurm %N.
                 # For overlapping arrays or individual launches, reserve actual slots.
                 target = self.config.execution.targets[target_name]
-                if (slots < self.config.labeling.max_concurrent or len(launchable_by_target) > 1
+                if (slots < label_limit or len(launchable_by_target) > 1
                         or not hasattr(self._executor_for_target(target), "launch_array")
                         or len({t.memory_tier for t in items}) > 1):
                     items = items[:slots]

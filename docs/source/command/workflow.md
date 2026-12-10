@@ -28,19 +28,22 @@ neptrain smoke --profile recovery --workflow --output ./outputs/workflow-smoke
 ```bash
 neptrain workflow init \
   --profile slurm \
+  --training-backend torchnep \
+  --md-backend lammps \
   --ensemble npt \
-  --dft-backend vasp \
+  --labeling-backend vasp \
   --directory fe-project
 cd fe-project
 neptrain doctor --project project.yaml
 ```
 
-项目只接受 `schema_version: 8`。自动采样只读取 `sampling.routes`，不再接受
+新项目生成 schema 9，已有 schema 8 项目仍可读取。自动采样只读取 `sampling.routes`，不再接受
 全局 `md.structures`、`md.template_path`、`sampling.conditions` 或
 `sampling.progression`，也不在运行时迁移旧配置。
 
 当前配置职责如下：
 
+- `training.backend` 由 `--training-backend` 选择，可用 `torchnep`（默认）或 `gpumd`（调用 `nep` 训练）。
 - `md`：选择 LAMMPS/GPUMD 和推理后端。
 - `labeling`：选择 VASP、ABACUS 或微调后的等变 Teacher 模型。
 - `sampling.routes`：每条采样路径显式绑定结构、模板和温度路径。
@@ -50,7 +53,7 @@ neptrain doctor --project project.yaml
   1000 步输出一帧。自定义模板可以复用该变量，也可以显式固定间隔。
 - `execution.targets.*.setup_script`：module、Python 环境和 LAMMPS plugin。
 
-`workflow init` 只生成当前选择的 `lammps.in` 和标注后端输入。Spin 流程可使用
+`workflow init` 根据 MD 后端生成 `lammps.in` 或 `gpumd.in`，并为 VASP 或 ABACUS 写入对应的标注输入。Spin 流程可使用
 `--spin --dft-backend abacus` 或 `--spin --dft-backend vasp`；后者生成
 [VASP DeltaSpin](vasp-deltaspin.md) INCAR。
 
@@ -102,7 +105,7 @@ sampling:
 
 一个 workflow 会调度全部 route。同一个结构可以显式出现在多条 route 中；
 `route_id` 和内容指纹会隔离场景成熟度与恢复结果。高级 route 可以显式覆盖
-`production_temperatures`、`pressure` 和整套 `progression`。
+`production_temperatures`、`pressure_gpa` 和整套 `progression`。
 
 需要在飞书群中接收每轮完成和流程终态时，在 `project.yaml` 直接配置自定义
 机器人：
@@ -222,7 +225,7 @@ sampling:
 系综类型，不按参数位置推断温压，也不插入或改写物理命令。升降温、非等向压强、
 多个 `run` 阶段和固定数值都由模板控制；未知变量会在启动前报错。
 
-两种 MD 后端均提供 `timestep_ps`（ps）和 `timestep_fs`（fs）占位符。仅显式引用时才填充；模板中写死的时间步长保持原样。内置 LAMMPS 模板使用 `timestep {{ timestep_ps }}`。任务接口的时间步长默认是 0.001 ps，命令行和工作流未另外设置时沿用此值。压力按所选软件和模板的原生单位直接填充，不做后端间转换。
+两种 MD 后端均提供 `timestep_ps`（ps）和 `timestep_fs`（fs）占位符。仅显式引用时才填充；模板中写死的时间步长保持原样。内置 LAMMPS 模板使用 `timestep {{ timestep_ps }}`。任务接口的时间步长默认是 0.001 ps，命令行和工作流未另外设置时沿用此值。项目中的 `pressure_gpa` 统一以 GPa 填写。渲染 `{{ pressure }}` 时，GPUMD 使用 GPa，LAMMPS 的 `units metal` 使用换算后的 bar。
 
 GPUMD 模板可用变量：
 
@@ -247,10 +250,7 @@ GPUMD 模板可用变量：
 `time_step`（缺失 Time 时还使用末次 dump 间隔）；变时间步长或变输出间隔的多阶段
 轨迹尚不能保证恢复正确步号。GPUMD 与 LAMMPS 共用轨迹健康检查和失败窗口契约。
 
-GPUMD 磁性工作流设置 `md.backend: gpumd` 和 `md.spin: true`，并在 route 的
-`template_path` 指定磁性 `run.in`。积分器和物理参数由模板决定。起始结构须含
-`spin:R:3`，采样用的 `dump_xyz` 须输出 `spin`；可同时输出 `mforce`，NepTrain
-将其保存为 `nep_mforce`。参见 [TSPIN 示例](manual.md)。
+`neptrain workflow init --md-backend gpumd --spin` 会设置 `md.spin: true` 并生成采样路线使用的 `gpumd.in`。选择 `--ensemble nvt` 使用固定晶胞的 `nvt_tspin`，选择 `--ensemble npt`（默认）使用各向同性控压的 `npt_tspin`。起始结构须含 `spin:R:3`。模板的 `dump_xyz` 输出力、自旋和磁力；轨迹保留自旋，力和磁力用于健康检查。自定义积分器可通过路线的 `template_path` 指定。参见 [独立运行示例](manual.md)。
 
 每条 route 的 `conditions.temperature_path` 是有顺序的温度探路路径。例如
 `[300, 500, 700, 900]` 会先验证 300 K，只有通过后才解锁 500 K。
@@ -472,7 +472,7 @@ labeling:
 
 逐原子 `spin_active:I:1` 优先于元素列表，适用于同种元素只有部分位点受约束的情况。不设置元素列表时兼容原有行为：优先使用逐原子掩码；VASP 其次使用 INCAR 的 `DELTASPIN_ATOMS`；没有掩码时按输入磁矩是否严格非零判断，不设大小阈值。元素列表不从 `nep.in` 推断，训练模型的 `spin_dof_type`、`spin_env_type` 与 DFT 约束应分别按物理问题设置。
 
-此设置同时用于 workflow 和 `neptrain label --project project.yaml`。DFT 输出保留实际约束掩码，LAMMPS 按原子 ID 传递它，GPUMD 按全体系 dump 的原子顺序传递它；若要改变已有结构的约束策略，也需修改或删除其 `spin_active`。未配置此字段的旧项目无需迁移，仍使用 schema 8。它改变物理标注设置，不属于队列或资源参数调整，已有 workflow 应按科学输入变更处理。
+此设置同时用于 workflow 和 `neptrain label --project project.yaml`。DFT 输出保留实际约束掩码，LAMMPS 按原子 ID 传递它，GPUMD 按全体系 dump 的原子顺序传递它；若要改变已有结构的约束策略，也需修改或删除其 `spin_active`。此字段可选。它改变物理标注设置，不属于队列或资源参数调整，已有 workflow 应按科学输入变更处理。
 
 LAMMPS 和 GPUMD 输出的模型磁力保存为 `nep_mforce`，供轨迹健康检查使用。DFT 的 `mforce` 保存实际约束乘子。
 
@@ -490,22 +490,18 @@ labeling:
   backend: vasp
   input_path: ./INCAR
   resource_path: /shared/potpaw_PBE
-  potcar_manifest_path: ./vasp-resources.json
   kpoint_mode: auto
   structures_per_job: 1
-  max_concurrent: 20
 ```
 
 `auto` 会优先保留 VASP INCAR 中的 `KSPACING`/`KGAMMA`，或 ABACUS INPUT
 中的 `kspacing`。输入中没有这些设置时，适配器才按默认参数生成网格。
 
-`structures_per_job` 决定每个 VASP/ABACUS 调度任务包含多少个 FPS 选中结构；
-`max_concurrent` 限制 workflow 已提交但尚未收集或记为终态失败的标注分片数，
-包括仍在排队的分片。默认值分别为 `1` 和 `20`。例如 FPS 选中 100 个结构时，
-默认生成 100 个单结构任务。Slurm target 首次最多提交 20 个分片，之后按可用名额
-滚动补交。启动环境和资源请求一致的多个分片共享一次 array 提交，只有一个分片时
-提交普通作业。若 Slurm 因队列配额或 array 大小限制拒绝整批，Controller 会缩小后续批次。
-更新时已创建的标注任务组沿用原提交方式，新任务组开始使用 array。
+VASP 和 ABACUS 默认每个任务处理一个结构。例如选中 100 个结构，在默认分组下会一次提交
+`--array=1-100`，由 Slurm 按资源和账户配额安排运行。需要主动限流时，可在
+`labeling` 中设置 `max_concurrent: 8`，同一个数组将使用 `--array=1-100%8`。
+`structures_per_job` 控制一个标注任务顺序处理的结构数。只有一个任务时提交普通作业。
+若 Slurm 因队列配额或数组大小限制暂缓整批提交，工作流会缩小后续批次。
 
 每个 array 元素仍有自己的任务目录、`jobid_index` 和结果。提交前保存分片映射，
 `workflow resume` 可通过提交端回执或 Slurm 记录恢复对应 job ID。若提交结果
@@ -516,13 +512,7 @@ Controller 只合并正常完成并通过标签校验的结构。常规推进时
 会保存诊断并跳过；最终结果仍按原始 FPS 顺序写入 `selected-labels.xyz`。
 如果本轮没有任何标注通过，workflow 会进入 `stalled`。
 
-VASP 的 `potcar_manifest_path` 和 ABACUS 的 `resource_manifest_path` 是
-必填 provenance。它们固定逐元素资源相对路径与 SHA256；VASP 还固定精确
-`TITEL`、family 和 release。prepare 会先验证所有 sampling route 的元素覆盖，
-本地 target 同时验证真实文件。远程资源库不打包上传，远程 labeling target
-必须给出自己的绝对 `labeling_resource_path`，并用 `doctor` 在提交前逐文件验证。
-manifest 中 `Fe/POTCAR` 或 `Fe_pv/POTCAR` 的 setup 目录会直接驱动 ASE 的
-POTCAR 选择，校验路径和计算路径是同一个文件。
+VASP 和 ABACUS 自动解析 `labeling.resource_path`。多候选时直接在 `labeling.resources` 指定元素对应的相对路径。已有项目仍可指定固定的资源清单。
 
 确实需要 NepTrain 接管时再显式配置：
 
@@ -669,20 +659,6 @@ neptrain workflow restart workflow \
 
 本代已有采样证据时，修改 `sampling.candidate_pool.health`（例如 Fe 磁矩范围）后可用 `workflow restart workflow --from explore --tasks all --dry-run` 预览。正式执行将保留训练、归档该代旧采样及下游记录，并按新阈值重新采样。从 `select` 或 `label` 重启会继续使用原候选池，不能借此采用新的健康阈值。其他字段的允许范围见下文“修改运行中的项目配置”。
 
-暂停控制器（`stop --keep-jobs`）后，若当前代尚未准备任何采样任务，或上一代已完整结束，
-可修改 route 的 `progression.steps`、改用一个新路径的采样模板，并调整候选健康阈值。
-`resume` 记录配置更新并保留已有训练任务、标签和历史 ledger。模板须另存新路径；
-直接覆盖旧模板仍按输入损坏拒绝。完整 route fingerprint 继续追踪实际输入，
-另用 `maturity_fingerprint` 判断成熟度是否可沿用：仅修改简单 LAMMPS 模板中
-`dump ... custom N ...`、`thermo N`、`dump_modify ID every N` 的正整数输出间隔时，
-继承已有成熟度。历史 attempt ID、模板哈希和 route 指纹仍保留在各条证据中。
-积分器、步长、控温控压、输出字段、初始结构、温度路径或 progression 改变时仍重置。
-变量表达式、续行、多行引用等未明确支持的写法保守地按完整输入区分。
-旧历史没有成熟度指纹时，原样输入仍正常继承，并在下一次正常 update 时补记指纹；
-不能证明等价的旧模板变更不会自动继承。减少输出帧后，新轨迹仍须通过现有健康检查，
-继承历史不表示新轨迹已验收。
-已经存在采样候选池或未登记的采样任务时拒绝接纳这些编辑。
-
 预览列出本代将回退的阶段、后续代、配置变化及任务策略。对 `label` 或 `explore` 任务组，默认 `--tasks failed` 保留已验证结果，并尝试收集已完成但尚未取回的结果。正式重启以成功校验和收集的数量为准；需要重试的任务使用新 attempt。`--tasks all` 重建整组。重启点之前的阶段保留；旧执行记录及下游结果归档。仍在运行、清理或状态不明的作业会列出作业号和查询结果。
 
 集群故障导致取消长期停留在 `COMPLETING`，或无法确认旧任务退出时，可以显式使用 `--force` 放弃旧 attempt。旧任务记录和文件保留用于排查，新任务使用独立执行目录，旧任务迟到的结果不再用于当前流程。`--tasks failed` 仍保留已经收集的成功结果。
@@ -776,65 +752,36 @@ neptrain workflow stop workflow --keep-jobs
 
 ### 修改运行中的项目配置
 
-调整 QoS、分区或并发数时，先停止主流程并保留计算任务，再编辑运行目录里的
-`project.yaml`，最后恢复：
+下面使用运行目录名 `run/`，所有命令都在材料目录执行。首次准备前改 `project.yaml`。流程启动后改 **`run/project.yaml`**。运行中的控制器会在每次推进阶段或轮询作业时重读这个文件。直接保存即可，已提交的作业继续使用提交时的参数。先看当前阶段，再决定改动应当用于后续任务，还是需要重算本轮。
 
 ```bash
-neptrain workflow stop workflow --keep-jobs
-# Edit workflow/project.yaml, for example execution.targets.dft.qos.
-neptrain workflow status workflow
-neptrain workflow resume workflow
+neptrain workflow status run --jobs
 ```
 
-编辑运行目录内的 `project.yaml`，再用 `status` 查看待生效字段。未接纳的编辑不改变当前运行参数；配置写错时仍可查看已接受设置和作业记录，JSON 的 `config_error` 给出原因。`resume`、`restart` 和 `extend` 预检本次允许接纳的变更，并报告旧值、新值和生效范围。处于 `stalled` 状态时直接预览阶段重启，确认后用同一命令去掉 `--dry-run` 接纳修改和重启。
-
-`workflow.convergence` 的 RMSE、R²、有效标签数、连续代数和生产覆盖判据也可按此流程调整，
-但须在下一次精度 `evaluate`（旧协议为 `diagnose`）任务准备前停止 Controller。
-例如当前代仍在 `label` 时，`stop --keep-jobs` 会保留正在运行的 DFT 作业；
-编辑运行目录中的 `project.yaml` 后执行 `status` 预览、`resume` 接纳。
-新判据只用于随后创建的精度评估任务；已经提交的标签和已完成的科学记录不重算、
-不改写。配置变更有快照和审计记录。若只是放宽 RMSE 上限、降低 R² 下限或
-降低有效标签数等，旧标准下已经通过的代次仍然有效，连续通过计数保留；
-旧失败不会因放宽而追溯变成通过。只有新标准收紧了单代精度要求，才清零旧连续计数。
-生产覆盖和要求连续多少代的调整会重新用于后续决策，但不清除单代精度通过证据。
-若本代精度评估已经准备或完成，先让本代按旧判据结束，再在下一代评估前调整。
-
-允许调整已有执行目标的 `qos`、`partition`、`time`、`cpus_per_task`、`gpus_per_node`、
-`memory_ladder`，以及仅用于申请资源的 Slurm `directives`。这些资源修改用于随后提交的任务，
-已提交或正在运行的作业保持原来的资源申请。主机、执行器以及执行目标的增删仍不支持直接修改。
-
-已有执行目标的 `command`、`environment`、`setup_script` 路径和脚本内容，以及采样目标的 `tasks_per_job` 和 `mpi_ranks` 也可以修改。
-恢复时会提示这些修改可能改变程序版本或数值环境，并保存新版本，无需手动维护哈希。
-环境变量值在提示和变更记录中隐藏。新的启动设置只用于随后新建的任务包；已经准备、排队或
-运行的任务保留其保存的启动设置，恢复不会自动重提这些作业，也不会重算历史结果。
-
-启动脚本版本保存在 `.neptrain/launch-inputs/`，每个任务包还保存自己的 `target-setup.sh`。
-主流程运行期间编辑原脚本不会改变当前主流程使用的版本；停止并恢复后才接受新版本。
-旧版已提交作业可能仍直接引用原脚本，若该作业尚未开始，修改原文件可能改变它的启动环境；
-检测到这种引用时会额外提示。新版不能改写调度器已经保存的旧脚本。
-
-例如，希望 ABACUS 的 MPI 进程数跟随 Slurm 申请的任务数，可以在 setup 脚本中设置：
+**例一：把后续 DFT 作业换到另一个分区，保留已经在算的作业。** 在编辑器里把 `execution.targets.cpu.partition` 改为新分区。这里的 `cpu` 是快速开始中的标注目标，自己的项目以 `execution.stage_targets.labeling` 为准。
 
 ```bash
-export NEPTRAIN_ABACUS_COMMAND="mpirun -np ${SLURM_NTASKS:-1} abacus"
+vi run/project.yaml
 ```
 
-再通过目标的 `directives: ["--ntasks=2"]` 申请两个任务。申请 GPU 数量本身不会修改硬编码的
-`mpirun -np 1`；`--map-by` 等绑定选项仍需按平台设置。
+控制器读到修改后，新提交的作业使用新分区。已进入 Slurm 队列的作业仍用原申请。如果当前标注作业也要换分区，用 `neptrain workflow stop run` 停止控制器并取消在途作业，再修改配置，按下面的标注重试步骤操作。
 
-`labeling.max_concurrent` 在恢复后作用于当前标注任务组：提高上限可继续补交任务；
-降低上限不会取消已有作业，而是等在途任务降到上限以下再补交。
-`labeling.structures_per_job` 只影响后续新建的标注任务组，不重新拆分当前任务。
-`execution.poll_interval` 和通知配置在主流程恢复后生效；日志和变更记录中的飞书密钥及
-webhook 会隐藏。
+**例二：标注到一半失败，只重试失败项。** 修好环境或资源设置后，在控制器已停止时先预览。核对代次、要重算的阶段和已有作业，再执行第二条。正式重启会继续运行流程。
 
-精度阈值可在下一次精度评估前、控制器停止时修改。已有计划首次开启收敛时会追加最终训练预留代。采样代已经决定进入最终训练后，系统会拒绝使该决定失效的更改，例如提高连续达标代数或收紧误差上限。需要按新要求重新采样时，可用已合并的训练集准备新流程。对不支持的变更，恢复命令会指出具体字段并拒绝整批编辑。
-增加代数预算仍使用 `workflow extend`。模型、标签、输入模板和已完成结果继续严格检查哈希。
+```bash
+neptrain workflow restart run --from label --tasks failed --dry-run
+neptrain workflow restart run --from label --tasks failed
+```
 
-配置版本快照保存在 `.neptrain/configurations/`，manifest 保留已接受修改的历史。
-旧 workflow 首次使用新版时，应在原配置尚未改动时执行 `stop --keep-jobs`，以保存比较基准。
-如果旧流程已经修改且没有基准，需先恢复原配置再执行上述步骤；不会通过重写哈希把未知修改
-直接当作有效配置。新建流程在 prepare 时自动保存基准。此功能不要求重建已有结果或升级流程协议。
+| 我想做什么 | 怎么操作，什么时候生效 |
+|---|---|
+| 预览后改了材料目录的 `INCAR`、`nep.in` 或结构 | 重跑原来的 `workflow run project.yaml -o run --prepare-only` 会列出变化。采用修改时用新的空目录，例如 `neptrain workflow run project.yaml -o run-v2 --prepare-only`，核对后执行 `neptrain workflow run run-v2`。使用原快照则运行 `neptrain workflow run run`。 |
+| 调整采样温度或步数 | 直接修改 `run/project.yaml` 中相应路线的 `conditions.temperature_path` 或 `progression.steps`，新建的采样任务会使用这些值。如果本代已开始采样且要按新设置重算本代，先用 `neptrain workflow stop run --keep-jobs` 停止控制器，再用 `neptrain workflow restart run --from explore --tasks all --dry-run` 核对，再去掉 `--dry-run` 执行。该操作会连同后续阶段一起重算。 |
+| 调整每轮最多送标注的结构数 | 直接改 `sampling.selection.max_selected`。新的选择阶段使用新上限。本代已完成选择、需要重新选时，先停止控制器，再预览 `neptrain workflow restart run --from select --tasks all --dry-run`，并核对下游标注是否需要重算。 |
+| 调整收敛阈值 | 直接改 `workflow.convergence.acquisition_max_rmse`，在需要使用新阈值的评估阶段开始前保存。历史标签与已完成的评估记录保留。 |
+| 把一代试跑延长到五代 | 在控制器已停止或预算耗尽时执行 `neptrain workflow extend run 5`，再执行 `neptrain workflow resume run`。`5` 是新的采样总代数。 |
+| 改赝势、DFT 输入或 k 点 | 流程已记录标注结果时，请在改动前用 `neptrain workflow stop run --keep-jobs` 暂停控制器。改动会影响标签的可比性。已有标签时，优先用统一的标注设置准备新训练集和新流程。确实要沿用已有标签时，核对差异，再显式使用 `--allow-protocol-change`。 |
+| 刚才单独提交的种子标注还在排队 | `label --wait` 提交后会打印作业号、任务数和查询命令。可从另一个终端复制该命令查看状态，断线后用 `neptrain task wait 任务目录` 继续等待并收集输出。 |
 
 每代目录直接对应用户关心的阶段：
 
@@ -910,7 +857,7 @@ ledger 缺失、publication 唯一副本损坏或 artifact 路径逃出 workflow
 
 ## 新手检查清单
 
-`workflow init` 生成的是待填写的项目。先补齐训练集、训练输入、route 结构、标注资源和环境，再运行 `doctor --project project.yaml`。重复 init 会提示已有文件；不要为继续使用项目而加 `--force`，该选项会覆盖生成的配置、模板、资源清单和环境脚本。
+`workflow init` 生成的是待填写的项目。先补齐训练集、训练输入、route 结构、标注资源和环境，再运行 `doctor --project project.yaml`。重复 init 会提示已有文件；不要为继续使用项目而加 `--force`，该选项会重新生成项目配置。
 
 `doctor` 将独立问题汇总为 `FAIL`（必须修复）、`WARN`（提示）和 `OK`。缺少 test 或未启用自动收敛只提示。初始种子尚未标注时，先按对应案例完成独立标注，再检查整个项目。环境检查成功不代表 DFT、训练或 MD 已实际通过。
 

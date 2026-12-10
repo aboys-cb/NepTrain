@@ -1,4 +1,4 @@
-schema_version: 8
+schema_version: 9
 
 training:
   backend: torchnep
@@ -21,7 +21,6 @@ sampling:
         - ./candidates.xyz
       template_path: ./gpumd-nvt.in
       conditions:
-        pressure: 0  # GPUMD: GPa; unused by the fixed-volume NVT template
         temperature_path:
           - 50
       progression:

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 from typing import Any, Mapping, Sequence
@@ -118,7 +119,7 @@ def _submit_async_operation(
     payload: Mapping[str, Any],
     input_files: Mapping[str, str | Path],
     structure_batches: Sequence[tuple[Path, Mapping[str, Any]]] = (),
-    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+    max_concurrent: int | None = DEFAULT_MAX_CONCURRENT,
     force: bool = False,
     workdir: str | Path | None = None,
     wait: bool = False,
@@ -208,6 +209,13 @@ def _submit_async_operation(
             atomic_write_json(op_file, submitting_state)
             raise
         atomic_write_json(op_file, {**submitting_state, **receipt, "state": "running"})
+        if target.executor == "slurm":
+            submitted = handles if len(bundles) > 1 else [handle]
+            first = submitted[0]
+            job = first.metadata.get("array_base_job_id") or first.job_id
+            size = len({h.job_id for h in submitted})
+            print(f"Submitted Slurm job {job} ({size} scheduler task(s)). Work directory: {op_dir}\n"
+                  f"  neptrain task status {shlex.quote(str(op_dir))}", file=sys.stderr, flush=True)
 
     if wait:
         return wait_manual_operation(op_dir, poll_interval=poll)
@@ -223,7 +231,7 @@ def _submit_async_operation(
 def run_manual_train(
     train_file: str | Path,
     *,
-    config_file: str | Path,
+    config_file: str | Path | None,
     output_path: str | Path,
     backend: str = "torchnep",
     device: str = "cuda",
@@ -245,6 +253,12 @@ def run_manual_train(
     _check_output_writable(out, force=force)
     spec = registry.training(backend)
     effective_test = test_file if spec.supports_test_file else None
+
+    if config_file is None:
+        config_file = Path("nep.in")
+        if not config_file.exists():
+            from NepTrain.workflow.material import generate_manual_nep
+            generate_manual_nep(config_file, backend, train_file, effective_test, response_file, restart_file)
 
     if target is not None and (target.executor == "slurm" or target.is_remote or target.command
                                or target.setup_script or target.environment):
@@ -321,7 +335,7 @@ def run_manual_md(
     pressure_gpa: float = 0.0,
     ensemble: str | None = None,
     steps: int = 10000,
-    timestep: float = 0.001,
+    timestep: float | None = None,
     spin: bool = False,
     spin_temperature: float | None = None,
     template_path: str | Path | None = None,
@@ -333,7 +347,7 @@ def run_manual_md(
     lmp_command: str | None = None,
     mpiexec: str | None = None,
     seed: int = 20260721,
-    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+    max_concurrent: int | None = DEFAULT_MAX_CONCURRENT,
     force: bool = False,
     target: ExecutionTarget | None = None,
     workdir: str | Path | None = None,
@@ -343,7 +357,10 @@ def run_manual_md(
     out = Path(output_path).expanduser().absolute()
     _check_output_writable(out, force=force)
     registry.md(backend)
-    if max_concurrent < 1:
+    if timestep is None:
+        from NepTrain.backends.md.gpumd_io import DEFAULT_TSPIN_TIMESTEP_FS
+        timestep = DEFAULT_TSPIN_TIMESTEP_FS / 1000 if spin and backend == "gpumd" and template_path is None else 0.001
+    if max_concurrent is not None and max_concurrent < 1:
         raise ManualTaskError("--max-concurrent must be positive")
     if len(temperatures) == 0:
         raise ManualTaskError("at least one temperature is required")
@@ -382,6 +399,12 @@ def run_manual_md(
             else ((target.mpi_ranks if target is not None else None) or 1)
         ),
     )
+    if not Path(structures_source).expanduser().exists():
+        raise ManualTaskError(f"Missing MD structures: {structures_source}. Supply an XYZ, POSCAR, or structure directory.")
+    if not Path(model_file).expanduser().is_file():
+        raise ManualTaskError(f"Missing MD model: {model_file}. Run 'neptrain train train.xyz' or pass --model PATH.")
+    if template_path and not Path(template_path).expanduser().is_file():
+        raise ManualTaskError(f"Missing MD template: {template_path}. Supply --template PATH or omit it for ordinary MD.")
     frames = read_structures(structures_source, exclude_output=out)
 
     if target is not None and (target.executor == "slurm" or target.is_remote or target.command
@@ -498,6 +521,7 @@ def run_manual_label(
     input_file: str | Path | None = None,
     resource_dir: str | Path | None = None,
     manifest_file: str | Path | None = None,
+    resources: dict | None = None,
     kpoint_mode: str = "auto",
     kpoints: tuple[int, int, int] | None = None,
     kspacing: float | None = None,
@@ -512,7 +536,7 @@ def run_manual_label(
     n_cpu: int | None = None,
     teacher_profile: str = "ordinary",
     structures_per_job: int | None = None,
-    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+    max_concurrent: int | None = DEFAULT_MAX_CONCURRENT,
     force: bool = False,
     target: ExecutionTarget | None = None,
     workdir: str | Path | None = None,
@@ -529,9 +553,21 @@ def run_manual_label(
         structures_per_job = (
             DEFAULT_STRUCTURES_PER_MODEL_JOB if spec.kind == "teacher" else DEFAULT_STRUCTURES_PER_LABEL_JOB
         )
-    if structures_per_job < 1 or max_concurrent < 1:
+    if structures_per_job < 1 or (max_concurrent is not None and max_concurrent < 1):
         raise ManualTaskError("--structures-per-job and --max-concurrent must both be positive")
     frames = read_structures(structures_source, exclude_output=out)
+
+    if backend in {"vasp", "abacus"} and manifest_file is None:
+        from NepTrain.backends.labeling.resource_selection import resolve_manifest
+
+        elements = sorted({symbol for frame in frames for symbol in frame.get_chemical_symbols()})
+        if target is None and resources:
+            unused = sorted(set(resources).difference(elements))
+            if unused:
+                raise ManualTaskError(f"--resource selects elements absent from the input: {', '.join(unused)}")
+        manifest_file = resolve_manifest(backend, resource_dir, elements, resources, target,
+                                         out.parent / ".neptrain/resources", input_file,
+                                         spin=any("spin" in frame.arrays for frame in frames))
 
     from NepTrain.core.manual_bundle import validate_label_inputs
     validate_label_inputs(frames, backend=backend, resource_manifest=manifest_file,
@@ -560,6 +596,9 @@ def run_manual_label(
                 inputs["manifest.json"] = manifest_file
             if model_path:
                 inputs["teacher_model"] = model_path
+            if target.executor == "slurm":
+                print(f"Submitting {len(frames)} structures in {len(batches)} labeling batches.",
+                      file=sys.stderr, flush=True)
             return _submit_async_operation(
                 kind="label",
                 target=target,

@@ -10,6 +10,12 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
+from NepTrain import NepTrainError
+
+
+class DescriptorDependencyError(RuntimeError, NepTrainError):
+    """Descriptor backend dependency could not be loaded."""
+
 
 GLOBAL_MEAN = "global_mean"
 ELEMENTWISE_MEAN_STD = "elementwise_mean_std"
@@ -20,8 +26,8 @@ def _nep_adapters():
     try:
         import nep_adapters
     except ImportError as error:
-        raise RuntimeError(
-            "NEPAdapters is required. Install a matching nep-adapters wheel."
+        raise DescriptorDependencyError(
+            "NEP descriptors require NEPAdapters. Install a matching nep-adapters wheel in this Python environment."
         ) from error
     return nep_adapters
 
@@ -135,7 +141,13 @@ class DescriptorCalculator:
             self.calculator = Nep3Calculator(**calculator_kwargs)
             self.feature_dim: int = int(self.calculator.model_info.descriptor_dim)
         elif calculator_type == "soap":
-            from dscribe.descriptors import SOAP
+            try:
+                from dscribe.descriptors import SOAP
+            except ImportError as error:
+                raise DescriptorDependencyError(
+                    f"Cannot load SOAP ({error}). Install it with: python -m pip install 'NepTrain[soap]'; "
+                    "or pass --nep PATH to a trained NEP model."
+                ) from error
 
             self.calculator = SOAP(**calculator_kwargs, dtype="float32")
             self.feature_dim = int(self.calculator.get_number_of_features())

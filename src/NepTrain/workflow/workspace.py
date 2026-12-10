@@ -26,8 +26,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 from typing import Any, Mapping
 
+from NepTrain.runtime.content_addressing import file_sha256
 from NepTrain.config.loader import save_project_config
 from NepTrain.config.schema import ProjectConfig
 from NepTrain.runtime.persistence import (
@@ -91,19 +93,22 @@ class WorkflowWorkspace:
         atomic_write_text(
             ws.root / "README.md",
             "# NepTrain Workflow (Layout v5)\n\n"
-            "- `project.yaml`: Active configuration (editable when paused or stopped; comments preserved).\n"
+            "- `project.yaml`: Active configuration. Running controllers reread this file at each stage step or job poll.\n"
             "- `latest/`: Latest activated `nep.txt`, `train.xyz`, `summary.md`, and `metrics.json`.\n"
             "- `inputs/`: Initial frozen inputs.\n"
             "- `generations/g001..gNNN/`: Ordered stage directories (`01_train` .. `06_dataset`) with per-generation `config.yaml`.\n"
             "- `logs/`: Controller logs.\n"
             "- `.neptrain/`: Managed internal state, content-addressed hardlink store, and execution task bundles.\n\n"
-            "Common commands:\n"
-            "- `neptrain workflow status . --jobs`\n"
-            "- `neptrain workflow resume .`\n"
-            "- `neptrain workflow accept .`  (activate rolled-back candidate and continue)\n"
-            "- `neptrain workflow restart . --from train`\n"
-            "- `neptrain workflow extend . 15`\n"
-            "- `neptrain workflow stop .`\n",
+            "## Change settings during a run\n\n"
+            "Edit this directory's `project.yaml` while the workflow runs. "
+            "Changes to the target partition apply to new submissions. "
+            "Changes to the selection budget apply when the next selection stage starts. "
+            "Submitted jobs retain their original settings. "
+            "Check progress with `neptrain workflow status . --jobs`.\n\n"
+            "To retry a failed labeling stage, stop the controller and preview "
+            "`neptrain workflow restart . --from label --tasks failed --dry-run`. "
+            "Remove `--dry-run` to apply. To extend a one-generation trial to five, "
+            "use `neptrain workflow extend . 5` while stopped and then resume.\n",
         )
         return ws
 
@@ -246,34 +251,56 @@ class WorkflowWorkspace:
         rel_target = os.path.relpath(target_dir.resolve(), start=link.parent.resolve())
         return atomic_symlink(rel_target, link)
 
-    def snapshot_initial_inputs(self, config: ProjectConfig) -> ProjectConfig:
-        """Freeze initial user inputs into inputs/ preserving original filenames."""
-        raw = config.to_dict()
+    @staticmethod
+    def _last_output_file(project: Path) -> Path:
+        return project.parent / ".neptrain" / f"{project.name}.last-output.json"
 
-        def copy_file_into(src_str: str | None, subdir: str, fixed_name: str | None = None) -> str | None:
+    def remember_output(self, project: Path) -> None:
+        try:
+            atomic_write_json(self._last_output_file(project), {"directory": str(self.root)})
+        except OSError as error:
+            print(f"Could not record the run directory beside {project}: {error}. "
+                  f"For reuse, pass --from {self.project_file}", file=sys.stderr)
+
+    @classmethod
+    def last_output_for(cls, project: Path, workflow_id: str) -> Path | None:
+        marker = cls._last_output_file(project)
+        default = project.parent / workflow_id
+        candidates = [default, project.parent / "run"]
+        if marker.is_file():
+            candidates.insert(0, Path(json.loads(marker.read_text())["directory"]))
+        for directory in candidates:
+            receipt = directory / ".neptrain/source.json"
+            if receipt.is_file() and json.loads(receipt.read_text()).get("project") == str(project):
+                return directory
+        return None
+
+    def _initial_input_plan(self, config: ProjectConfig):
+        """Map snapshot destinations to source paths, including absent optional inputs."""
+        raw = config.to_dict()
+        sources = {}
+
+        def file_path(src_str, subdir, fixed_name=None):
             if not src_str or src_str == "auto":
                 return src_str
             src = Path(src_str)
-            if not src.is_file():
-                return src_str
-            name = fixed_name or src.name
-            dst = self.inputs_dir / subdir / name if subdir else self.inputs_dir / name
-            atomic_copy_file(src, dst)
-            return str(dst.relative_to(self.root))
+            dst = self.inputs_dir / subdir / (fixed_name or src.name)
+            sources[dst] = (src, False)
+            return str(dst.relative_to(self.root)) if src.is_file() else src_str
 
-        raw["training"]["initial_path"] = copy_file_into(
+        raw["training"]["initial_path"] = file_path(
             raw["training"].get("initial_path"), "", "initial_train.xyz"
         )
         for key in ("config_path", "test_path", "response_path", "supplement_path"):
             if raw["training"].get(key):
                 role_dir = key.removesuffix("_path")
-                raw["training"][key] = copy_file_into(
+                raw["training"][key] = file_path(
                     raw["training"][key], f"training/{role_dir}"
                 )
 
         for route in raw["sampling"]["routes"]:
             rid = route["id"]
-            route["template_path"] = copy_file_into(
+            route["template_path"] = file_path(
                 route["template_path"], f"routes/{rid}"
             )
             new_structs: list[str] = []
@@ -288,30 +315,58 @@ class WorkflowWorkspace:
                     suffix_idx += 1
                 used_names.add(candidate_name)
                 dst = self.inputs_dir / "routes" / rid / "structures" / candidate_name
-                _copy_dir_preserving_names(src, dst)
+                sources[dst] = (src, True)
                 new_structs.append(str(dst.relative_to(self.root)))
             route["structures"] = new_structs
 
         for key in ("input_path", "potcar_manifest_path", "resource_manifest_path", "model_path"):
             if raw["labeling"].get(key):
                 role_dir = key.removesuffix("_path")
-                raw["labeling"][key] = copy_file_into(
+                raw["labeling"][key] = file_path(
                     raw["labeling"][key], f"dft/{role_dir}"
                 )
 
         if raw.get("evaluation", {}).get("validation_path"):
-            raw["evaluation"]["validation_path"] = copy_file_into(
+            raw["evaluation"]["validation_path"] = file_path(
                 raw["evaluation"]["validation_path"], "validation"
             )
 
         for tname, tcfg in raw["execution"]["targets"].items():
             setup = tcfg.get("setup_script")
-            if setup and setup != "auto" and Path(setup).is_file():
-                tcfg["setup_script"] = copy_file_into(setup, "env", f"{tname}.sh")
+            if setup and setup != "auto":
+                tcfg["setup_script"] = file_path(setup, "env", f"{tname}.sh")
 
-        snap = ProjectConfig.from_mapping(raw)
+        return ProjectConfig.from_mapping(raw), sources
+
+    def snapshot_initial_inputs(self, config: ProjectConfig) -> ProjectConfig:
+        snap, sources = self._initial_input_plan(config)
+        for dst, (src, is_structure) in sources.items():
+            if is_structure or src.is_file():
+                _copy_dir_preserving_names(src, dst)
         save_project_config(snap, self.project_file)
         return snap
+
+    def changed_source_inputs(self, config: ProjectConfig) -> list[str]:
+        """Compare original files with the bytes recorded at prepare, including old workspaces."""
+        _, sources = self._initial_input_plan(config)
+        hashes_file = self.internal_dir / "input-hashes.json"
+        baseline = json.loads(hashes_file.read_text()) if hashes_file.is_file() else {
+            str(p.relative_to(self.root)): file_sha256(p) for p in self.inputs_dir.rglob("*") if p.is_file()
+        }
+        changed = []
+        for dst, (src, is_structure) in sources.items():
+            key = str(dst.relative_to(self.root))
+            if not is_structure or src.is_file() or key in baseline:
+                digest = file_sha256(src) if src.is_file() else None
+                if digest != baseline.get(key):
+                    changed.append(str(src))
+                continue
+            prefix = key + "/"
+            expected = {k[len(prefix):]: v for k, v in baseline.items() if k.startswith(prefix)}
+            actual = {str(p.relative_to(src)): file_sha256(p) for p in src.rglob("*") if p.is_file()}
+            changed.extend(str(src / name) for name in sorted(actual.keys() | expected.keys())
+                           if actual.get(name) != expected.get(name))
+        return changed
 
     def update_latest(
         self,

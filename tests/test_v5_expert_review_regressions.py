@@ -1355,13 +1355,12 @@ def test_regression_daemon_pid_ownership_init_overwrite_and_async_manual_overwri
     ws.controller_pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
     assert read_controller_pid(ws) is None
 
-    # 2) workflow init without --force refuses to overwrite pre-existing INCAR even without project.yaml
+    # 2) workflow init preserves a supplied INCAR when creating a new project
     init_dir = tmp_path / "init_existing"
     init_dir.mkdir()
     incar = init_dir / "INCAR"
     incar.write_text("# user custom INCAR\n", encoding="utf-8")
-    with pytest.raises(FileExistsError):
-        init_project("local", init_dir, labeling_backend="vasp", md_backend="gpumd", force=False)
+    init_project("local", init_dir, labeling_backend="vasp", md_backend="gpumd", force=False)
     assert incar.read_text(encoding="utf-8") == "# user custom INCAR\n"
 
     # 3) Generated GPUMD ordinary & spin templates pass real RunInput parser & validator!

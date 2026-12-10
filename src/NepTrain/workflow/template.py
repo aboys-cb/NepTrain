@@ -2,35 +2,71 @@
 
 from __future__ import annotations
 
-from importlib.resources import as_file, files
 import json
+import re
+from importlib.resources import as_file, files
 from pathlib import Path
-import shlex
-import shutil
 
-from NepTrain.config.loader import save_project_config
+from ruamel.yaml.comments import CommentedMap
+
+from NepTrain import NepTrainError
+from NepTrain.runtime.persistence import atomic_copy_file
+from NepTrain.backends.registry import registry
+from NepTrain.config.loader import load_project_config, load_yaml_mapping, save_project_config
+from .workspace import WorkflowWorkspace
+from .material import create_starter_nep, declared_elements, starter_nep
 from NepTrain.config.schema import (
+    ProjectConfig,
     CURRENT_SCHEMA_VERSION,
-    DEFAULT_MAX_CONCURRENT,
+    DEFAULT_PROCESS_LABEL_CONCURRENCY,
     DEFAULT_STRUCTURES_PER_LABEL_JOB,
     DEFAULT_STRUCTURES_PER_MODEL_JOB,
     TEACHER_BACKENDS,
 )
 
 
+def _workflow_id(directory):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", directory.name).lstrip("-._") or "workflow"
+
+
+def _save_starter_project(cfg, path):
+    ProjectConfig.from_mapping(cfg)
+    labeling = cfg["labeling"]
+    backend = labeling.get("backend")
+    if backend in {"vasp", "abacus"} and not labeling.get("resources"):
+        labeling = CommentedMap(labeling)
+        labeling.pop("resources", None)
+        example = (
+            "resources:\n  Fe: Fe_pv/POTCAR"
+            if backend == "vasp" else
+            "resources:\n  Fe:\n    pseudopotential: Fe.upf\n    orbital: Fe.orb  # LCAO or constrained spin (including PW)"
+        )
+        # Keep the optional block visible and inactive for automatic discovery.
+        labeling.yaml_set_comment_before_after_key(
+            "resource_path", before="Unique matches are automatic. For multiple matches, use paths relative to resource_path:\n" + example,
+            indent=2,
+        )
+        cfg["labeling"] = labeling
+    save_project_config(cfg, path)
+
+
 def init_project(
     profile: str,
     destination: str | Path,
     *,
+    training_backend: str = "torchnep",
     md_backend: str = "lammps",
     ensemble: str = "npt",
     spin: bool = False,
     labeling_backend: str = "vasp",
     force: bool = False,
+    source: str | Path | None = None,
 ) -> Path:
     """Scaffold a clean minimal schema-v9 project."""
     if profile not in {"local", "slurm"}:
         raise ValueError("profile must be local or slurm")
+    if training_backend not in {"torchnep", "gpumd"}:
+        raise ValueError("training_backend must be torchnep or gpumd")
     if md_backend not in {"lammps", "gpumd"}:
         raise ValueError("md_backend must be lammps or gpumd")
     if ensemble not in {"npt", "nvt"}:
@@ -42,18 +78,14 @@ def init_project(
     root.mkdir(parents=True, exist_ok=True)
     project_file = root / "project.yaml"
     tmpl_filename = "lammps.in" if md_backend == "lammps" else "gpumd.in"
-    planned_files = [project_file, root / tmpl_filename]
-    if labeling_backend == "vasp":
-        planned_files.extend([root / "INCAR", root / "vasp-resources.json"])
-    elif labeling_backend == "abacus":
-        planned_files.extend([root / "INPUT", root / "abacus-resources.json"])
-    if profile == "slurm":
-        planned_files.extend([root / "env-gpu.sh", root / "env-cpu.sh"])
-    existing = [p.name for p in planned_files if p.exists()]
-    if existing and not force:
-        raise FileExistsError(
-            f"Project files already exist in {root}: {', '.join(existing)}; pass --force to overwrite."
-        )
+    if project_file.exists() and not force:
+        raise NepTrainError(f"{project_file} already exists. Run the project or choose a new directory.")
+    if (root / ".neptrain/layout.json").exists():
+        raise NepTrainError("choose a new material directory outside the prepared workspace")
+    if source is not None:
+        return _reuse_project(Path(source).expanduser().resolve(), project_file)
+    if spin and not registry.labeling(labeling_backend).supports_spin:
+        raise NepTrainError(f"{labeling_backend} does not support spin labels")
     conditions: dict = {"temperature_path": [300]}
     if ensemble == "npt":
         conditions["pressure_gpa"] = 0.0
@@ -63,7 +95,6 @@ def init_project(
             "backend": labeling_backend,
             "model_path": f"./{labeling_backend}-model.pt",
             "structures_per_job": DEFAULT_STRUCTURES_PER_MODEL_JOB,
-            "max_concurrent": 4,
             "device": "cuda",
         }
     elif labeling_backend == "vasp":
@@ -71,26 +102,25 @@ def init_project(
             "backend": "vasp",
             "input_path": "./INCAR",
             "resource_path": "/REPLACE/WITH/potpaw_PBE",
-            "potcar_manifest_path": "./vasp-resources.json",
             "kpoint_mode": "auto",
             "structures_per_job": DEFAULT_STRUCTURES_PER_LABEL_JOB,
-            "max_concurrent": DEFAULT_MAX_CONCURRENT,
         }
     else:
         labeling_cfg = {
             "backend": "abacus",
             "input_path": "./INPUT",
             "resource_path": "/REPLACE/WITH/abacus_resources",
-            "resource_manifest_path": "./abacus-resources.json",
             "kpoint_mode": "auto",
             "structures_per_job": DEFAULT_STRUCTURES_PER_LABEL_JOB,
-            "max_concurrent": DEFAULT_MAX_CONCURRENT,
         }
+
+    if profile == "local":
+        labeling_cfg["max_concurrent"] = 4 if labeling_backend in TEACHER_BACKENDS else DEFAULT_PROCESS_LABEL_CONCURRENCY
 
     cfg: dict = {
         "schema_version": CURRENT_SCHEMA_VERSION,
         "training": {
-            "backend": "torchnep",
+            "backend": training_backend,
             "initial_path": "./train.xyz",
             "config_path": "./nep.in",
             "device": "cuda",
@@ -113,8 +143,8 @@ def init_project(
         },
         "labeling": labeling_cfg,
         "workflow": {
-            "id": root.name or "workflow",
-            "max_model_generations": 12,
+            "id": _workflow_id(root),
+            "max_model_generations": 1,
             "seed": 20260721,
             "activation_guard": "balanced",
         },
@@ -147,7 +177,7 @@ def init_project(
             },
         }
 
-    save_project_config(cfg, project_file)
+    _save_starter_project(cfg, project_file)
     with project_file.open("a", encoding="utf-8") as handle:
         handle.write(
             "\n# Optional automatic convergence gate (uncomment and tune for your system):\n"
@@ -163,77 +193,130 @@ def init_project(
 
     (root / "structures").mkdir(exist_ok=True)
     # Copy MD template safely via importlib.resources.as_file (works inside zip wheels too).
-    if md_backend == "lammps":
+    if not (root / tmpl_filename).exists() and md_backend == "lammps":
         tname = f"{'spin-' if spin else ''}{ensemble}.in"
         res = files("NepTrain.backends.md").joinpath(f"templates/{tname}")
         with as_file(res) as src_path:
-            shutil.copy2(src_path, root / tmpl_filename)
-    else:
-        dump_fields = "force spin" if spin else "force"
+            atomic_copy_file(src_path, root / tmpl_filename)
+    elif not (root / tmpl_filename).exists() and spin:
+        from NepTrain.backends.md.gpumd_io import tspin_template
+        (root / tmpl_filename).write_text(tspin_template(ensemble), encoding="utf-8")
+    elif not (root / tmpl_filename).exists():
         (root / tmpl_filename).write_text(
             "potential {{ model_file }}\n"
-            "velocity {{ temperature }}\n"
+            "velocity {{ temperature }} seed {{ seed }}\n"
             "time_step 1.0\n"
             + (
-                "ensemble npt_scr {{ temperature }} {{ temperature }} 100 {{ pressure }} {{ pressure }} {{ pressure }} 0 0 0 1000\n"
+                "ensemble npt_scr {{ temperature }} {{ temperature }} 100 {{ pressure }} 100 1000\n"
                 if ensemble == "npt"
                 else "ensemble nvt_nhc {{ temperature }} {{ temperature }} 100\n"
             )
-            + f"dump_xyz {{{{ dump_interval }}}} dump.xyz {dump_fields}\n"
+            + "dump_xyz {{ dump_interval }} dump.xyz force\n"
             "run {{ steps }}\n",
             encoding="utf-8",
         )
 
-    if labeling_backend == "vasp":
-        res = files("NepTrain.backends.labeling.vasp").joinpath(
-            "INCAR.deltaspin" if spin else "INCAR"
-        )
-        with as_file(res) as src_path:
-            shutil.copy2(src_path, root / "INCAR")
-        manifest = root / "vasp-resources.json"
-        if not manifest.exists() or force:
-            manifest.write_text(
-                json.dumps(
-                    {
-                        "protocol": "neptrain.vasp-resources.v1",
-                        "family": "PAW_PBE",
-                        "release": "REPLACE_OR_RUN_neptrain_resources_pin",
-                        "elements": {},
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-    elif labeling_backend == "abacus":
-        res = files("NepTrain.backends.labeling.abacus").joinpath("INPUT")
-        with as_file(res) as src_path:
-            shutil.copy2(src_path, root / "INPUT")
-        manifest = root / "abacus-resources.json"
-        if not manifest.exists() or force:
-            manifest.write_text(
-                json.dumps(
-                    {
-                        "protocol": "neptrain.abacus-resources.v1",
-                        "release": "REPLACE_OR_RUN_neptrain_resources_pin",
-                        "elements": {},
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+    if labeling_backend in {"vasp", "abacus"}:
+        name = "INCAR" if labeling_backend == "vasp" else "INPUT"
+        target = root / name
+        if not target.exists():
+            template = "INCAR.deltaspin" if spin and name == "INCAR" else name
+            with as_file(files(f"NepTrain.backends.labeling.{labeling_backend}").joinpath(template)) as src:
+                atomic_copy_file(src, target)
 
     if profile == "slurm":
         for name in ("env-gpu.sh", "env-cpu.sh"):
             script = root / name
-            if not script.exists() or force:
+            if not script.exists():
                 script.write_text(
                     "#!/bin/bash\n# Load modules and activate your NepTrain environment here.\n",
                     encoding="utf-8",
                 )
                 script.chmod(0o755)
 
+    create_starter_nep(load_project_config(project_file))
     return project_file
+
+
+def _reuse_project(source: Path, destination: Path) -> Path:
+    if source == destination:
+        raise NepTrainError("choose a different directory for the new material")
+    raw = load_yaml_mapping(source)
+    old = load_project_config(source)
+    root = destination.parent
+
+    def reuse_input(original, name):
+        path = Path(original)
+        local = root / name
+        if not local.exists():
+            if not path.is_file():
+                raise NepTrainError(f"provide {local} (source input missing: {path})")
+            atomic_copy_file(path, local)
+        return f"./{local.name}"
+
+    training = raw.setdefault("training", {})
+    # Validation, response and supplement sets belong to the source material.
+    for key in ("response_path", "test_path", "supplement_path"):
+        training.pop(key, None)
+    training["initial_path"] = "./train.xyz"
+    training["config_path"] = "./nep.in"
+    old_nep = Path(old.training.config_path)
+    if not (root / "nep.in").exists() and old_nep.is_file():
+        content = old_nep.read_text()
+        if content != starter_nep(declared_elements(content), old.training.backend):
+            atomic_copy_file(old_nep, root / "nep.in")
+
+    if raw.get("evaluation"):
+        raw["evaluation"].pop("validation_path", None)
+    raw.setdefault("workflow", {})["id"] = _workflow_id(root)
+    routes = raw["sampling"]["routes"]
+    for route, previous in zip(routes, old.sampling.routes):
+        # A reused project must never sample the source material by accident.
+        if len(routes) == 1:
+            structure_dir = Path("structures")
+        else:
+            structure_dir = Path("structures") / route["id"]
+        (root / structure_dir).mkdir(parents=True, exist_ok=True)
+        route["structures"] = [f"./{structure_dir}"]
+        relative = Path(route["template_path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            relative = Path("templates") / route["id"] / relative.name
+        default_template = Path(f"{old.md.backend}.in")
+        if len(routes) == 1 and (root / default_template).is_file():
+            relative = default_template
+        local = root / relative
+        if not local.exists():
+            local.parent.mkdir(parents=True, exist_ok=True)
+            atomic_copy_file(previous.template_path, local)
+        route["template_path"] = f"./{relative}"
+
+    lb = raw.setdefault("labeling", {})
+    if old.labeling.input_path:
+        lb["input_path"] = reuse_input(old.labeling.input_path, "INCAR" if old.labeling.backend == "vasp" else "INPUT")
+    if old.labeling.resource_path:
+        lb["resource_path"] = old.labeling.resource_path
+    if old.labeling.model_path:
+        lb["model_path"] = f"./{Path(old.labeling.model_path).name}"
+    previous_labeling = old.labeling
+    saved = WorkflowWorkspace.last_output_for(source, old.workflow.id)
+    if saved and (saved / "project.yaml").is_file():
+        snapshot = load_project_config(saved / "project.yaml")
+        if snapshot.labeling.backend == old.labeling.backend:
+            previous_labeling = snapshot.labeling
+    for key in ("potcar_manifest_path", "resource_manifest_path"):
+        explicit = lb.pop(key, None)
+        manifest_path = getattr(old.labeling if explicit else previous_labeling, key)
+        if manifest_path:
+            manifest = json.loads(Path(manifest_path).read_text())
+            for symbol, record in manifest["elements"].items():
+                choice = (record["path"] if old.labeling.backend == "vasp" else
+                          {kind: data["path"] for kind, data in record.items() if data})
+                lb.setdefault("resources", {}).setdefault(symbol, choice)
+    for name, settings in raw.get("execution", {}).get("targets", {}).items():
+        previous = old.execution.targets[name]
+        for key in ("setup_script", "labeling_resource_path", "work_root"):
+            if settings.get(key):
+                settings[key] = getattr(previous, key)
+    _save_starter_project(raw, destination)
+    create_starter_nep(load_project_config(destination))
+    return destination

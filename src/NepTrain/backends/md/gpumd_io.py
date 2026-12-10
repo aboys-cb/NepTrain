@@ -20,6 +20,27 @@ class GpumdInputError(ValueError):
     """Raised when a GPUMD template cannot be adapted safely."""
 
 
+DEFAULT_TSPIN_TIMESTEP_FS = 0.1
+
+
+def tspin_template(ensemble: str, timestep_fs: float = DEFAULT_TSPIN_TIMESTEP_FS) -> str:
+    temperatures = "{{ temperature }} {{ temperature }}"
+    if ensemble == "nvt":
+        integrator = f"nvt_tspin {temperatures} 100"
+    elif ensemble == "npt":
+        integrator = f"npt_tspin temp {temperatures}" + " iso {{ pressure }} {{ pressure }} tperiod 100 pperiod 1000"
+    else:
+        raise GpumdInputError("Built-in TSPIN supports NVT and NPT. Supply --template for another spin integrator.")
+    return (
+        "potential {{ model_file }}\n"
+        "velocity {{ temperature }} seed {{ seed }}\n"
+        f"time_step {timestep_fs:g}\n"
+        "ensemble " + integrator + " mass_factor 0.001 seed {{ seed }}\n"
+        "dump_xyz {{ dump_interval }} {{ trajectory_file }} force spin mforce\n"
+        "run {{ steps }}\n"
+    )
+
+
 @dataclass(frozen=True)
 class GpumdProcessResult:
     returncode: int
@@ -57,7 +78,12 @@ class RunInput:
         steps: int,
         timestep_fs: float,
         seed: int,
+        spin: bool = False,
     ) -> None:
+        if spin:
+            self._template = tspin_template(ensemble, timestep_fs)
+            self.configure(temperature=temperature, pressure=pressure, steps=steps, timestep_fs=timestep_fs, seed=seed)
+            return
         if ensemble == "nve":
             ensemble_values = ["nve"]
         elif ensemble == "nvt":
@@ -192,13 +218,18 @@ class RunInput:
         with stdout.open("w", encoding="utf-8") as f_std, stderr.open(
             "w", encoding="utf-8", buffering=1
         ) as f_err:
-            completed = subprocess.run(
-                shlex.split(self.command),
-                stdout=f_std,
-                stderr=f_err,
-                cwd=directory,
-                check=False,
-            )
+            try:
+                completed = subprocess.run(
+                    shlex.split(self.command),
+                    stdout=f_std,
+                    stderr=f_err,
+                    cwd=directory,
+                    check=False,
+                )
+            except FileNotFoundError as error:
+                raise GpumdInputError(
+                    f"Cannot launch {self.command}. Load GPUMD on PATH or set NEPTRAIN_GPUMD_COMMAND."
+                ) from error
         return GpumdProcessResult(completed.returncode, stdout, stderr)
 
 

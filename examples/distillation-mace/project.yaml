@@ -1,4 +1,4 @@
-schema_version: 8
+schema_version: 9
 
 training:
   backend: torchnep
@@ -21,7 +21,7 @@ sampling:
         - ./candidates.xyz
       template_path: ./gpumd-npt.in
       conditions:
-        pressure: 0  # GPUMD: GPa
+        pressure_gpa: 0
         temperature_path:
           - 50
       progression:

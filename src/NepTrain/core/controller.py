@@ -950,9 +950,8 @@ class PersistentController(_WorkflowExecutions):
         stage = str(current["stage"])
         maximum = int(current.get("max_concurrent", len(current["tasks"])))
         if stage == "label":
-            maximum = int(self.config.get("labeling", {}).get(
-                "max_concurrent", DEFAULT_MAX_CONCURRENT
-            ))
+            default = len(current["tasks"]) if current.get("slurm_label_arrays") else DEFAULT_MAX_CONCURRENT
+            maximum = int(self.config.get("labeling", {}).get("max_concurrent", default))
             # Existing handles stay intact even when the new limit is lower.
             current["max_concurrent"] = maximum
 
@@ -1701,7 +1700,6 @@ class PersistentController(_WorkflowExecutions):
             current = {
                 "kind": "task_group", "generation": plan.generation, "stage": stage,
                 "resource": "labeling", "attempt": self._attempt(plan.generation, stage),
-                "max_concurrent": int(self.config.get("labeling", {}).get("max_concurrent", DEFAULT_MAX_CONCURRENT)),
                 "tasks": [], "created_at": _now(), "base_count": base_count,
             }
             if plan.max_extra_selected:

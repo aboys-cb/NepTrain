@@ -4,6 +4,8 @@
 
 # NepTrain examples
 
+To create a project from scratch, the main README has complete recipes for initialization, seed labeling and workflow startup. [Quick starts](../README.md#workflow-quickstart)
+
 Choose a route by labeling source. Do not infer which script to run from the
 source-tree layout.
 
@@ -32,15 +34,15 @@ These examples teach the software path; they do not supply production-ready pote
 | Configuration | System and sampling | What it teaches |
 |---|---|---|
 | VASP `project.yaml` | Periodic Al, GPUMD NPT | Slurm targets, pinned POTCAR, same-backend seed labels |
-| VASP `project-lammps.yaml` | Periodic Al, LAMMPS NPT | MD backend replacement; pressure in bar |
+| VASP `project-lammps.yaml` | Periodic Al, LAMMPS NPT | Switching MD backends |
 | ABACUS `project.yaml` | Periodic Al, GPUMD NPT | Plane waves, pinned UPF, backend replacement |
 | MACE / TACE | Periodic Al, GPUMD NPT | Teacher invocation, hashes, and provenance |
 | DeepMD / DPA | Single water molecule in vacuum, GPUMD NVT | Multiple elements, model head, fixed-volume molecular labels |
 | [DeltaSpin](workflow-vasp-deltaspin/README.en.md) | Periodic Fe, LAMMPS spin NPT, two routes | Vector moments, mforce, and independent route coverage |
 
-Every YAML targets the new workflow; test data are optional. DFT seeds are unlabeled until
+All example projects use `schema_version: 9`; test data are optional. DFT seeds are unlabeled until
 processed with the same backend and inputs used later. No EMT/DFT mixing is part of the tutorial.
-GPUMD pressure is in GPa; LAMMPS metal pressure is in bar, with no automatic conversion.
+Set `pressure_gpa` in GPa for both engines. NepTrain renders `{{ pressure }}` in GPa for GPUMD and converts it to bar for LAMMPS with `units metal`.
 The isolated molecule remains NVT. Short trajectories verify interfaces, not equilibration.
 Temperature, coupling parameters, timesteps, and acceptance thresholds need system-specific validation.
 

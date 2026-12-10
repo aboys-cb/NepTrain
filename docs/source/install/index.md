@@ -86,4 +86,4 @@ GPUMD/LAMMPS、VASP/ABACUS 或 MACE/DeepMD/TACE；通常不需要再手写 backe
 参数。
 
 NepTrain 不再读取 `~/.NepTrain` 中的旧环境配置。所有可复现执行环境都应进入
-schema-v8 `project.yaml` 的 target 或对应环境脚本。
+`project.yaml` 的 target 或对应环境脚本。

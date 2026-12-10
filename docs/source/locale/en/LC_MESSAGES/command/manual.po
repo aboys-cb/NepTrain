@@ -63,13 +63,12 @@ msgid ""
 "  --temperature 300 500 700 \\\n"
 "  --steps 100000 \\\n"
 "  --project project.yaml \\\n"
-"  --max-concurrent 12 \\\n"
 "  -o trajectories.xyz\n"
 msgstr ""
 
 #: ../../source/command/manual.md:44 7f28480a71194e47a8771bc7594194e0
-msgid "当 `execution.stage_targets.sampling` 指向 Slurm 时，每个“结构 × 温度”组合运行一条轨迹。它们共享本次命令的 `--steps`。`--max-concurrent` 限制同时运行的数组元素数，默认 20。若 target 配置 `tasks_per_job: 2`，每个数组元素最多同时跑两条轨迹。加上 `--wait` 后，命令等待所有轨迹成功，再按输入结构和温度顺序合并输出。"
-msgstr "When `execution.stage_targets.sampling` selects Slurm, each input structure and temperature pair runs one trajectory using the command’s `--steps`. The `--max-concurrent` option limits concurrent array elements and defaults to 20. With `tasks_per_job: 2`, each element runs up to two trajectories concurrently. Add `--wait` to wait for all trajectories to succeed and merge their output in input structure and temperature order."
+msgid "当 `execution.stage_targets.sampling` 指向 Slurm 时，每个“结构 × 温度”组合运行一条轨迹。它们共享本次命令的 `--steps`。默认由 Slurm 决定同时运行的数组元素数，可用 `--max-concurrent N` 设置上限。若 target 配置 `tasks_per_job: 2`，每个数组元素最多同时跑两条轨迹。加上 `--wait` 后，命令等待所有轨迹成功，再按输入结构和温度顺序合并输出。"
+msgstr "When sampling uses Slurm, each structure and temperature pair runs one trajectory with the requested number of steps. Slurm schedules the full array by default. Use `--max-concurrent N` to set a cap. With `tasks_per_job: 2`, each array element runs up to two trajectories at once. Add `--wait` to merge successful trajectories in input order."
 
 #: ../../source/command/manual.md:46 e7171f8017f34290a3ffee6f267af80b
 msgid "GPUMD 使用同一个命令面："
@@ -99,11 +98,14 @@ msgstr "Temperature is in K, `{{ pressure }}` is in GPa, and `{{ timestep_fs }}`
 msgid "两种 backend 都会输出 `trajectory-health.json` 并标注稳定段、炸前帧和坏尾帧； GPUMD 非零退出但已有完整 dump 帧时也会回收这些帧。"
 msgstr "Both backends write `trajectory-health.json` and identify stable, pre-failure, and bad-tail frames. If GPUMD exits nonzero after writing complete dump frames, those frames are still recovered."
 
-msgid "GPUMD 磁性采样需要支持自旋演化的 GPUMD、NEP-Spin 势和带 `spin:R:3` 的初始结构。 使用 `--spin --template run.in`，在模板内选择 TSPIN、GLSD 或其他可用积分器，并在 `dump_xyz` 中请求 `spin`。若同时请求 `mforce`，NepTrain 将预测磁力写为 `nep_mforce`， 供轨迹健康检查使用。`{{ spin_temperature }}` 默认取任务温度，可用 `--spin-temperature` 覆盖，适用于模板中需要显式传入自旋温度的命令。"
-msgstr "GPUMD magnetic sampling requires a GPUMD build with spin dynamics, a NEP-Spin potential, and an initial structure with `spin:R:3`. Use `--spin --template run.in`, choose TSPIN, GLSD, or another available integrator in the template, and request `spin` in `dump_xyz`. If you also request `mforce`, NepTrain writes the predicted magnetic forces as `nep_mforce` for trajectory health checks. The `{{ spin_temperature }}` placeholder defaults to the task temperature. Use `--spin-temperature` to override it for commands that accept an explicit spin temperature."
+msgid "使用支持 TSPIN 的 GPUMD、NEP-Spin 势和带 `spin:R:3` 的结构时，`--spin` 默认启用 TSPIN 自旋晶格动力学："
+msgstr "With a TSPIN-enabled GPUMD, a NEP-Spin potential and initial structures containing `spin:R:3`, `--spin` enables TSPIN spin–lattice dynamics by default."
 
-msgid "以下 `run.in` 使用固定晶胞的 TSPIN 自旋晶格动力学。"
-msgstr "The following `run.in` uses fixed-cell TSPIN spin-lattice dynamics."
+msgid "独立命令从当前目录读取 `nep.txt`。NVT 固定晶胞，NPT 使用各向同性 MTTK 控压。两者默认时间步长 0.1 fs，`mass_factor 0.001`，自旋与晶格共用目标温度。无模板时可用 `--timestep` 指定时间步长（ps）。生成的模板请求 `force spin mforce`，轨迹保留自旋，力和磁力用于轨迹健康检查。"
+msgstr "Standalone MD reads `nep.txt` from the current directory. NVT holds the cell fixed and NPT uses isotropic MTTK pressure control. Both use a 0.1 fs timestep, `mass_factor 0.001` and the same target temperature for spins and lattice. Pass `--timestep` in ps to change the built-in timestep. The template requests `force spin mforce`. The trajectory retains spins and the health check uses forces and magnetic forces."
+
+msgid "`workflow init --md-backend gpumd --spin` 会将所选系综的 TSPIN 输入写入 `gpumd.in`。已有自定义积分方案可继续使用 `--template run.in`；自定义模板中 `{{ spin_temperature }}` 默认取任务温度，也可用 `--spin-temperature` 指定。"
+msgstr "The `workflow init --md-backend gpumd --spin` command writes the selected TSPIN ensemble to `gpumd.in`. Use `--template run.in` for a custom integrator. In custom templates, `{{ spin_temperature }}` defaults to the task temperature and can be set with `--spin-temperature`."
 
 #: ../../source/command/manual.md:68 01cb13f765a54029aa3df83a8e919c41
 msgid "手动采样"
@@ -435,11 +437,11 @@ msgstr "Manual selection uses hierarchical FPS: group by exact element set, assi
 msgid "上述命令还在输出文件旁生成 `selected.selection-pca.png`：蓝色为过滤、去重后的 候选池，橙色为选中结构，两者共用 PCA 基底。图只帮助检查采样分布，不改变 FPS 选择结果。无有效绘图数据时，报告会说明原因；JSON 供程序和排查使用，日常先看 PNG。"
 msgstr "This command also writes `selected.selection-pca.png` next to the output: blue points show the filtered and deduplicated candidate pool, and orange points show selected structures in the same PCA basis. The plot helps inspect sampling distribution without changing FPS selection. With no valid plot data, the report explains why. JSON supports scripts and troubleshooting; PNG is the usual human-facing view."
 
-msgid "neptrain label selected.xyz \\\n  --backend vasp \\\n  --input-file INCAR \\\n  --resources /shared/potpaw_PBE \\\n  --potcar-manifest vasp-resources.json \\\n  --project project.yaml \\\n  --structures-per-job 1 \\\n  --max-concurrent 20 \\\n  --wait -o labeled.xyz\n"
+msgid "neptrain label selected.xyz \\\n  --backend vasp \\\n  --input-file INCAR \\\n  --resources /shared/potpaw_PBE \\\n  --project project.yaml \\\n  --structures-per-job 1 \\\n  --wait -o labeled.xyz\n"
 msgstr ""
 
-msgid "当项目的 `execution.stage_targets.labeling` 指向 Slurm 时，`--structures-per-job` 指定每个标注任务顺序计算的结构数，`--max-concurrent` 限制同时运行的数组元素数。命令行参数优先于项目的 `labeling` 配置。所有分片成功后，`--wait` 按输入顺序合并输出。本地 process 模式仍顺序计算。"
-msgstr "When the project routes labeling to Slurm via `execution.stage_targets.labeling`, `--structures-per-job` sets how many structures each worker labels sequentially, and `--max-concurrent` limits concurrent array elements. CLI options override the project’s `labeling` settings. After all batches succeed, `--wait` merges their output in input order. Local process execution remains sequential."
+msgid "当项目的 `execution.stage_targets.labeling` 指向 Slurm 时，`--structures-per-job` 指定每个标注任务顺序计算的结构数。默认由 Slurm 调度整个数组；需要限流时可设置 `--max-concurrent N` 或项目中的 `labeling.max_concurrent`。命令行参数优先于项目的 `labeling` 配置。所有分片成功后，`--wait` 按输入顺序合并输出。本地 process 模式仍顺序计算。"
+msgstr "Each Slurm labeling task processes `--structures-per-job` structures sequentially. Slurm schedules the full array by default. An optional `--max-concurrent N` overrides `labeling.max_concurrent` for this invocation. With `--wait`, results are merged in input order after all batches succeed. Local labeling runs sequentially."
 
 msgid "本地 target 在 prepare 时校验真实文件；远程 target 必须在 `execution.targets.<name>.labeling_resource_path` 写目标机绝对路径，并先运行 `neptrain doctor --project project.yaml`。worker 在真正启动 VASP/ABACUS 前会再校验一次。 VASP 路径只接受 `Fe/POTCAR` 或 `Fe_pv/POTCAR` 这样的单层 setup 目录，并由 NepTrain 显式写入 ASE `setups`；不会校验 manifest 中的一个文件，却让 ASE 按默认规则读取另一个文件。 VASP 的 `ISPIN=2` 仍只生成普通 energy/force/virial 标签。带 DeltaSpin 扩展的 VASP 6 可通过 `LDELTASPIN=.TRUE.` 标注完整 `spin/mforce`，并支持 SOC；配置和 INCAR 写法见 [VASP DeltaSpin](vasp-deltaspin.md)。"
 msgstr "Local targets validate real resource files during preparation. For remote targets, set the absolute target-side path in `execution.targets.<name>.labeling_resource_path` and run `neptrain doctor --project project.yaml` first. Workers validate resources again before launching VASP/ABACUS. VASP paths accept only single-level setup directories such as `Fe/POTCAR` or `Fe_pv/POTCAR`, which NepTrain explicitly passes to ASE `setups`; the file checked against the manifest is the file used by ASE. VASP `ISPIN=2` still produces ordinary energy/force/virial labels. DeltaSpin-enabled VASP 6 supports full `spin/mforce` labeling with `LDELTASPIN=.TRUE.`, including SOC; see [VASP DeltaSpin](vasp-deltaspin.md) for configuration and INCAR syntax."

@@ -1,4 +1,4 @@
-schema_version: 8
+schema_version: 9
 training:
   backend: torchnep
   initial_path: ./train.xyz
@@ -18,7 +18,7 @@ sampling:
         temperature_path:
           - 50
           - 100
-        pressure: 0
+        pressure_gpa: 0
       progression:
         steps:
           smoke_passed: 10
@@ -38,7 +38,7 @@ sampling:
         temperature_path:
           - 50
           - 100
-        pressure: 0
+        pressure_gpa: 0
       progression:
         steps:
           smoke_passed: 10
@@ -58,7 +58,8 @@ labeling:
   constrained_elements: [Fe]
   input_path: ./INCAR
   resource_path: /REPLACE/WITH/YOUR/potpaw_PBE
-  potcar_manifest_path: ./vasp-resources.json
+  resources:
+    Fe: Fe/POTCAR
   kpoint_mode: auto
   structures_per_job: 1
   max_concurrent: 1
@@ -83,5 +84,5 @@ execution:
     local:
       executor: process
 
-# LAMMPS metal pressure: bar. RMSE: eV/atom, eV/Angstrom, eV/mu_B.
+# RMSE: eV/atom, eV/Angstrom, eV/mu_B.
 # Tutorial thresholds and short trajectories are not scientific acceptance criteria.

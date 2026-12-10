@@ -413,6 +413,7 @@ def validate_label_inputs(frames, *, backend, resource_manifest, input_file,
         from NepTrain.backends.labeling.abacus.io import read_input_file
         from NepTrain.backends.labeling.abacus.native import (
             NativeAbacusError,
+            _requires_orbitals,
             validate_abacus_spin_contract,
         )
         from NepTrain.backends.labeling.abacus.resources import (
@@ -435,17 +436,12 @@ def validate_label_inputs(frames, *, backend, resource_manifest, input_file,
             if input_file is not None
             else {}
         )
-        require_orbitals = (
-            str(parameters.get("basis_type", "pw")).strip().lower() == "lcao"
-        )
         try:
-            validate_abacus_spin_contract(
-                dict(parameters),
-                spin_frame=bool(spin_frames),
-            )
+            validate_abacus_spin_contract(parameters, spin_frame=bool(spin_frames))
+            require_orbitals = _requires_orbitals(parameters)
             resource_provenance = validate_abacus_manifest_elements(
                 resource_manifest_source,
-                orders,
+                orders, require_orbitals=require_orbitals,
             )
             if not remote:
                 resource_provenance["validated_orders"] = [

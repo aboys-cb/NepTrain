@@ -76,8 +76,10 @@ msgstr "Create a project"
 msgid ""
 "neptrain workflow init \\\n"
 "  --profile slurm \\\n"
+"  --training-backend torchnep \\\n"
+"  --md-backend lammps \\\n"
 "  --ensemble npt \\\n"
-"  --dft-backend vasp \\\n"
+"  --labeling-backend vasp \\\n"
 "  --directory fe-project\n"
 "cd fe-project\n"
 "neptrain doctor --project project.yaml\n"
@@ -85,11 +87,11 @@ msgstr ""
 
 #: ../../source/command/workflow.md:23 630b2a18bbce4c31883e3560650d9a93
 msgid ""
-"项目只接受 `schema_version: 8`。自动采样只读取 `sampling.routes`，不再接受 全局 "
+"新项目生成 schema 9，已有 schema 8 项目仍可读取。自动采样只读取 `sampling.routes`，不再接受 全局 "
 "`md.structures`、`md.template_path`、`sampling.conditions` 或 "
 "`sampling.progression`，也不在运行时迁移旧配置。"
 msgstr ""
-"Projects accept only `schema_version: 8`. Automated sampling reads only "
+"New projects use schema 9. Existing schema 8 projects can still be read. Automated sampling reads only "
 "`sampling.routes`; global `md.structures`, `md.template_path`, "
 "`sampling.conditions`, and `sampling.progression` are no longer accepted,"
 " and legacy configuration is not migrated at runtime."
@@ -97,6 +99,9 @@ msgstr ""
 #: ../../source/command/workflow.md:27 c0024f147c9649abb95a3ff15d1dec18
 msgid "当前配置职责如下："
 msgstr "Configuration responsibilities are:"
+
+msgid "`training.backend` 由 `--training-backend` 选择，可用 `torchnep`（默认）或 `gpumd`（调用 `nep` 训练）。"
+msgstr "Set `training.backend` with `--training-backend`. Choose `torchnep` (default) or `gpumd` to train with the `nep` executable."
 
 #: ../../source/command/workflow.md:29 5fa4eaf763fb485497f2d41ceddecbaa
 msgid "`md`：选择 LAMMPS/GPUMD 和推理后端。"
@@ -202,13 +207,13 @@ msgstr ""
 #: ../../source/command/workflow.md:88 8afe6e57d3f1444d92444619434a7259
 msgid ""
 "一个 workflow 会调度全部 route。同一个结构可以显式出现在多条 route 中； `route_id` "
-"和内容指纹会隔离场景成熟度与恢复结果。高级 route 可以显式覆盖 `production_temperatures`、`pressure` "
+"和内容指纹会隔离场景成熟度与恢复结果。高级 route 可以显式覆盖 `production_temperatures`、`pressure_gpa` "
 "和整套 `progression`。"
 msgstr ""
 "One workflow schedules every route. A structure may explicitly appear in "
 "multiple routes; `route_id` and the content fingerprint isolate scenario "
 "maturity and recovery results. Advanced routes may override "
-"`production_temperatures`, `pressure`, and the complete `progression`."
+"`production_temperatures`, `pressure_gpa`, and the complete `progression`."
 
 #: ../../source/command/workflow.md:92 5af2071e457945f39f42391733c75cdb
 msgid "需要在飞书群中接收每轮完成和流程终态时，在 `project.yaml` 直接配置自定义 机器人："
@@ -318,8 +323,8 @@ msgstr "For example, `ensemble nvt_nhc 100 {{ temperature }} 100` keeps the star
 msgid "模板须显式设置 `time_step`。在每个需要采样的 `run` 前使用 `dump_xyz {{ dump_interval }} {{ trajectory_file }} force`，将全体系轨迹写入单个 `dump.xyz`，供轨迹健康检查读取原子力。该轨迹须省略 `split` 和 `group` 选项。 旧模板中的 `dump_exyz` 写法需要迁移到 `dump_xyz`。 固定 dump 间隔不会自动缩短，须保证运行期间有完整帧输出。当前步号恢复沿用末次 `time_step`（缺失 Time 时还使用末次 dump 间隔）；变时间步长或变输出间隔的多阶段 轨迹尚不能保证恢复正确步号。GPUMD 与 LAMMPS 共用轨迹健康检查和失败窗口契约。"
 msgstr "Templates must set `time_step` explicitly. Before each `run` that needs sampling, use `dump_xyz {{ dump_interval }} {{ trajectory_file }} force` to write a single `dump.xyz` for the entire system with forces for trajectory health checks. Omit the `split` and `group` options for this trajectory. Replace `dump_exyz` in legacy templates with `dump_xyz`. A fixed dump interval is not shortened automatically, so ensure the run writes complete frames. Step reconstruction currently uses the last `time_step` (and the last dump interval when Time is absent). Correct step numbers are not guaranteed for stages with changing timesteps or dump intervals. GPUMD and LAMMPS share the trajectory-health and failure-window contract."
 
-msgid "GPUMD 磁性工作流设置 `md.backend: gpumd` 和 `md.spin: true`，并在 route 的 `template_path` 指定磁性 `run.in`。积分器和物理参数由模板决定。起始结构须含 `spin:R:3`，采样用的 `dump_xyz` 须输出 `spin`；可同时输出 `mforce`，NepTrain 将其保存为 `nep_mforce`。参见 [TSPIN 示例](manual.md)。"
-msgstr "For a GPUMD magnetic workflow, set `md.backend: gpumd` and `md.spin: true`, and point the route's `template_path` to the magnetic `run.in`. The template selects the integrator and physical parameters. The initial structure needs `spin:R:3`, and `dump_xyz` must include `spin`. Optionally include `mforce`, which NepTrain saves as `nep_mforce`. See the [TSPIN example](manual.md)."
+msgid "`neptrain workflow init --md-backend gpumd --spin` 会设置 `md.spin: true` 并生成采样路线使用的 `gpumd.in`。选择 `--ensemble nvt` 使用固定晶胞的 `nvt_tspin`，选择 `--ensemble npt`（默认）使用各向同性控压的 `npt_tspin`。起始结构须含 `spin:R:3`。模板的 `dump_xyz` 输出力、自旋和磁力；轨迹保留自旋，力和磁力用于健康检查。自定义积分器可通过路线的 `template_path` 指定。参见 [独立运行示例](manual.md)。"
+msgstr "The `neptrain workflow init --md-backend gpumd --spin` command sets `md.spin: true` and writes the sampling route’s `gpumd.in`. Use `--ensemble nvt` for fixed-cell `nvt_tspin`, or `--ensemble npt` (default) for isotropic `npt_tspin`. Starting structures need `spin:R:3`. The template dumps forces, spins and magnetic forces. The trajectory retains spins, and health checks use the forces and magnetic forces. Set the route’s `template_path` to use a custom integrator. See the [standalone examples](manual.md)."
 
 msgid "`temperature`（K）、`pressure`（GPa）、`steps`、`seed`。"
 msgstr "`temperature` (K), `pressure` (GPa), `steps`, and `seed`."
@@ -502,10 +507,8 @@ msgid ""
 "  backend: vasp\n"
 "  input_path: ./INCAR\n"
 "  resource_path: /shared/potpaw_PBE\n"
-"  potcar_manifest_path: ./vasp-resources.json\n"
 "  kpoint_mode: auto\n"
 "  structures_per_job: 1\n"
-"  max_concurrent: 20\n"
 msgstr ""
 
 #: ../../source/command/workflow.md:279 e1f134edee8847ff967f2c5751b3f46d
@@ -518,24 +521,8 @@ msgstr ""
 "when those settings are absent."
 
 #: ../../source/command/workflow.md:282 e43684984f8840ccbcf5a76639dfcdc2
-msgid ""
-"`structures_per_job` 决定每个 VASP/ABACUS 调度任务包含多少个 FPS 选中结构； "
-"`max_concurrent` 限制 workflow 同时运行的标注任务数。默认值分别为 `1` 和 `20`。例如 FPS 选中 100 "
-"个结构时，默认生成 100 个单结构任务，最多同时运行 20 个。Controller "
-"只合并正常完成并通过标签校验的结构。任何失败或取消的标注任务 都会保存诊断后跳过，不再重试，也不会阻塞其余任务；最终结果仍按原始 FPS 顺序写入"
-" `selected-labels.xyz`。如果本轮没有任何标注通过，workflow 会进入 `stalled`， 不会用空数据继续训练。"
-msgstr ""
-"`structures_per_job` controls how many FPS-selected structures go into "
-"each scheduled VASP or ABACUS task; `max_concurrent` limits the number of"
-" labeling tasks running at once. Their defaults are `1` and `20`. If FPS "
-"selects 100 structures, the default creates 100 single-structure tasks "
-"with at most 20 running concurrently. The Controller merges only "
-"structures whose labeling tasks completed normally and passed label "
-"validation. Every failed or cancelled labeling task is preserved for "
-"diagnosis and skipped; it is not retried and does not block the remaining"
-" tasks. Successful labels are still written to `selected-labels.xyz` in "
-"the original FPS order. If no label passes validation, the workflow "
-"enters `stalled` instead of continuing training with an empty dataset."
+msgid "VASP 和 ABACUS 默认每个任务处理一个结构。例如选中 100 个结构，在默认分组下会一次提交 `--array=1-100`，由 Slurm 按资源和账户配额安排运行。需要主动限流时，可在 `labeling` 中设置 `max_concurrent: 8`，同一个数组将使用 `--array=1-100%8`。 `structures_per_job` 控制一个标注任务顺序处理的结构数。只有一个任务时提交普通作业。 若 Slurm 因队列配额或数组大小限制暂缓整批提交，工作流会缩小后续批次。"
+msgstr "VASP and ABACUS process one structure per task by default. With default grouping, 100 structures produce one `--array=1-100` submission. Slurm schedules the elements according to available resources and account quotas. Set `labeling.max_concurrent: 8` for `--array=1-100%8`. Use `structures_per_job` to group structures sequentially in each task. A single task is a regular job. The workflow reduces subsequent batch sizes if Slurm defers the full batch due to a quota or array size limit."
 
 #: ../../source/command/workflow.md:290 6b26457837754b638e8823a3d307c379
 msgid ""
@@ -1012,11 +999,11 @@ msgstr ""
 "rerun from scratch, create a new directory instead of deleting "
 "`.neptrain` or editing JSON by hand to “reset” the workflow."
 
-msgid "`workflow init` 只生成当前选择的 `lammps.in` 和标注后端输入。Spin 流程可使用 `--spin --dft-backend abacus` 或 `--spin --dft-backend vasp`；后者生成 [VASP DeltaSpin](vasp-deltaspin.md) INCAR。"
-msgstr "`workflow init` generates only the selected `lammps.in` and labeling input. Spin workflows may use `--spin --dft-backend abacus` or `--spin --dft-backend vasp`; the latter generates a [VASP DeltaSpin](vasp-deltaspin.md) INCAR."
+msgid "`workflow init` 根据 MD 后端生成 `lammps.in` 或 `gpumd.in`，并为 VASP 或 ABACUS 写入对应的标注输入。Spin 流程可使用 `--spin --dft-backend abacus` 或 `--spin --dft-backend vasp`；后者生成 [VASP DeltaSpin](vasp-deltaspin.md) INCAR。"
+msgstr "`workflow init` writes `lammps.in` or `gpumd.in` for the selected MD backend and the corresponding VASP or ABACUS labeling input. Spin workflows may use `--spin --dft-backend abacus` or `--spin --dft-backend vasp`; the latter generates a [VASP DeltaSpin](vasp-deltaspin.md) INCAR."
 
-msgid "两种 MD 后端均提供 `timestep_ps`（ps）和 `timestep_fs`（fs）占位符。仅显式引用时才填充；模板中写死的时间步长保持原样。内置 LAMMPS 模板使用 `timestep {{ timestep_ps }}`。任务接口的时间步长默认是 0.001 ps，命令行和工作流未另外设置时沿用此值。压力按所选软件和模板的原生单位直接填充，不做后端间转换。"
-msgstr "Both MD backends expose timestep_ps (ps) and timestep_fs (fs). Only explicit placeholders are filled; fixed template values remain unchanged. Built-in LAMMPS templates use `timestep {{ timestep_ps }}`. The task interface defaults to 0.001 ps, also used by CLI and workflow requests unless otherwise set. Pressure is filled in the native units of the selected engine and template, without conversion between backends."
+msgid "两种 MD 后端均提供 `timestep_ps`（ps）和 `timestep_fs`（fs）占位符。仅显式引用时才填充；模板中写死的时间步长保持原样。内置 LAMMPS 模板使用 `timestep {{ timestep_ps }}`。任务接口的时间步长默认是 0.001 ps，命令行和工作流未另外设置时沿用此值。项目中的 `pressure_gpa` 统一以 GPa 填写。渲染 `{{ pressure }}` 时，GPUMD 使用 GPa，LAMMPS 的 `units metal` 使用换算后的 bar。"
+msgstr "Both MD backends expose timestep_ps (ps) and timestep_fs (fs). Only explicit placeholders are filled; fixed template values remain unchanged. Built-in LAMMPS templates use `timestep {{ timestep_ps }}`. The task interface defaults to 0.001 ps, also used by CLI and workflow requests unless otherwise set. Set `pressure_gpa` in GPa for both engines. NepTrain renders `{{ pressure }}` in GPa for GPUMD and converts it to bar for LAMMPS with `units metal`."
 
 msgid "本地 smoke 验证"
 msgstr "Local smoke checks"
@@ -1185,8 +1172,8 @@ msgstr "`constrained_elements` is a nonempty list of unique element symbols. All
 msgid "逐原子 `spin_active:I:1` 优先于元素列表，适用于同种元素只有部分位点受约束的情况。不设置元素列表时兼容原有行为：优先使用逐原子掩码；VASP 其次使用 INCAR 的 `DELTASPIN_ATOMS`；没有掩码时按输入磁矩是否严格非零判断，不设大小阈值。元素列表不从 `nep.in` 推断，训练模型的 `spin_dof_type`、`spin_env_type` 与 DFT 约束应分别按物理问题设置。"
 msgstr "A per-atom `spin_active:I:1` mask takes precedence over the element list and can select only some sites of the same element. Omitting the list preserves existing behavior: use the per-atom mask first, then VASP’s INCAR `DELTASPIN_ATOMS` if present; otherwise constrain exactly nonzero input moments, with no magnitude threshold. The element list is not inferred from `nep.in`. Set the model’s `spin_dof_type` and `spin_env_type` and the DFT constraints according to their separate physical roles."
 
-msgid "此设置同时用于 workflow 和 `neptrain label --project project.yaml`。DFT 输出保留实际约束掩码，LAMMPS 按原子 ID 传递它，GPUMD 按全体系 dump 的原子顺序传递它；若要改变已有结构的约束策略，也需修改或删除其 `spin_active`。未配置此字段的旧项目无需迁移，仍使用 schema 8。它改变物理标注设置，不属于队列或资源参数调整，已有 workflow 应按科学输入变更处理。"
-msgstr "This setting applies to workflows and `neptrain label --project project.yaml`. DFT output retains the actual constraint mask. LAMMPS passes it through by atom ID, and GPUMD uses the atom order in the full-system dump. Update or remove existing `spin_active` arrays when changing a structure’s constraint policy. Existing projects without this field remain on schema 8. Treat constraint changes as scientific input changes for an existing workflow."
+msgid "此设置同时用于 workflow 和 `neptrain label --project project.yaml`。DFT 输出保留实际约束掩码，LAMMPS 按原子 ID 传递它，GPUMD 按全体系 dump 的原子顺序传递它；若要改变已有结构的约束策略，也需修改或删除其 `spin_active`。此字段可选。它改变物理标注设置，不属于队列或资源参数调整，已有 workflow 应按科学输入变更处理。"
+msgstr "This setting applies to workflows and `neptrain label --project project.yaml`. DFT output retains the actual constraint mask. LAMMPS passes it through by atom ID, and GPUMD uses the atom order in the full-system dump. Update or remove existing `spin_active` arrays when changing a structure’s constraint policy. This field is optional. Treat constraint changes as scientific input changes for an existing workflow."
 
 msgid "LAMMPS 和 GPUMD 输出的模型磁力保存为 `nep_mforce`，供轨迹健康检查使用。DFT 的 `mforce` 保存实际约束乘子。"
 msgstr "LAMMPS and GPUMD predicted magnetic forces are saved as `nep_mforce` for trajectory health checks. DFT `mforce` stores the actual constraint multipliers."
@@ -1279,3 +1266,63 @@ msgstr "If cancellation remains in COMPLETING or cannot be confirmed, explicitly
 
 msgid "Layout v5 使用各命令的 JSON 输出字段，例如恢复结果的 `root`、`generation` 和 `stage`。已有 Layout v4 工作区按原协议读写。旧版状态使用 `neptrain.workflow-status.v1`。运行与恢复使用 `neptrain.workflow-control.v1`，包含 `workflow_id`、`project`、`manifest` 和 `action`。重启、停止、扩代分别使用 `neptrain.workflow-restart.v1`、`neptrain.workflow-stop.v1`、`neptrain.workflow-extend.v1`。命令或参数被拒绝时返回码为 2，错误对象 `neptrain.workflow-error.v1` 包含 `command` 和 `error`。前台控制器已经运行并到达终态时，控制对象通过 `controller_exit_code` 报告控制器退出码。"
 msgstr "Layout v5 returns fields specific to each JSON command, including `root`, `generation` and `stage` for recovery. Existing Layout v4 workspaces keep their protocols, including `neptrain.workflow-status.v1` for status and `neptrain.workflow-control.v1` for run/resume. Restart, stop and extend retain their versioned control schemas. Rejected commands exit with status 2 and a `neptrain.workflow-error.v1` object containing `command` and `error`. Foreground control results report the controller exit code."
+
+msgid "下面使用运行目录名 `run/`，所有命令都在材料目录执行。首次准备前改 `project.yaml`。流程启动后改 **`run/project.yaml`**。运行中的控制器会在每次推进阶段或轮询作业时重读这个文件。直接保存即可，已提交的作业继续使用提交时的参数。先看当前阶段，再决定改动应当用于后续任务，还是需要重算本轮。"
+msgstr "These examples use the quick-start directory `run/`. Run the commands from the material directory. Before the first preparation, edit `project.yaml`. After startup, edit **`run/project.yaml`**. While running, the controller rereads this file at each stage step or job poll. Save the edit directly. Submitted jobs keep the parameters they were given. Check the current stage to decide whether to apply the change to future tasks or repeat work."
+
+msgid "**例一：把后续 DFT 作业换到另一个分区，保留已经在算的作业。** 在编辑器里把 `execution.targets.cpu.partition` 改为新分区。这里的 `cpu` 是快速开始中的标注目标，自己的项目以 `execution.stage_targets.labeling` 为准。"
+msgstr "**Move future DFT jobs to another partition while keeping current jobs.** Edit `execution.targets.cpu.partition`. The quick starts use `cpu` for labeling. For your own project, look up the target under `execution.stage_targets.labeling`."
+
+msgid "控制器读到修改后，新提交的作业使用新分区。已进入 Slurm 队列的作业仍用原申请。如果当前标注作业也要换分区，用 `neptrain workflow stop run` 停止控制器并取消在途作业，再修改配置，按下面的标注重试步骤操作。"
+msgstr "After the next configuration check, new submissions use the new partition. Jobs already in Slurm keep their original requests. To move the current labeling jobs too, use `neptrain workflow stop run` to stop the controller and cancel outstanding jobs, then edit the configuration and follow the labeling retry below."
+
+msgid "**例二：标注到一半失败，只重试失败项。** 修好环境或资源设置后，在控制器已停止时先预览。核对代次、要重算的阶段和已有作业，再执行第二条。正式重启会继续运行流程。"
+msgstr "**Retry a partially failed labeling stage.** Fix the environment or resources, then preview with the controller stopped. Check the generation, affected stages and existing jobs before running the second command. Applying the restart continues the workflow."
+
+msgid "我想做什么"
+msgstr "What changed?"
+
+msgid "怎么操作，什么时候生效"
+msgstr "What to do and when it takes effect"
+
+msgid "预览后改了材料目录的 `INCAR`、`nep.in` 或结构"
+msgstr "You edited the source `INCAR`, `nep.in` or structures after preparation"
+
+msgid "重跑原来的 `workflow run project.yaml -o run --prepare-only` 会列出变化。采用修改时用新的空目录，例如 `neptrain workflow run project.yaml -o run-v2 --prepare-only`，核对后执行 `neptrain workflow run run-v2`。使用原快照则运行 `neptrain workflow run run`。"
+msgstr "Repeat `workflow run project.yaml -o run --prepare-only` to see the changes. To use the edits, prepare an empty directory with `neptrain workflow run project.yaml -o run-v2 --prepare-only`, then start it with `neptrain workflow run run-v2`. Use `neptrain workflow run run` to select the original snapshot."
+
+msgid "调整采样温度或步数"
+msgstr "You want different sampling temperatures or durations"
+
+msgid "直接修改 `run/project.yaml` 中相应路线的 `conditions.temperature_path` 或 `progression.steps`，新建的采样任务会使用这些值。如果本代已开始采样且要按新设置重算本代，先用 `neptrain workflow stop run --keep-jobs` 停止控制器，再用 `neptrain workflow restart run --from explore --tasks all --dry-run` 核对，再去掉 `--dry-run` 执行。该操作会连同后续阶段一起重算。"
+msgstr "Edit the route's `conditions.temperature_path` or `progression.steps` in `run/project.yaml`. Newly prepared sampling jobs use the updated values. To repeat sampling already started in this generation, stop the controller with `neptrain workflow stop run --keep-jobs`, then preview with `neptrain workflow restart run --from explore --tasks all --dry-run`. Remove `--dry-run` to repeat exploration and subsequent stages."
+
+msgid "把一代试跑延长到五代"
+msgstr "You want five sampling generations after a one-generation trial"
+
+msgid "在控制器已停止或预算耗尽时执行 `neptrain workflow extend run 5`，再执行 `neptrain workflow resume run`。`5` 是新的采样总代数。"
+msgstr "With the controller stopped or the budget exhausted, run `neptrain workflow extend run 5`, then `neptrain workflow resume run`. Five is the new total sampling budget."
+
+msgid "改赝势、DFT 输入或 k 点"
+msgstr "You changed pseudopotentials, DFT input or k-points"
+
+msgid "流程已记录标注结果时，请在改动前用 `neptrain workflow stop run --keep-jobs` 暂停控制器。改动会影响标签的可比性。已有标签时，优先用统一的标注设置准备新训练集和新流程。确实要沿用已有标签时，核对差异，再显式使用 `--allow-protocol-change`。"
+msgstr "If the workflow has already committed labels, pause the controller with `neptrain workflow stop run --keep-jobs` before editing the protocol. Check label comparability. For a new protocol, prepare consistently labeled training data and a fresh workflow. To deliberately retain committed labels across a protocol change, review the change and explicitly pass `--allow-protocol-change`."
+
+msgid "刚才单独提交的种子标注还在排队"
+msgstr "Your standalone seed labeling job is still queued"
+
+msgid "`label --wait` 提交后会打印作业号、任务数和查询命令。可从另一个终端复制该命令查看状态，断线后用 `neptrain task wait 任务目录` 继续等待并收集输出。"
+msgstr "After submission, `label --wait` prints the job ID, task count and status command. Copy that command into another terminal. After a disconnect, use `neptrain task wait TASK_DIRECTORY` to wait and collect the output."
+
+msgid "调整每轮最多送标注的结构数"
+msgstr "Change the per-generation labeling budget"
+
+msgid "直接改 `sampling.selection.max_selected`。新的选择阶段使用新上限。本代已完成选择、需要重新选时，先停止控制器，再预览 `neptrain workflow restart run --from select --tasks all --dry-run`，并核对下游标注是否需要重算。"
+msgstr "Edit `sampling.selection.max_selected`. New selection stages use the new limit. To replace a selection already made this generation, stop the controller and preview with `neptrain workflow restart run --from select --tasks all --dry-run` and review which downstream labels will be recomputed."
+
+msgid "调整收敛阈值"
+msgstr "Change convergence thresholds"
+
+msgid "直接改 `workflow.convergence.acquisition_max_rmse`，在需要使用新阈值的评估阶段开始前保存。历史标签与已完成的评估记录保留。"
+msgstr "Edit `workflow.convergence.acquisition_max_rmse` and save it before the evaluation that should use the new thresholds. Historical labels and completed evaluations are retained."

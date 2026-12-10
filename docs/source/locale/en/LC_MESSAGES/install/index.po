@@ -142,11 +142,11 @@ msgstr ""
 
 #: ../../source/install/index.md:77 459002b4e3504ebf92ccf1c501aa6ab7
 msgid ""
-"NepTrain 不再读取 `~/.NepTrain` 中的旧环境配置。所有可复现执行环境都应进入 schema-v8 "
+"NepTrain 不再读取 `~/.NepTrain` 中的旧环境配置。所有可复现执行环境都应进入 "
 "`project.yaml` 的 target 或对应环境脚本。"
 msgstr ""
 "NepTrain no longer reads legacy environment settings from `~/.NepTrain`. "
-"Put every reproducible execution setting in a schema-v8 `project.yaml` "
+"Put every reproducible execution setting in a `project.yaml` "
 "target or its setup script."
 
 msgid "本仓库的 README、文档和案例对应当前源码。运行仓库案例时，请在仓库根目录 安装同一份源码；Controller 与计算节点也应使用相同版本："

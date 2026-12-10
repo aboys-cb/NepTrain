@@ -13,7 +13,8 @@ from NepTrain import NepTrainError
 
 CURRENT_SCHEMA_VERSION = 9
 SUPPORTED_SCHEMA_VERSIONS = frozenset({8, 9})
-DEFAULT_MAX_CONCURRENT = 20
+DEFAULT_MAX_CONCURRENT = None
+DEFAULT_PROCESS_LABEL_CONCURRENCY = 20
 DEFAULT_STRUCTURES_PER_LABEL_JOB = 1
 DEFAULT_STRUCTURES_PER_MODEL_JOB = 64
 
@@ -645,6 +646,7 @@ class LabelingConfig:
     backend: str = "vasp"
     input_path: str | None = None
     resource_path: str | None = None
+    resources: dict[str, str | dict[str, str]] | None = None
     potcar_manifest_path: str | None = None
     resource_manifest_path: str | None = None
     kpoint_mode: str = "auto"
@@ -654,7 +656,7 @@ class LabelingConfig:
     constrained_elements: tuple[str, ...] = ()
     hubbard: dict[str, dict[str, float]] | None = None
     structures_per_job: int = DEFAULT_STRUCTURES_PER_LABEL_JOB
-    max_concurrent: int = DEFAULT_MAX_CONCURRENT
+    max_concurrent: int | None = DEFAULT_MAX_CONCURRENT
     model_path: str | None = None
     model_name: str | None = None
     runner: str | None = None
@@ -670,6 +672,7 @@ class LabelingConfig:
                 "backend",
                 "input_path",
                 "resource_path",
+                "resources",
                 "potcar_manifest_path",
                 "resource_manifest_path",
                 "kpoint_mode",
@@ -689,6 +692,15 @@ class LabelingConfig:
             "labeling",
         )
         backend = _req_enum(data.get("backend", "vasp"), LABELING_BACKENDS, "labeling.backend")
+        resources = dict(_as_mapping(data.get("resources"), "labeling.resources"))
+        for element, choice in resources.items():
+            valid = isinstance(choice, str) and bool(choice.strip()) if backend == "vasp" else (
+                backend == "abacus" and isinstance(choice, Mapping) and bool(choice)
+                and set(choice) <= {"pseudopotential", "orbital"}
+                and all(isinstance(v, str) and v.strip() for v in choice.values())
+            )
+            if not re.fullmatch(r"[A-Z][a-z]?", str(element)) or not valid:
+                raise ConfigError(f"invalid labeling.resources.{element} selection for {backend}")
         default_spj = (
             DEFAULT_STRUCTURES_PER_MODEL_JOB
             if backend in TEACHER_BACKENDS or backend == "model"
@@ -731,6 +743,7 @@ class LabelingConfig:
             backend=backend,
             input_path=_opt_str(data.get("input_path"), "labeling.input_path"),
             resource_path=_opt_str(data.get("resource_path"), "labeling.resource_path"),
+            resources=resources or None,
             potcar_manifest_path=_opt_str(
                 data.get("potcar_manifest_path"), "labeling.potcar_manifest_path"
             ),
@@ -749,10 +762,8 @@ class LabelingConfig:
                 minimum=1,
             ),
             max_concurrent=_req_int(
-                data.get("max_concurrent", DEFAULT_MAX_CONCURRENT),
-                "labeling.max_concurrent",
-                minimum=1,
-            ),
+                data["max_concurrent"], "labeling.max_concurrent", minimum=1
+            ) if data.get("max_concurrent") is not None else None,
             model_path=_opt_str(data.get("model_path"), "labeling.model_path"),
             model_name=_opt_str(data.get("model_name"), "labeling.model_name"),
             runner=runner,
@@ -1443,6 +1454,7 @@ def resolve_project_paths(config: ProjectConfig, base_dir: Path) -> ProjectConfi
             if label_target.is_remote
             else _resolve_local_path(lb.resource_path, base)
         ),
+        resources=lb.resources,
         potcar_manifest_path=_resolve_local_path(lb.potcar_manifest_path, base),
         resource_manifest_path=_resolve_local_path(lb.resource_manifest_path, base),
         kpoint_mode=lb.kpoint_mode,

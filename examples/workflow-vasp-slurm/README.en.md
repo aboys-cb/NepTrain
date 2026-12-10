@@ -4,6 +4,8 @@
 
 # Run one NepTrain workflow generation from VASP
 
+To create a project from scratch, the main README has complete recipes for initialization, seed labeling and workflow startup. [Quick starts](../../README.md#workflow-quickstart)
+
 This tutorial is for first-time NepTrain users on Slurm. It exercises a real:
 
 ```text
@@ -38,45 +40,11 @@ python ../prepare_al_seed.py --output-dir .
 
 This generates `seed-train.xyz` (24 frames), `seed-validation.xyz` (4 optional test frames),
 and `structures/al.xyz`. It creates no energy, force, virial, or EMT labels. Step 6 labels the
-seeds with the same backend, inputs, and resource manifest used by the workflow.
+seeds with the same backend, inputs, and resource directory used by the workflow.
 
-## 3. Pin the POTCAR
+## 3. Choose labeling resources
 
-Copy the manifest template:
-
-```bash
-cp vasp-resources.example.json vasp-resources.json
-```
-
-For a resource root `/shared/potpaw_PBE` and
-`/shared/potpaw_PBE/Al/POTCAR`, obtain the real hash and `TITEL`:
-
-```bash
-sha256sum /shared/potpaw_PBE/Al/POTCAR
-grep -m1 TITEL /shared/potpaw_PBE/Al/POTCAR
-```
-
-On macOS, use `shasum -a 256` instead. Write the results to
-`vasp-resources.json`:
-
-```json
-{
-  "elements": {
-    "Al": {
-      "path": "Al/POTCAR",
-      "sha256": "<64-character lowercase hash>",
-      "titel": "<complete value to the right of TITEL =>"
-    }
-  },
-  "family": "PAW_PBE",
-  "protocol": "neptrain.vasp-resources.v1",
-  "release": "<your POTCAR release>"
-}
-```
-
-`path` must be `Al/POTCAR` or `Al_<setup>/POTCAR`. NepTrain uses the same
-record to validate the file and choose the ASE setup, preventing a different
-POTCAR from being used after validation.
+Set `labeling.resource_path` in project.yaml. The example selects Al/POTCAR. Edit `labeling.resources.Al` for another variant.
 
 ## 4. Configure the cluster
 
@@ -84,8 +52,7 @@ Open `project.yaml` and replace:
 
 1. `REPLACE_GPU_PARTITION` with the training and GPUMD partition.
 2. `REPLACE_CPU_PARTITION` with the VASP partition.
-3. Both `/REPLACE/WITH/YOUR/potpaw_PBE` values with the absolute POTCAR root
-   seen from login and compute nodes.
+3. Set the resource root as described above.
 4. The placeholder conda/module commands in all three `env-*.sh` files.
 
 The example launches VASP with `NEPTRAIN_VASP_COMMAND: srun vasp_std`. Change
@@ -96,12 +63,12 @@ The supplied `INCAR` contains `KSPACING = 0.25` and `KGAMMA = True`, so
 no output:
 
 ```bash
-grep -R "REPLACE" project.yaml env-*.sh vasp-resources.json
+grep -R "REPLACE" project.yaml env-*.sh
 ```
 
 ## 5. Check the runtime prerequisites
 
-Finish replacing resource paths, hashes, partitions, and setup commands before submitting
+Finish replacing resource paths, partitions, and setup commands before submitting
 any job. The full `doctor --project` input check runs after the seed labeling below;
 `train.xyz` does not exist yet. The next single-structure calculation tests the actual backend.
 
@@ -138,40 +105,30 @@ Once the single-structure check passes, label the seeds with the same settings. 
 neptrain label seed-train.xyz --backend vasp --project project.yaml --target vasp --wait --output train.xyz
 # Optional / 可选：
 neptrain label seed-validation.xyz --backend vasp --project project.yaml --target vasp --wait --output validation.xyz
-neptrain doctor --project project.yaml
 ```
 
-## 7. Prepare and start the workflow
-
-Create the work directory first so you can inspect the resolved configuration:
+## 7. Start the workflow
 
 ```bash
-neptrain workflow run project.yaml --prepare-only
-neptrain workflow run vasp-tutorial-workflow
+neptrain workflow run project.yaml
 neptrain workflow status vasp-tutorial-workflow --jobs
-```
-
-To stop the controller and cancel its currently managed jobs:
-
-```bash
-neptrain workflow stop vasp-tutorial-workflow
 ```
 
 ## 8. Inspect the completed generation
 
 | Location | Contents |
 |---|---|
-| `generations/0001/explore/` | GPUMD trajectories and health report |
+| `generations/g001/02_explore/` | GPUMD trajectories and health report |
 | `generations/g001/03_select/` | FPS selections, report, and `plots/selection-pca.png` |
-| `generations/0001/label/selected-labels.xyz` | New VASP labels |
-| `generations/0001/label/label-provenance.json` | VASP inputs and resource provenance |
-| `generations/0001/update/` | Merged training set |
+| `generations/g001/04_label/labeled.xyz` | New VASP labels |
+| `generations/g001/04_label/report.json` | Labeled counts and batch directories |
+| `generations/g001/06_dataset/` | Merged training set |
 | `generations/g001/01_train/` | Sampling model, `plots/training-convergence.png`, and `plots/training-parity-train.png` |
 | `generations/g001/05_evaluate/` | Prediction error on new labels before training on them, plus `plots/evaluation-parity.png` |
 
 The `evaluation:` configuration section controls optional diagnostics only and does not block progression. Acquisition accuracy thresholds live in
 `workflow.convergence`; the example values are for the tutorial only. Final training requires accuracy,
-production coverage, and the configured passing streak. Optional test reports are in `generations/0001/train/`.
+production coverage, and the configured passing streak. Optional test reports are in `generations/g001/01_train/`.
 
 The example sets `max_model_generations: 1`. A final `budget_exhausted` state
 means the tutorial used its one-generation budget; it is not a Slurm or VASP
@@ -180,7 +137,6 @@ failure. Real failures appear in stage/job state and logs.
 ## 9. Convert it to a production project
 
 - Expand seed coverage while preserving the same VASP theoretical level.
-- Add every target element to the resource manifest.
 - Review `ENCUT`, pseudopotentials, k points, electronic convergence, and spin.
 - Replace the 10–80-step NPT path with validated NPT sampling.
 - Increase data volume, validation coverage, training size, and generations.
@@ -190,7 +146,6 @@ failure. Real failures appear in stage/job state and logs.
 
 | Symptom | Likely cause | Action |
 |---|---|---|
-| `resource hash mismatch` | POTCAR changed or manifest is wrong | Recompute SHA256; do not bypass validation |
 | `POTCAR version mismatch` | `titel` is incomplete | Copy the complete value from `grep -m1 TITEL` |
 | `execution target ... FAIL` | Placeholder setup or partition remains | Remove every `REPLACE` value |
 | VASP exits immediately | Module, license, or MPI launcher mismatch | Inspect task/stage logs |
@@ -211,5 +166,13 @@ The one-generation budget normally ends as `budget_exhausted`, not `complete`.
 resources. Configure LAMMPS/NEPAdapters in the setup script and the partitions/paths in this
 alternative YAML, then use `doctor --project project-lammps.yaml` and
 `workflow run project-lammps.yaml --prepare-only`. Its output is
-`vasp-lammps-tutorial-workflow`. Pressure is in **bar** with LAMMPS `units metal`; the
-framework substitutes the template value without converting it from GPUMD units.
+`vasp-lammps-tutorial-workflow`. Set `pressure_gpa` in GPa for both engines. NepTrain renders `{{ pressure }}` in GPa for GPUMD and converts it to bar for LAMMPS with `units metal`.
+
+## Reuse this cluster for another material
+
+From the new material directory, supply its own train.xyz and starting structures. Adjust material-specific training parameters and labeling settings as needed.
+
+```bash
+neptrain workflow init --from ../workflow-vasp-slurm/project.yaml
+neptrain workflow run project.yaml
+```

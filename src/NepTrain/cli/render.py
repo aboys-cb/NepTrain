@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 from typing import Any, Mapping, Sequence, TextIO
 
@@ -383,18 +384,31 @@ def _render_workflow_lifecycle(data: Mapping[str, Any], *, color: bool) -> str:
     if root and action == "prepare":
         lines.append("")
         lines.append(_section("Next Steps", color=color))
-        lines.append(f"  {_style('$', _DIM, enabled=color)} neptrain workflow run {root}")
+        lines.append(f"  {_style('$', _DIM, enabled=color)} neptrain workflow run {shlex.quote(str(root))}")
     elif root and action in {"start", "resume"} and run_state == "running" and data.get("controller_pid"):
         lines.append("")
         lines.append(_section("Monitor", color=color))
-        lines.append(f"  {_style('$', _DIM, enabled=color)} neptrain workflow status {root} --jobs")
+        lines.append(f"  {_style('$', _DIM, enabled=color)} neptrain workflow status {shlex.quote(str(root))} --jobs")
 
     if initial := data.get("initial_sampling"):
+        if "generation_budget" in initial:
+            lines.append(f"Sampling generation budget: {initial['generation_budget']}")
+        for stage, target in initial.get("targets", {}).items():
+            lines.append(f"  {stage} target: {target}")
+        for note in initial.get("notes", []):
+            lines.append(f"  Check template: {note}")
+        for template in initial.get("templates", []):
+            lines.append(f"  MD template: {template}")
+        for element, path in initial.get("resources", {}).items():
+            lines.append(f"  {element} → {path}")
         lines.append(f"First wave: {initial['trajectories']} trajectories; selection budget "
                      f"{initial['max_selected']} + {initial['max_extra_selected']} extra.")
-    for attempt in data.get("sampling_preview", ()):
+    preview = data.get("sampling_preview", ())
+    for attempt in preview[:12]:
         lines.append(f"{attempt['route']} / {attempt['structure']} / {attempt['temperature']:g} K / "
                      f"{attempt['steps']} steps / replica {attempt['replica']} / {attempt['target']}")
+    if len(preview) > 12:
+        lines.append(f"  {len(preview) - 12} more trajectories (--json for the full plan)")
     return "\n".join(lines)
 
 
@@ -407,8 +421,8 @@ def _render_workflow_init(data: Mapping[str, Any], *, color: bool) -> str:
     if proj:
         lines.append("")
         lines.append(_section("Next Steps", color=color))
-        lines.append(f"  {_style('$', _DIM, enabled=color)} neptrain doctor --project {proj}")
-        lines.append(f"  {_style('$', _DIM, enabled=color)} neptrain workflow run {proj} --prepare-only")
+        lines.extend(f"  {hint}" for hint in data.get("pending_inputs", []))
+        lines.append(f"  {_style('$', _DIM, enabled=color)} neptrain workflow run {shlex.quote(str(proj))}")
     return "\n".join(lines)
 
 

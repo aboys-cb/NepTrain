@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 import json
+import re
+import shlex
+from tempfile import TemporaryDirectory
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from NepTrain.backends.labeling.resource_selection import project_resources
+from .material import prepare_material, template_notes
 from NepTrain.config.schema import validated_poll_interval
-from NepTrain.scientific.data import validate_labeled_frames
-from NepTrain.scientific.spin import validate_spin_dataset
-from NepTrain.scientific.structures import read_structures
 from .scenario import plan_generation_attempts
 from NepTrain.config.diff import config_with_content_hashes, review_config_changes
 from NepTrain.config.loader import (
@@ -88,6 +90,15 @@ def _load_approved_config(ws: WorkflowWorkspace) -> dict[str, Any] | None:
     return None
 
 
+def _resource_summary(labeling):
+    path = labeling.potcar_manifest_path or labeling.resource_manifest_path
+    if not path or not Path(path).is_file():
+        return {}
+    data = json.loads(Path(path).read_text())
+    return {symbol: record.get("path") or ", ".join(v["path"] for v in record.values() if isinstance(v, dict))
+            for symbol, record in data.get("elements", {}).items()}
+
+
 def prepare_workflow(
     project_yaml: str | Path,
     output_dir: str | Path,
@@ -99,26 +110,18 @@ def prepare_workflow(
         cfg = replace(cfg, training=replace(cfg.training, initial_path=str(Path(initial_training).resolve())))
     if workflow_id:
         cfg = replace(cfg, workflow=replace(cfg.workflow, id=workflow_id))
-    required = [cfg.training.config_path, *(r.template_path for r in cfg.sampling.routes)]
-    for path in required:
-        if not Path(path).is_file():
-            raise WorkflowError(f"required workflow input missing: {path}")
-    for path in (cfg.training.initial_path, cfg.training.supplement_path):
-        if path:
-            frames = read_structures(path)
-            validate_labeled_frames(frames, require_virial=cfg.schema_version == 8)
-            total, spin = validate_spin_dataset(frames, require_mforce=True)
-            if bool(spin) != cfg.md.spin or spin not in (0, total):
-                raise WorkflowError(f"spin labels do not match project md.spin: {path}")
-    attempts, _ = plan_generation_attempts(cfg, generation=1)
-    preview = [dict(route=a.route_id, structure=a.structure_name, temperature=a.temperature,
-                    steps=a.steps, replica=a.replica,
-                    target=cfg.execution.target_for_stage("sampling", route_id=a.route_id).name)
-               for a in attempts]
-    ws = WorkflowWorkspace.create(output_dir)
-    atomic_write_json(ws.internal_dir / "source.json", {"project": str(Path(project_yaml).resolve()),
-                      "config_sha256": canonical_sha256(cfg.to_dict())})
-    snap = ws.snapshot_initial_inputs(cfg)
+    source_digest = canonical_sha256(cfg.to_dict())
+    with TemporaryDirectory(prefix="neptrain-prepare-") as cache:
+        cfg = prepare_material(cfg, project_yaml, cache)
+        attempts, _ = plan_generation_attempts(cfg, generation=1)
+        preview = [dict(route=a.route_id, structure=a.structure_name, temperature=a.temperature,
+                        steps=a.steps, replica=a.replica,
+                        target=cfg.execution.target_for_stage("sampling", route_id=a.route_id).name)
+                   for a in attempts]
+        ws = WorkflowWorkspace.create(output_dir)
+        atomic_write_json(ws.internal_dir / "source.json", {"project": str(Path(project_yaml).resolve()),
+                          "config_sha256": source_digest})
+        snap = ws.snapshot_initial_inputs(cfg)
     atomic_write_json(ws.internal_dir / "input-hashes.json", {
         str(p.relative_to(ws.root)): file_sha256(p) for p in ws.inputs_dir.rglob("*") if p.is_file()
     })
@@ -135,6 +138,7 @@ def prepare_workflow(
     )
     ws.state_store.save_ledger(ledger)
     ws.state_store.save_state(state)
+    ws.remember_output(Path(project_yaml).resolve())
     return LifecycleResult(
         workflow_id=snap.workflow.id,
         action="prepare",
@@ -142,7 +146,10 @@ def prepare_workflow(
         run_state=state.run_state,
         generation=1,
         sampling_preview=preview,
-        initial_sampling=dict(trajectories=len(attempts), max_selected=cfg.sampling.selection.max_selected,
+        initial_sampling=dict(generation_budget=cfg.workflow.max_model_generations, resources=_resource_summary(resolved_snap.labeling), notes=template_notes(cfg),
+                              templates=[r.template_path for r in cfg.sampling.routes],
+                              targets={stage: cfg.execution.target_for_stage(stage).name for stage in ("training", "labeling")},
+                              trajectories=len(attempts), max_selected=cfg.sampling.selection.max_selected,
                               max_extra_selected=cfg.sampling.selection.max_extra_selected,
                               convergence_enabled=cfg.workflow.convergence is not None),
         detail=f"Prepared Layout v5 workflow at {ws.root}",
@@ -176,6 +183,27 @@ def _adopt_project_edits(
             if prev_cfg_path.is_file()
             else new_dict
         )
+    # Re-resolve an edited selection in an automatically pinned workspace.
+    # Use a temporary file for the preview so a rejected edit leaves the snapshot intact.
+    replacement = None
+    lb = new_cfg.labeling
+    if lb.backend in {"vasp", "abacus"}:
+        field = "potcar_manifest_path" if lb.backend == "vasp" else "resource_manifest_path"
+        pinned = getattr(lb, field)
+        old_label = approved.get("labeling", {})
+        selection_changed = lb.resources != old_label.get("resources")
+        auto_pinned = pinned and re.fullmatch(r"(vasp|abacus)-[0-9a-f]{64}\.json", Path(pinned).name)
+        if not pinned or (auto_pinned and selection_changed and pinned == old_label.get(field)):
+            with TemporaryDirectory() as temp:
+                proposal = replace(new_cfg, labeling=replace(lb, **{field: None}))
+                resolved = project_resources(proposal, ws.project_file, cache=temp)
+                manifest = Path(getattr(resolved.labeling, field))
+                target = ws.inputs_dir / "dft" / field.removesuffix("_path") / manifest.name
+                replacement = (field, target, manifest.read_text())
+                new_dict["labeling"][field] = str(target)
+                new_dict["labeling"]["content_hashes"][field] = file_sha256(manifest)
+        elif selection_changed:
+            project_resources(new_cfg, ws.project_file)
     diff = review_config_changes(
         approved,
         new_dict,
@@ -183,6 +211,10 @@ def _adopt_project_edits(
         allow_protocol_change=allow_protocol_change,
     )
     if diff.has_changes and not validate_only:
+        if replacement:
+            field, target, content = replacement
+            atomic_write_text(target, content)
+            update_yaml_field_preserving_comments(ws.project_file, ["labeling", field], str(target.relative_to(ws.root)))
         state.config_revision += 1
         state.config_sha256 = _save_approved_config(
             ws, new_dict, preserve_content_hashes=True
@@ -210,6 +242,7 @@ def start_workflow(
     poll_interval: float | None = None,
     foreground: bool = False,
     runtime: WorkflowRuntime | None = None,
+    on_prepared: Callable[[LifecycleResult], None] | None = None,
 ) -> LifecycleResult:
     """Prepare (if given project.yaml) and start a workflow."""
     if poll_interval is not None:
@@ -229,13 +262,33 @@ def start_workflow(
                 original = replace(original, training=replace(original.training, initial_path=str(Path(initial_training).resolve())))
             if workflow_id:
                 original = replace(original, workflow=replace(original.workflow, id=workflow_id))
-            if provenance != {"project": str(src), "config_sha256": canonical_sha256(original.to_dict())}:
-                raise WorkflowError(f"workspace belongs to another project or revision: {out}")
+            if provenance.get("project") != str(src):
+                raise WorkflowError(f"workspace belongs to another project: {out}")
+            workspace = WorkflowWorkspace.locate(out)
+            if provenance.get("config_sha256") != canonical_sha256(original.to_dict()):
+                changed = [str(src)]
+            else:
+                changed = workspace.changed_source_inputs(original)
+            if changed:
+                new_output = out.with_name(out.name + "-new")
+                while new_output.exists():
+                    new_output = new_output.with_name(new_output.name + "-new")
+                args = ["neptrain", "workflow", "run", str(src), "-o", str(new_output)]
+                if initial_training:
+                    args.extend(["--initial-training", str(initial_training)])
+                if workflow_id:
+                    args.extend(["--workflow-id", workflow_id])
+                raise WorkflowError("Source inputs changed since preparation:\n  " + "\n  ".join(changed)
+                                    + f"\nUse the prepared inputs: neptrain workflow run {shlex.quote(str(out))}"
+                                    + f"\nPrepare the updated inputs: {shlex.join(args)} --prepare-only")
+            workspace.remember_output(src)
             return start_workflow(out, foreground=foreground, prepare_only=prepare_only, runtime=runtime,
                                   poll_interval=poll_interval)
         prep = prepare_workflow(src, out, initial_training=initial_training, workflow_id=workflow_id)
         if prepare_only:
             return prep
+        if on_prepared:
+            on_prepared(prep)
         ws = WorkflowWorkspace.locate(out)
     else:
         ws = WorkflowWorkspace.locate(src)
@@ -267,6 +320,8 @@ def start_workflow(
                 detail="Workflow is already completed.",
             )
 
+    initial_plan = ({"initial_sampling": prep.initial_sampling, "sampling_preview": prep.sampling_preview}
+                    if src.is_file() and on_prepared is None else {})
     if foreground or runtime is not None:
         if runtime is not None:
             final_state = WorkflowController(ws, runtime=runtime).run_until_stop(poll_interval=poll_interval)
@@ -280,6 +335,7 @@ def start_workflow(
             generation=final_state.current_generation,
             stage=final_state.current_stage,
             detail=final_state.reason,
+            **initial_plan,
         )
 
     pid = spawn_controller_background(ws, poll_interval=poll_interval)
@@ -292,6 +348,7 @@ def start_workflow(
         generation=state.current_generation,
         stage=state.current_stage,
         controller_pid=pid,
+        **initial_plan,
     )
 
 

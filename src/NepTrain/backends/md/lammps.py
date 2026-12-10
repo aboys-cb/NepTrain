@@ -413,7 +413,7 @@ def run_lammps(
     try:
         from nep_adapters import inspect_model
     except ImportError as error:  # pragma: no cover
-        raise LammpsError("NEPAdapters is required for LAMMPS MD") from error
+        raise LammpsError("LAMMPS MD requires NEPAdapters. Install a matching nep-adapters wheel in this Python environment.") from error
 
     info = inspect_model(model_file)
     if spin != info.supports("spin"):
@@ -477,13 +477,17 @@ def run_lammps(
         command.extend(["-k", "on", "g", "1", "-sf", "kk"])
     command.extend(["-in", input_file.name, "-log", log_file.name])
     environment = os.environ.copy()
-    completed = subprocess.run(
-        command,
-        cwd=output_dir,
-        env=environment,
-        text=True,
-        capture_output=True,
-    )
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=output_dir,
+            env=environment,
+            text=True,
+            capture_output=True,
+        )
+    except FileNotFoundError as error:
+        option = "--mpiexec" if mpi_ranks > 1 else "--lmp"
+        raise LammpsError(f"Cannot launch {command[0]}. Load the executable or specify its path with {option}.") from error
     (output_dir / "lammps.stdout").write_text(completed.stdout, encoding="utf-8")
     (output_dir / "lammps.stderr").write_text(completed.stderr, encoding="utf-8")
     grids = re.findall(r"(\d+) by (\d+) by (\d+) MPI processor grid", completed.stdout)

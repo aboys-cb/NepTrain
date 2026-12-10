@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import importlib.util
-import json
 from pathlib import Path
 import shlex
 import shutil
@@ -52,6 +51,7 @@ class DoctorCheck:
 class DoctorReport:
     ok: bool
     checks: list[DoctorCheck] = field(default_factory=list)
+    resolved_project: ProjectConfig | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,6 +155,7 @@ def run_doctor(
     project_path: str | Path | None = None,
     check_notifications: bool = False,
     probe_remote: bool = True,
+    resource_cache: str | Path | None = None,
 ) -> DoctorReport:
     checks: list[DoctorCheck] = []
 
@@ -171,7 +172,7 @@ def run_doctor(
             checks=checks,
         )
 
-    cfg: ProjectConfig = load_project_config(project_path, resolve_paths=True)
+    cfg = load_project_config(project_path, resolve_paths=True)
     checks.append(
         DoctorCheck(
             "config:schema",
@@ -260,46 +261,14 @@ def run_doctor(
                         DoctorCheck(f"target:{tname}:cmd:{tool}", "error", f"not found in PATH: {tool}")
                     )
 
-    # Check DFT resource manifest element coverage!
-    lb_spec = registry.labeling(cfg.labeling.backend)
-    if lb_spec.requires_manifest:
-        mpath_str = (
-            cfg.labeling.potcar_manifest_path
-            if cfg.labeling.backend == "vasp"
-            else cfg.labeling.resource_manifest_path
-        )
-        if not mpath_str or not Path(mpath_str).is_file():
-            checks.append(
-                DoctorCheck(
-                    "labeling:manifest",
-                    "error",
-                    f"missing {cfg.labeling.backend} resource manifest: {mpath_str}; "
-                    f"generate it with `neptrain resources pin --backend {cfg.labeling.backend}`",
-                )
-            )
-        else:
-            try:
-                mdata = json.loads(Path(mpath_str).read_text(encoding="utf-8"))
-                pinned = set((mdata.get("elements") or {}).keys())
-                missing_elems = sorted(all_elements - pinned)
-                if missing_elems:
-                    checks.append(
-                        DoctorCheck(
-                            "labeling:manifest:elements",
-                            "error",
-                            f"manifest {mpath_str} is missing element(s): {', '.join(missing_elems)}",
-                        )
-                    )
-                else:
-                    checks.append(
-                        DoctorCheck(
-                            "labeling:manifest:elements",
-                            "ok",
-                            f"covers all {len(all_elements)} structure element(s): {', '.join(sorted(all_elements))}",
-                        )
-                    )
-            except Exception as error:
-                checks.append(DoctorCheck("labeling:manifest", "error", str(error)))
+    if registry.labeling(cfg.labeling.backend).requires_manifest and all_elements:
+        from NepTrain.backends.labeling.resource_selection import project_resources
+
+        try:
+            cfg = project_resources(cfg, project_path, sorted(all_elements), cache=resource_cache)
+            checks.append(DoctorCheck("labeling:resources", "ok", "Selected files for " + ", ".join(sorted(all_elements))))
+        except (OSError, ValueError, RuntimeError) as error:
+            checks.append(DoctorCheck("labeling:resources", "error", str(error)))
 
     # Local backend runtime checks (only when stage runs locally)
     train_target = cfg.execution.target_for_stage("training")
@@ -356,4 +325,5 @@ def run_doctor(
     return DoctorReport(
         ok=not any(c.status == "error" for c in checks),
         checks=checks,
+        resolved_project=cfg,
     )

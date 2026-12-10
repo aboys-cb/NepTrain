@@ -28,7 +28,7 @@ def _ssh_control_dir() -> Path:
     global _SSH_CONTROL_DIR
     with _SSH_CONTROL_LOCK:
         if _SSH_CONTROL_DIR is None or not _SSH_CONTROL_DIR.is_dir():
-            _SSH_CONTROL_DIR = Path(tempfile.mkdtemp(prefix="neptrain-ssh-"))
+            _SSH_CONTROL_DIR = Path(tempfile.mkdtemp(prefix="neptrain-ssh-", dir="/tmp" if os.name == "posix" else None))
             os.chmod(_SSH_CONTROL_DIR, 0o700)
         return _SSH_CONTROL_DIR
 
@@ -36,7 +36,7 @@ def _ssh_control_dir() -> Path:
 def _reset_ssh_control_dir() -> Path:
     global _SSH_CONTROL_DIR
     with _SSH_CONTROL_LOCK:
-        _SSH_CONTROL_DIR = Path(tempfile.mkdtemp(prefix="neptrain-ssh-"))
+        _SSH_CONTROL_DIR = Path(tempfile.mkdtemp(prefix="neptrain-ssh-", dir="/tmp" if os.name == "posix" else None))
         os.chmod(_SSH_CONTROL_DIR, 0o700)
         return _SSH_CONTROL_DIR
 

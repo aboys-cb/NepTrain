@@ -62,9 +62,11 @@ def test_md_array_matches_serial_and_publishes_only_complete_output(tmp_path, mo
     monkeypatch.setattr(SlurmScheduler, "submit", submit)
     monkeypatch.setattr(SlurmScheduler, "inspect_many", inspect)
     assert main(["md", str(source), "--model", str(model), "--template", str(template),
-                 "--temperature", *map(str, temps), "--steps", "120", "--max-concurrent", "2",
+                 "--temperature", *map(str, temps), "--steps", "120",
+                 *(["--max-concurrent", "2"] if fail else []),
                  "--workdir", str(op), "-o", str(out)]) == 0
-    assert len(scripts) == 1 and "#SBATCH --array=1-3%2" in scripts[0]
+    expected = "#SBATCH --array=1-3%2" if fail else "#SBATCH --array=1-3"
+    assert len(scripts) == 1 and expected in scripts[0].splitlines()
     handles = json.loads((op / "operation.json").read_text())["handles"]
     assert [h["job_id"] for h in handles] == ["302_1"] * 2 + ["302_2"] * 2 + ["302_3"] * 2
     for h in reversed(handles):

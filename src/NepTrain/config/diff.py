@@ -22,6 +22,7 @@ _DFT_PROTOCOL_FIELDS = frozenset(
         "labeling.backend",
         "labeling.input_path",
         "labeling.resource_path",
+        "labeling.resources",
         "labeling.potcar_manifest_path",
         "labeling.resource_manifest_path",
         "labeling.content_hashes",

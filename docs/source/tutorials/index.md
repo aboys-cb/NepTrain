@@ -4,15 +4,15 @@
 
 | 标注来源 | 教程 | 适合先验证什么 |
 |---|---|---|
-| VASP | [VASP + Slurm workflow](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-vasp-slurm) | POTCAR manifest、Slurm target、真实 VASP 标注 |
+| VASP | [VASP + Slurm workflow](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-vasp-slurm) | POTCAR 自动选择、Slurm target、真实 VASP 标注 |
 | VASP DeltaSpin | [Fe 自旋 workflow](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-vasp-deltaspin) | 目标磁矩、磁力标签、LAMMPS spin NPT 与多 route |
-| ABACUS | [ABACUS + Slurm workflow](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-abacus-slurm) | UPF/ORB manifest、Slurm target、真实 ABACUS 标注 |
+| ABACUS | [ABACUS + Slurm workflow](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-abacus-slurm) | UPF/ORB 自动选择、Slurm target、真实 ABACUS 标注 |
 | DPA-3/DPA-4 | [DeepMD 蒸馏](https://github.com/aboys-cb/NepTrain/tree/master/examples/distillation-deepmd) | 公开 DPA-3 下载、模型标注、Student 和完整 workflow |
 | MACE | [MACE 蒸馏](https://github.com/aboys-cb/NepTrain/tree/master/examples/distillation-mace) | 固定 checkpoint、模型标注、Student 和完整 workflow |
 | TACE | [TACE 蒸馏](https://github.com/aboys-cb/NepTrain/tree/master/examples/distillation-tace) | 固定 foundation model、预测字段归一化、Student 和完整 workflow |
 
 普通 VASP 示例还提供 `project-lammps.yaml`，用于对照 GPUMD 与 LAMMPS NPT。
-所有案例配置均为 `schema_version: 8`。
+所有案例配置均为 `schema_version: 9`。
 
 每个教程都按相同顺序组织：
 

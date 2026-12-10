@@ -4,6 +4,8 @@
 
 # 从 VASP 开始跑一代 NepTrain workflow
 
+想从空目录自己建项目，可从主 README 复制包含 `workflow init`、种子标注和启动命令的完整例子。 [快速开始](../../README.zh-CN.md#workflow-quickstart)
+
 这个教程面向第一次使用 NepTrain 的 Slurm 用户。完成后你会得到一条真实的：
 
 ```text
@@ -38,44 +40,11 @@ python ../prepare_al_seed.py --output-dir .
 
 生成 `seed-train.xyz`（24 帧）、`seed-validation.xyz`（4 帧可选测试结构）和
 `structures/al.xyz`。此时没有能量、力和 virial 标签，也不会生成 EMT 标签。
-第 6 步使用与 workflow 相同的后端、输入和资源清单标注种子，生成 `train.xyz`。
+第 6 步使用与 workflow 相同的后端、输入和资源目录标注种子，生成 `train.xyz`。
 
-## 3. 固定 POTCAR
+## 3. 选择标注资源
 
-先复制 manifest 模板：
-
-```bash
-cp vasp-resources.example.json vasp-resources.json
-```
-
-假设你的资源根目录是 `/shared/potpaw_PBE`，Al 文件是
-`/shared/potpaw_PBE/Al/POTCAR`。读取真实哈希和 `TITEL`：
-
-```bash
-sha256sum /shared/potpaw_PBE/Al/POTCAR
-grep -m1 TITEL /shared/potpaw_PBE/Al/POTCAR
-```
-
-macOS 上将 `sha256sum` 换成 `shasum -a 256`。把结果写进
-`vasp-resources.json`：
-
-```json
-{
-  "elements": {
-    "Al": {
-      "path": "Al/POTCAR",
-      "sha256": "<上一步得到的 64 位小写哈希>",
-      "titel": "<TITEL 等号右侧的完整内容>"
-    }
-  },
-  "family": "PAW_PBE",
-  "protocol": "neptrain.vasp-resources.v1",
-  "release": "<你的 POTCAR 发行版名称>"
-}
-```
-
-`path` 必须是 `Al/POTCAR` 或 `Al_<setup>/POTCAR`。NepTrain 会用同一条记录
-校验文件并驱动 ASE 选择 setup，避免“校验一个 POTCAR、实际计算另一个”。
+在 `project.yaml` 中填写 `labeling.resource_path`。示例已选好 Al/POTCAR。要用其他变体，只改 `labeling.resources.Al`。
 
 ## 4. 修改集群配置
 
@@ -83,8 +52,7 @@ macOS 上将 `sha256sum` 换成 `shasum -a 256`。把结果写进
 
 1. `REPLACE_GPU_PARTITION`：训练和 GPUMD 使用的 GPU 分区。
 2. `REPLACE_CPU_PARTITION`：VASP 使用的 CPU 分区。
-3. 两处 `/REPLACE/WITH/YOUR/potpaw_PBE`：登录节点和计算节点看到的 POTCAR
-   绝对路径；共享文件系统下通常相同。
+3. 按上一步填写资源根目录。
 4. `env-training.sh`、`env-gpumd.sh` 和 `env-vasp.sh` 中的 conda/module 命令。
 
 示例通过 `NEPTRAIN_VASP_COMMAND: srun vasp_std` 启动 VASP。如果你的集群使用
@@ -96,14 +64,14 @@ macOS 上将 `sha256sum` 换成 `shasum -a 256`。把结果写进
 检查文件中是否还剩占位符：
 
 ```bash
-grep -R "REPLACE" project.yaml env-*.sh vasp-resources.json
+grep -R "REPLACE" project.yaml env-*.sh
 ```
 
 这条命令没有输出才继续。
 
 ## 5. 确认运行环境已补齐
 
-先填写资源路径、哈希、分区和环境脚本，再提交下面的单结构标注。
+先填写资源路径、分区和环境脚本，再提交下面的单结构标注。
 完整的 `doctor --project` 检查放在种子标注之后；此时 `train.xyz` 尚未生成。
 单结构计算负责确认真实后端可运行，不能只用命令存在或资源哈希正确代替。
 
@@ -141,33 +109,13 @@ PY
 neptrain label seed-train.xyz --backend vasp --project project.yaml --target vasp --wait --output train.xyz
 # Optional / 可选：
 neptrain label seed-validation.xyz --backend vasp --project project.yaml --target vasp --wait --output validation.xyz
-neptrain doctor --project project.yaml
 ```
 
-## 7. 准备并启动 workflow
-
-先只创建工作目录，方便检查最终配置快照：
+## 7. 启动流程
 
 ```bash
-neptrain workflow run project.yaml --prepare-only
-```
-
-确认生成了 `vasp-tutorial-workflow/` 后启动 controller：
-
-```bash
-neptrain workflow run vasp-tutorial-workflow
-```
-
-查看进度：
-
-```bash
+neptrain workflow run project.yaml
 neptrain workflow status vasp-tutorial-workflow --jobs
-```
-
-停止 controller 并取消它当前管理的任务：
-
-```bash
-neptrain workflow stop vasp-tutorial-workflow
 ```
 
 ## 8. 跑完检查什么
@@ -176,17 +124,17 @@ neptrain workflow stop vasp-tutorial-workflow
 
 | 位置 | 内容 |
 |---|---|
-| `generations/0001/explore/` | GPUMD 轨迹和健康报告 |
+| `generations/g001/02_explore/` | GPUMD 轨迹和健康报告 |
 | `generations/g001/03_select/` | FPS 结果、选择报告和 `plots/selection-pca.png` |
-| `generations/0001/label/selected-labels.xyz` | VASP 新标签 |
-| `generations/0001/label/label-provenance.json` | VASP 输入和资源来源 |
-| `generations/0001/update/` | 合并后的训练集 |
+| `generations/g001/04_label/labeled.xyz` | VASP 新标签 |
+| `generations/g001/04_label/report.json` | 各批次标注数及运行目录 |
+| `generations/g001/06_dataset/` | 合并后的训练集 |
 | `generations/g001/01_train/` | 本代采样模型、`plots/training-convergence.png` 和 `plots/training-parity-train.png` |
 | `generations/g001/05_evaluate/` | 新标签的训练前预测误差和 `plots/evaluation-parity.png` |
 
 配置段 `evaluation:` 只控制辅助测试，不阻止流程继续；采样精度阈值在 `workflow.convergence` 中。
 示例阈值仅供教程使用。只有精度、生产覆盖和连续达标要求都满足，才会进入最终训练。
-辅助测试报告位于 `generations/0001/train/`。
+辅助测试报告位于 `generations/g001/01_train/`。
 
 本例把 `max_model_generations` 设为 `1`。状态最后出现 `budget_exhausted` 表示
 教程设定的一代预算已经用完，不等于 Slurm 或 VASP 失败。真正失败会在 stage/job
@@ -197,7 +145,6 @@ neptrain workflow stop vasp-tutorial-workflow
 正式使用前必须修改：
 
 - 扩充与当前 VASP 理论水平一致的训练数据，覆盖目标应变、温度和缺陷。
-- 按目标体系扩展 manifest 中的全部元素。
 - 检查 `ENCUT`、赝势、k 点、电子收敛和自旋设置。
 - 把教程的 10–80 步 NPT 改成经过稳定性验证的 NPT 路径。
 - 增加训练规模、验证覆盖和 `max_model_generations`。
@@ -207,7 +154,6 @@ neptrain workflow stop vasp-tutorial-workflow
 
 | 现象 | 常见原因 | 处理 |
 |---|---|---|
-| `resource hash mismatch` | POTCAR 被替换或 manifest 写错 | 重新计算 SHA256；不要跳过校验 |
 | `POTCAR version mismatch` | `titel` 不是等号右侧完整值 | 重新复制 `grep -m1 TITEL` 的值 |
 | `execution target ... FAIL` | setup script 或分区仍是占位值 | 先清理全部 `REPLACE` |
 | VASP job 很快退出 | module、许可证、MPI launcher 不匹配 | 查看 `neptrain task logs` 或 stage 日志 |
@@ -232,4 +178,13 @@ neptrain workflow run project-lammps.yaml --prepare-only
 neptrain workflow run vasp-lammps-tutorial-workflow
 ```
 
-LAMMPS `units metal` 的压强单位是 **bar**；框架按模板填值，不把 GPUMD 的 GPa 自动换算过来。
+项目中的 `pressure_gpa` 统一以 GPa 填写。渲染 `{{ pressure }}` 时，GPUMD 使用 GPa，LAMMPS 的 `units metal` 使用换算后的 bar。
+
+## 在这台集群上换材料
+
+在新材料目录放好自己的 train.xyz 和起始结构。按新材料核对训练参数与标注设置。
+
+```bash
+neptrain workflow init --from ../workflow-vasp-slurm/project.yaml
+neptrain workflow run project.yaml
+```

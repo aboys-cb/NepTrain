@@ -1,4 +1,4 @@
-schema_version: 8
+schema_version: 9
 
 training:
   backend: torchnep
@@ -21,7 +21,7 @@ sampling:
         - ./structures
       template_path: ./lammps-npt.in
       conditions:
-        pressure: 0  # LAMMPS NPT, units metal: bar
+        pressure_gpa: 0
         temperature_path:
           - 300
       progression:
@@ -43,10 +43,10 @@ labeling:
   backend: vasp
   input_path: ./INCAR
   resource_path: /REPLACE/WITH/YOUR/potpaw_PBE
-  potcar_manifest_path: ./vasp-resources.json
+  resources:
+    Al: Al/POTCAR
   kpoint_mode: auto
   structures_per_job: 1
-  max_concurrent: 2
 
 # Optional diagnostic test; it does not control workflow convergence.
 evaluation:
@@ -94,10 +94,7 @@ execution:
       time: 01:00:00
       cpus_per_task: 32
       setup_script: ./env-vasp.sh
-      labeling_resource_path: /REPLACE/WITH/YOUR/potpaw_PBE
       environment:
         NEPTRAIN_VASP_COMMAND: srun vasp_std
     local:
       executor: process
-
-# LAMMPS units metal: pressure is in bar, not GPUMD GPa.

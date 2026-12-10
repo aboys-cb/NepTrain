@@ -57,8 +57,11 @@ def test_label_array_publication(label_inputs, monkeypatch, fail):
     monkeypatch.setattr(SlurmScheduler, "inspect_many", inspect)
     op = label_inputs["workdir"]
     out = label_inputs["output_path"]
+    if not fail:
+        label_inputs.pop("max_concurrent")
     assert run_manual_label(**label_inputs).state == "running"
-    assert len(scripts) == 1 and "#SBATCH --array=1-3%2" in scripts[0]
+    expected = "#SBATCH --array=1-3%2" if fail else "#SBATCH --array=1-3"
+    assert len(scripts) == 1 and expected in scripts[0].splitlines()
     handles = json.loads((op / "operation.json").read_text())["handles"]
     assert [h["job_id"] for h in handles] == ["701_1", "701_2", "701_3"]
     bundles = [Path(h["local_bundle"]) for h in handles]
@@ -177,3 +180,16 @@ def test_retry_when_scheduler_finishes_without_one_result(label_inputs, monkeypa
     retry = json.loads((op / "operation.json").read_text())
     assert retry["handle"]["task_id"] == data["handles"][0]["task_id"]
     assert [h["task_id"] for h in retry["retained"]] == [h["task_id"] for h in data["handles"][1:]]
+
+
+def test_wait_prints_slurm_receipt_before_polling(label_inputs, monkeypatch, capsys):
+    monkeypatch.setattr(SlurmScheduler, "submit", lambda self, script: "901")
+    def wait(workdir, *, poll_interval):
+        feedback = capsys.readouterr().err
+        assert "Submitting 5 structures in 3 labeling batches" in feedback
+        assert "Slurm job 901 (3 scheduler task(s))" in feedback
+        assert f"neptrain task status {workdir}" in feedback
+        assert json.loads((workdir / "operation.json").read_text())["state"] == "running"
+        return "waiting"
+    monkeypatch.setattr("NepTrain.manual.runner.wait_manual_operation", wait)
+    assert run_manual_label(**label_inputs, wait=True) == "waiting"

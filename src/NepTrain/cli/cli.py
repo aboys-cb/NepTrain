@@ -41,6 +41,7 @@ from NepTrain.workflow.smoke import run_workflow_smoke
 from NepTrain.workflow.stage_worker import run_stage_worker
 from NepTrain.workflow.status import inspect_workflow_status
 from NepTrain.workflow.template import init_project
+from NepTrain.workflow.material import pending_inputs
 from NepTrain.workflow.workspace import WorkflowWorkspace
 from .doctor import run_doctor
 from .render import format_error, format_output
@@ -84,6 +85,43 @@ def _sampling_route(cfg: ProjectConfig | None, name: str | None):
     if name:
         raise NepTrainError("--route requires --project")
     return None
+
+
+def _label_backend(backend, input_file):
+    if backend:
+        return backend
+    if input_file:
+        return "abacus" if Path(input_file).name == "INPUT" else "vasp"
+    if Path("INPUT").is_file():
+        if Path("INCAR").is_file():
+            raise NepTrainError("Found INCAR and INPUT. Select --backend vasp or --backend abacus.")
+        return "abacus"
+    return "vasp"
+
+
+def _label_resources(values, backend, inherited):
+    from ase.data import atomic_numbers
+
+    choices = dict(inherited or {})
+    seen = set()
+    for value in values:
+        element, sep, path = value.partition("=")
+        if not sep or element not in atomic_numbers or not path or Path(path).is_absolute() or ".." in Path(path).parts:
+            raise NepTrainError("Use --resource ELEMENT=relative/path under --resources.")
+        if backend == "vasp":
+            kind = "POTCAR"
+            choices[element] = path
+        elif backend == "abacus":
+            kind = {".upf": "pseudopotential", ".orb": "orbital"}.get(Path(path).suffix.lower())
+            if not kind:
+                raise NepTrainError("For ABACUS, select a .upf or .orb file with --resource ELEMENT=path.")
+            choices[element] = {**choices.get(element, {}), kind: path}
+        else:
+            raise NepTrainError("--resource applies to VASP or ABACUS labeling.")
+        if (element, kind) in seen:
+            raise NepTrainError(f"Multiple --resource choices for {element} {kind}; select one.")
+        seen.add((element, kind))
+    return choices or None
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -142,6 +180,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_init = wf_sub.add_parser("init", help="Create a starter project.yaml and templates")
     p_init.add_argument("--profile", choices=("local", "slurm"), default="slurm")
+    p_init.add_argument(
+        "--training-backend",
+        choices=("torchnep", "gpumd"),
+        default="torchnep",
+        help="Train with TorchNEP (default) or the GPUMD nep executable",
+    )
     p_init.add_argument("--md-backend", choices=("lammps", "gpumd"), default="lammps")
     p_init.add_argument("--ensemble", choices=("npt", "nvt"), default="npt")
     p_init.add_argument("--spin", action="store_true")
@@ -152,7 +196,8 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("vasp", "abacus", "mace", "deepmd", "tace"),
         default="vasp",
     )
-    p_init.add_argument("-d", "--directory", default=".")
+    p_init.add_argument("-d", "--directory", default=".", help="Create the project in this directory (default: current directory)")
+    p_init.add_argument("--from", dest="source", metavar="PROJECT", help="Reuse a project for a new material")
     p_init.add_argument("--force", action="store_true")
     p_init.add_argument("--json", action="store_true")
 
@@ -229,7 +274,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tr = sub.add_parser("train", help="Train a standalone NEP model")
     p_tr.add_argument("train_file")
     p_tr.add_argument("--backend", choices=("torchnep", "gpumd"), default=None)
-    p_tr.add_argument("--config", help="Path to nep.in")
+    p_tr.add_argument("--config", help="Training input (default: ./nep.in, generated for ordinary standalone training if missing)")
     p_tr.add_argument("-o", "--output", default="./nep.txt", help="Output nep.txt path")
     p_tr.add_argument("--device", default=None)
     p_tr.add_argument("--torch-backend", default=None)
@@ -249,7 +294,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # ---- md ----
     p_md = sub.add_parser("md", help="Run standalone MD sampling")
-    p_md.add_argument("structures")
+    p_md.add_argument("structures", help="Starting structures: XYZ, POSCAR, or directory")
     p_md.add_argument("--backend", choices=("lammps", "gpumd"), default=None)
     p_md.add_argument("--model", default="./nep.txt")
     p_md.add_argument("--temperature", type=float, nargs="+", default=None)
@@ -269,7 +314,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="MD ensemble (defaults to npt when --pressure-gpa != 0, else nvt)",
     )
     p_md.add_argument("--steps", type=int, default=None)
-    p_md.add_argument("--timestep", type=float, default=0.001)
+    p_md.add_argument("--timestep", type=float, help="MD step in ps (built-in GPUMD TSPIN: 0.0001, otherwise: 0.001)")
     p_md.add_argument("--spin", action=argparse.BooleanOptionalAction, default=None)
     p_md.add_argument("--route")
     p_md.add_argument("--target")
@@ -286,7 +331,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_md.add_argument("-o", "--output", default="./trajectory.xyz")
     p_md.add_argument("--project", default=None)
     p_md.add_argument("--max-concurrent", type=int, default=DEFAULT_MAX_CONCURRENT,
-                      help="Maximum concurrent Slurm array elements (default: %(default)s)")
+                      help="Optional Slurm array concurrency limit (default: scheduler decides)")
     p_md.add_argument("--workdir", default=None)
     p_md.add_argument("--wait", action="store_true")
     p_md.add_argument("--poll-interval", type=float, default=5.0)
@@ -295,7 +340,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # ---- select ----
     p_sel = sub.add_parser("select", help="Select diverse representative structures via FPS")
-    p_sel.add_argument("candidates", nargs="+")
+    p_sel.add_argument("candidates", nargs="+", help="Candidate structure files or directories, e.g. trajectory.xyz from neptrain md")
     p_sel.add_argument("--base", "-base", default=None, help="Existing training dataset to exclude/warm-start")
     p_sel.add_argument("--nep", "-nep", default=None, help="NEP model file (uses SOAP if omitted)")
     p_sel.add_argument("--max-selected", "-max", type=int, default=20)
@@ -322,7 +367,9 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("vasp", "abacus", "mace", "deepmd", "tace", "model", "toy"),
         default=None,
     )
-    p_lb.add_argument("--input-file", default=None)
+    p_lb.add_argument("--input-file", help="DFT input (standalone default: INCAR for VASP, INPUT for ABACUS)")
+    p_lb.add_argument("--resource", action="append", default=[], metavar="ELEMENT=PATH",
+                      help="Select a file under --resources, e.g. Cu=Cu/POTCAR. Repeat for other files.")
     p_lb.add_argument("--resources", default=None)
     p_lb.add_argument("--manifest", "--potcar-manifest", "--resource-manifest", dest="manifest", default=None)
     p_lb.add_argument("--model-path", "--model", default=None)
@@ -341,7 +388,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mesh.add_argument("--kspacing", type=float)
     p_lb.add_argument("--project", default=None)
     p_lb.add_argument("--structures-per-job", type=int, help="Structures per Slurm labeling task")
-    p_lb.add_argument("--max-concurrent", type=int, help="Maximum concurrent Slurm array elements")
+    p_lb.add_argument("--max-concurrent", type=int, help="Optional Slurm array concurrency limit (default: project setting or scheduler decides)")
     p_lb.add_argument("--workdir", default=None)
     p_lb.add_argument("--wait", action="store_true")
     p_lb.add_argument("--poll-interval", type=float, default=5.0)
@@ -409,6 +456,8 @@ def _v4_command(argv: Sequence[str]) -> bool:
     """Identify existing on-disk protocols before interpreting version-specific options."""
     if not argv:
         return False
+    if argv[:2] == ["workflow", "init"]:
+        return False
     if argv[0] in {"controller", "stage-verify", "stage-verify-many"}:
         return True
     if argv[0] == "manual-worker":
@@ -465,29 +514,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if res["ok"] else 1
 
         if args.command == "doctor":
-            rep = run_doctor(
-                project_path=args.project,
-                check_notifications=args.check_notifications,
-            )
-            if args.project or args.model or args.structure or any(
-                flag in argv for flag in ("--training-backend", "--md-backend", "--inference-backend",
-                                          "--mpi-ranks", "--lmp", "--mpiexec")
-            ):
-                from .v4.doctor import run_doctor as probe_scientific_backends
-                from contextlib import redirect_stdout
-                from io import StringIO
-                from .doctor import DoctorCheck
-                stream = StringIO()
-                ok = True
-                with redirect_stdout(stream):
-                    try:
-                        probe_scientific_backends(args, project_config=(load_project_config(args.project).to_dict() if args.project else None))
-                    except SystemExit as exc:
-                        ok = False
-                        print(str(exc))
-                rep = type(rep)(ok=rep.ok and ok, checks=[*rep.checks, DoctorCheck(
-                    "backend-probes", "ok" if ok else "error", stream.getvalue().strip()
-                )])
+            from tempfile import TemporaryDirectory
+            with TemporaryDirectory(prefix="neptrain-doctor-") as cache:
+                rep = run_doctor(project_path=args.project, check_notifications=args.check_notifications,
+                                 resource_cache=cache)
+                config = rep.resolved_project
+                if args.project or args.model or args.structure or any(
+                    flag in argv for flag in ("--training-backend", "--md-backend", "--inference-backend",
+                                              "--mpi-ranks", "--lmp", "--mpiexec")
+                ):
+                    from .v4.doctor import run_doctor as probe_scientific_backends
+                    from contextlib import redirect_stdout
+                    from io import StringIO
+                    from .doctor import DoctorCheck
+                    stream = StringIO()
+                    ok = True
+                    with redirect_stdout(stream):
+                        try:
+                            probe_scientific_backends(args, project_config=(config.to_dict() if config else None))
+                        except SystemExit as exc:
+                            ok = False
+                            print(str(exc))
+                    rep = type(rep)(ok=rep.ok and ok, checks=[*rep.checks, DoctorCheck(
+                        "backend-probes", "ok" if ok else "error", stream.getvalue().strip()
+                    )])
             _emit(rep.to_dict(), as_json=as_json, kind="doctor")
             return 0 if rep.ok else 1
 
@@ -515,24 +565,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "workflow":
             wc = args.workflow_command
             if wc == "init":
+                if args.source and any(arg.split("=", 1)[0] in {"--profile", "--spin", "--training-backend", "--md-backend", "--ensemble",
+                                                                "--labeling-backend", "--dft-backend"} for arg in argv):
+                    raise NepTrainError("--from inherits backend, ensemble and cluster settings; edit the new project to override them")
                 proj = init_project(
                     args.profile,
                     args.directory,
+                    training_backend=args.training_backend,
                     md_backend=args.md_backend,
                     ensemble=args.ensemble,
                     spin=args.spin,
                     labeling_backend=args.labeling_backend,
+                    source=args.source,
                     force=args.force,
                 )
-                _emit({"ok": True, "project": str(proj)}, as_json=as_json, kind="workflow_init")
+                _emit({"ok": True, "project": str(proj), "pending_inputs": pending_inputs(load_project_config(proj), proj)},
+                      as_json=as_json, kind="workflow_init")
                 return 0
             if wc == "run":
+                def show_plan(prepared):
+                    payload = {**prepared.to_dict(), "action": "plan"}
+                    print(format_output(payload, kind="workflow_lifecycle", as_json=False, stream=sys.stdout), flush=True)
+
                 res = start_workflow(
                     args.target,
                     output_dir=args.output,
                     prepare_only=args.prepare_only, initial_training=args.initial_training,
                     workflow_id=args.workflow_id, poll_interval=args.poll_interval,
                     foreground=args.foreground,
+                    on_prepared=None if as_json else show_plan,
                 )
                 _emit(res.to_dict(), as_json=as_json, kind="workflow_lifecycle")
                 return 0
@@ -595,7 +656,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             training = cfg.training if cfg else TrainingConfig()
             res = run_manual_train(
                 args.train_file,
-                config_file=args.config or training.config_path,
+                config_file=args.config or (training.config_path if cfg else None),
                 output_path=args.output,
                 backend=args.backend or training.backend,
                 device=args.device or training.device,
@@ -685,15 +746,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             target = _resolve_target(proj_cfg, "labeling", args.target)
             lb = proj_cfg.labeling if proj_cfg is not None else None
-            effective_backend = (
-                args.backend
-                if args.backend is not None
-                else (lb.backend if lb is not None else "vasp")
-            )
+            effective_backend = _label_backend(args.backend or (lb.backend if lb else None), args.input_file)
             inherit_lb = lb is not None and (
                 args.backend is None or args.backend == lb.backend
             )
             input_file = args.input_file or (lb.input_path if inherit_lb else None)
+            if not proj_cfg and not input_file and effective_backend in {"vasp", "abacus"}:
+                candidate = Path("INCAR" if effective_backend == "vasp" else "INPUT")
+                if candidate.is_file():
+                    input_file = str(candidate.resolve())
             resource_dir = (
                 args.resources
                 or (target.labeling_resource_path if (inherit_lb and target is not None) else None)
@@ -704,6 +765,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if inherit_lb
                 else None
             )
+            if args.resource and manifest_file:
+                raise NepTrainError("--resource cannot override a pinned manifest; use one source for the selection.")
             kpoint_mode = lb.kpoint_mode if inherit_lb else "auto"
             kpoints = lb.kpoints if inherit_lb else None
             kspacing = lb.kspacing if inherit_lb else None
@@ -733,6 +796,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 input_file=input_file,
                 resource_dir=resource_dir,
                 manifest_file=manifest_file,
+                resources=_label_resources(args.resource, effective_backend, lb.resources if inherit_lb else None),
                 n_cpu=args.cpus, teacher_profile=args.teacher_profile or "ordinary",
                 kpoint_mode=kpoint_mode,
                 kpoints=kpoints,
@@ -848,7 +912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         return 2
-    except NepTrainError as error:
+    except (NepTrainError, OSError) as error:
         if as_json:
             print(format_error(str(error), as_json=True))
         else:
