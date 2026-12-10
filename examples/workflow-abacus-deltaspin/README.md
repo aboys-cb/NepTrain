@@ -4,16 +4,12 @@
 
 用 ABACUS 的非共线 LCAO 自旋约束计算产生标注，交给 TorchNEP 训练自旋势，再用 GPUMD TSPIN 采样。示例准备 12 个 16 原子 Fe 构型，覆盖三种晶格常数和四种磁矩倾角，并生成铁磁和倾斜两种 MD 初态。种子中的 `spin` 是逐原子目标磁矩（μB）。
 
-## 创建项目
+## 复制完整项目
 
-从 NepTrain 仓库根目录执行。示例 INPUT 关闭 SOC。下面生成固定晶胞的 `nvt_tspin` 输入。要在 0 GPa 下做各向同性 NPT，初始化时把 `--ensemble nvt` 改为 `--ensemble npt`，程序就会生成 `npt_tspin`。
+从仓库根目录执行。目录内已经有带目标磁矩的 `seed-train.xyz`、两份 `structures/*.xyz`、ABACUS `INPUT`、TorchNEP `nep.in`、GPUMD `gpumd.in`、环境脚本和 `project.yaml`。默认是关闭 SOC 的 LCAO 标注和 300 K NVT 采样。
 
 ```bash
-python examples/workflow-abacus-deltaspin/make_candidates.py --output-dir Fe-spin
-cp examples/workflow-abacus-deltaspin/{INPUT,nep.in} Fe-spin/
-neptrain workflow init --profile slurm \
-  --labeling-backend abacus --training-backend torchnep --md-backend gpumd \
-  --spin --ensemble nvt --directory Fe-spin
+cp -R examples/workflow-abacus-deltaspin Fe-spin
 cd Fe-spin
 ```
 
@@ -30,3 +26,5 @@ neptrain workflow status run --jobs
 ```
 
 首个模型发布在 `run/latest/nep.txt`。这里的训练集和步数用于试跑流程，材料计算需要单独验证模型精度。
+
+如果要新建 NPT 项目，使用首页 Fe 示例的初始化命令，选择 `--ensemble npt`。[快速开始](../../README.zh-CN.md#workflow-quickstart)

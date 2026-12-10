@@ -247,7 +247,7 @@ GPUMD 模板可用变量：
 `time_step`（缺失 Time 时还使用末次 dump 间隔）；变时间步长或变输出间隔的多阶段
 轨迹尚不能保证恢复正确步号。GPUMD 与 LAMMPS 共用轨迹健康检查和失败窗口契约。
 
-`neptrain workflow init --md-backend gpumd --spin` 会设置 `md.spin: true` 并生成采样路线使用的 `gpumd.in`。选择 `--ensemble nvt` 使用固定晶胞的 `nvt_tspin`，选择 `--ensemble npt`（默认）使用各向同性控压的 `npt_tspin`。起始结构须含 `spin:R:3`。模板的 `dump_xyz` 输出力、自旋和磁力；轨迹保留自旋，力和磁力用于健康检查。自定义积分器可通过路线的 `template_path` 指定。参见 [独立运行示例](manual.md)。
+`neptrain workflow init --md-backend gpumd --spin --labeling-backend abacus` 会设置 `md.spin: true` 并生成采样路线使用的 `gpumd.in`。选择 `--ensemble nvt` 使用固定晶胞的 `nvt_tspin`，选择 `--ensemble npt`（默认）使用各向同性控压的 `npt_tspin`。起始结构须含 `spin:R:3`。模板的 `dump_xyz` 输出力、自旋和磁力；轨迹保留自旋，力和磁力用于健康检查。自定义积分器可通过路线的 `template_path` 指定。参见 [独立运行示例](manual.md)。
 
 每条 route 的 `conditions.temperature_path` 是有顺序的温度探路路径。例如
 `[300, 500, 700, 900]` 会先验证 300 K，只有通过后才解锁 500 K。
@@ -750,6 +750,8 @@ neptrain workflow stop workflow --keep-jobs
 ### 修改运行中的项目配置
 
 下面使用运行目录名 `run/`，所有命令都在材料目录执行。首次准备前改 `project.yaml`。流程启动后改 **`run/project.yaml`**。运行中的控制器会在每次推进阶段或轮询作业时重读这个文件。直接保存即可，已提交的作业继续使用提交时的参数。先看当前阶段，再决定改动应当用于后续任务，还是需要重算本轮。
+
+如果保存时 YAML 或字段值无效，控制器会继续观察已提交的作业并等待修改。运行 `neptrain workflow status run --jobs` 查看错误，修正并保存后自动继续。
 
 ```bash
 neptrain workflow status run --jobs

@@ -23,7 +23,9 @@ neptrain smoke --profile ordinary --workflow
 
 ## 在 Slurm 上启动第一个流程
 
-**1. 创建材料项目。** 在仓库根目录选下面一组命令执行。每组都会准备待标注结构和 MD 起始结构。`--directory` 指定材料目录名。
+想直接运行完整项目，可复制[带结构和注释的 Fe 自旋示例](examples/workflow-abacus-deltaspin/README.md)，按其中标出的字段填写集群设置。
+
+**1. 创建材料项目。** 在仓库根目录选下面一组命令执行。仓库已附待标注结构和 MD 初态。从空目录开始时复制示例输入即可。`--directory` 指定材料目录名。
 
 <details open>
 <summary>Al · VASP + TorchNEP + LAMMPS (NPT)</summary>
@@ -31,7 +33,8 @@ neptrain smoke --profile ordinary --workflow
 需要 `vasp_std` 和支持 NEP 的 LAMMPS。
 
 ```bash
-python examples/prepare_al_seed.py --output-dir Al-vasp
+mkdir Al-vasp
+cp -R examples/workflow-vasp-slurm/{seed-train.xyz,structures} Al-vasp/
 neptrain workflow init --profile slurm \
   --labeling-backend vasp --training-backend torchnep --md-backend lammps \
   --ensemble npt --directory Al-vasp
@@ -46,7 +49,8 @@ cd Al-vasp
 ABACUS 使用平面波基组，训练用 `nep`，MD 用 `gpumd`。
 
 ```bash
-python examples/prepare_al_seed.py --output-dir Al-abacus
+mkdir Al-abacus
+cp -R examples/workflow-abacus-slurm/{seed-train.xyz,structures} Al-abacus/
 neptrain workflow init --profile slurm \
   --labeling-backend abacus --training-backend gpumd --md-backend gpumd \
   --ensemble npt --directory Al-abacus
@@ -61,8 +65,8 @@ cd Al-abacus
 使用支持自旋约束的 ABACUS、Fe 的 UPF 和匹配的 ORB，以及支持 TSPIN 的 GPUMD。下面生成 NVT 输入。需要 NPT 时，把初始化命令的 `--ensemble nvt` 改为 `--ensemble npt`。
 
 ```bash
-python examples/workflow-abacus-deltaspin/make_candidates.py --output-dir Fe-spin
-cp examples/workflow-abacus-deltaspin/{INPUT,nep.in} Fe-spin/
+mkdir Fe-spin
+cp -R examples/workflow-abacus-deltaspin/{seed-train.xyz,structures,INPUT,nep.in} Fe-spin/
 neptrain workflow init --profile slurm \
   --labeling-backend abacus --training-backend torchnep --md-backend gpumd \
   --spin --ensemble nvt --directory Fe-spin
@@ -92,9 +96,11 @@ neptrain workflow status run --jobs
 在与 `Al-vasp/` 同级的新材料目录中，放好新材料的 `train.xyz`（已标注）和 `structures/`（MD 起始结构），然后在新目录执行下面两条命令。分区和环境脚本沿用原项目。确认赝势、自定义训练输入和自旋设置适用于新元素。
 
 ```bash
-neptrain workflow init --from ../Al-vasp/project.yaml
+neptrain workflow init --from ../Al-vasp/run/project.yaml
 neptrain workflow run project.yaml -o run
 ```
+
+上例继承 `run/project.yaml` 当前保存的分区和选样上限。需要最初的设置时，把来源改成 `../Al-vasp/project.yaml`。项目内的环境脚本会复制到新材料目录。
 
 <a id="edit-running-workflow"></a>
 

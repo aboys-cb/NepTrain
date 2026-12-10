@@ -53,13 +53,13 @@ branch 和 H/O 元素。
 NepTrain 接收本地模型文件，而不是会随安装版本变化的别名。标注任务会记录该文件
 的 SHA256。
 
-## 3. 生成三个候选结构
+## 3. 查看随附的三个候选结构
 
 ```bash
-python make_candidates.py
+ls candidates.xyz
 ```
 
-这会写出 `candidates.xyz`，其中是三个轻微缩放 O–H 键长的周期水分子结构：
+示例自带 `candidates.xyz`，其中是三个轻微缩放 O–H 键长的周期水分子结构：
 
 ```bash
 python - <<'PY'

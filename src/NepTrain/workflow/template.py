@@ -10,7 +10,8 @@ from pathlib import Path
 from ruamel.yaml.comments import CommentedMap
 
 from NepTrain import NepTrainError
-from NepTrain.runtime.persistence import atomic_copy_file
+from NepTrain.backends.md.template import check_custom_ensemble, is_starter_template, starter_template
+from NepTrain.runtime.persistence import atomic_copy_file, atomic_write_text
 from NepTrain.backends.registry import registry
 from NepTrain.config.loader import load_project_config, load_yaml_mapping, save_project_config
 from .workspace import WorkflowWorkspace
@@ -47,6 +48,18 @@ def _save_starter_project(cfg, path):
             indent=2,
         )
         cfg["labeling"] = labeling
+    if "REPLACE" in str(labeling.get("resource_path", "")):
+        if not isinstance(labeling, CommentedMap):
+            labeling = CommentedMap(labeling)
+        labeling.yaml_add_eol_comment("REQUIRED: set your DFT resource directory.", "resource_path")
+        cfg["labeling"] = labeling
+    for name, target in cfg.get("execution", {}).get("targets", {}).items():
+        if "REPLACE" in str(target.get("partition", "")):
+            target = CommentedMap(target)
+            target.yaml_add_eol_comment("REQUIRED: set your Slurm partition.", "partition")
+            if target.get("setup_script"):
+                target.yaml_add_eol_comment("Load NepTrain and this target's executables here.", "setup_script")
+            cfg["execution"]["targets"][name] = target
     save_project_config(cfg, path)
 
 
@@ -56,7 +69,7 @@ def init_project(
     *,
     training_backend: str = "torchnep",
     md_backend: str = "lammps",
-    ensemble: str = "npt",
+    ensemble: str | None = None,
     spin: bool = False,
     labeling_backend: str = "vasp",
     force: bool = False,
@@ -69,6 +82,8 @@ def init_project(
         raise ValueError("training_backend must be torchnep or gpumd")
     if md_backend not in {"lammps", "gpumd"}:
         raise ValueError("md_backend must be lammps or gpumd")
+    requested_ensemble = ensemble
+    ensemble = ensemble or "npt"
     if ensemble not in {"npt", "nvt"}:
         raise ValueError("ensemble must be npt or nvt")
     if labeling_backend not in {"vasp", "abacus", *TEACHER_BACKENDS}:
@@ -177,6 +192,13 @@ def init_project(
             },
         }
 
+    md_path = root / tmpl_filename
+    desired = starter_template(md_backend, spin, ensemble)
+    previous_text = md_path.read_text() if md_path.is_file() else None
+    replace_template = previous_text is None or (force and is_starter_template(previous_text, md_backend))
+    if requested_ensemble and previous_text is not None and not replace_template:
+        check_custom_ensemble(md_path, previous_text, md_backend, ensemble)
+
     _save_starter_project(cfg, project_file)
     with project_file.open("a", encoding="utf-8") as handle:
         handle.write(
@@ -192,29 +214,8 @@ def init_project(
         )
 
     (root / "structures").mkdir(exist_ok=True)
-    # Copy MD template safely via importlib.resources.as_file (works inside zip wheels too).
-    if not (root / tmpl_filename).exists() and md_backend == "lammps":
-        tname = f"{'spin-' if spin else ''}{ensemble}.in"
-        res = files("NepTrain.backends.md").joinpath(f"templates/{tname}")
-        with as_file(res) as src_path:
-            atomic_copy_file(src_path, root / tmpl_filename)
-    elif not (root / tmpl_filename).exists() and spin:
-        from NepTrain.backends.md.gpumd_io import tspin_template
-        (root / tmpl_filename).write_text(tspin_template(ensemble), encoding="utf-8")
-    elif not (root / tmpl_filename).exists():
-        (root / tmpl_filename).write_text(
-            "potential {{ model_file }}\n"
-            "velocity {{ temperature }} seed {{ seed }}\n"
-            "time_step 1.0\n"
-            + (
-                "ensemble npt_scr {{ temperature }} {{ temperature }} 100 {{ pressure }} 100 1000\n"
-                if ensemble == "npt"
-                else "ensemble nvt_nhc {{ temperature }} {{ temperature }} 100\n"
-            )
-            + "dump_xyz {{ dump_interval }} dump.xyz force\n"
-            "run {{ steps }}\n",
-            encoding="utf-8",
-        )
+    if replace_template:
+        atomic_write_text(md_path, desired)
 
     if labeling_backend in {"vasp", "abacus"}:
         name = "INCAR" if labeling_backend == "vasp" else "INPUT"
@@ -314,7 +315,18 @@ def _reuse_project(source: Path, destination: Path) -> Path:
                 lb.setdefault("resources", {}).setdefault(symbol, choice)
     for name, settings in raw.get("execution", {}).get("targets", {}).items():
         previous = old.execution.targets[name]
-        for key in ("setup_script", "labeling_resource_path", "work_root"):
+        setup = previous.setup_script
+        if setup and setup != "auto":
+            script = Path(setup)
+            if script.is_file() and script.is_relative_to(source.parent):
+                relative = script.relative_to(source.parent)
+                local = root / relative
+                if not local.exists():
+                    atomic_copy_file(script, local)
+                settings["setup_script"] = f"./{relative}"
+            else:
+                settings["setup_script"] = setup
+        for key in ("labeling_resource_path", "work_root"):
             if settings.get(key):
                 settings[key] = getattr(previous, key)
     _save_starter_project(raw, destination)

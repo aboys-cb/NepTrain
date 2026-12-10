@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from importlib.resources import files
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from typing import Mapping
+
+from NepTrain import NepTrainError
 
 
 VARIABLE = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}")
@@ -98,3 +103,74 @@ def route_timestep_ps(
     if not values:
         return 0.001
     return values[-1] / 1000.0 if backend == "gpumd" else values[-1]
+
+
+def starter_template(backend: str, spin: bool, ensemble: str) -> str:
+    if backend == "lammps":
+        name = f"{'spin-' if spin else ''}{ensemble}.in"
+        return files("NepTrain.backends.md").joinpath("templates", name).read_text()
+    if spin:
+        from .gpumd_io import tspin_template
+        return tspin_template(ensemble)
+    integrator = (
+        "npt_scr {{ temperature }} {{ temperature }} 100 {{ pressure }} 100 1000"
+        if ensemble == "npt" else "nvt_nhc {{ temperature }} {{ temperature }} 100"
+    )
+    return (
+        "potential {{ model_file }}\n"
+        "velocity {{ temperature }} seed {{ seed }}\n"
+        "time_step 1.0\n"
+        f"ensemble {integrator}\n"
+        "dump_xyz {{ dump_interval }} dump.xyz force\n"
+        "run {{ steps }}\n"
+    )
+
+
+def is_starter_template(text: str, backend: str) -> bool:
+    return any(text == starter_template(backend, spin, ensemble)
+               for spin in (False, True) for ensemble in ("nvt", "npt"))
+
+
+def check_custom_ensemble(path: Path, text: str, backend: str, requested: str) -> None:
+    ensembles = set()
+    for line in text.splitlines():
+        words = line.partition("#")[0].lower().split()
+        if backend == "gpumd" and words[:1] == ["ensemble"] and len(words) >= 2:
+            style = words[1]
+        elif backend == "lammps" and words[:1] == ["fix"] and len(words) >= 4:
+            style = words[3]
+        else:
+            continue
+        match = re.search(r"(?:^|/)(npt|nvt|nve)(?:$|[_/{])", style)
+        if match:
+            ensembles.add(match[1])
+    if ensembles != {requested}:
+        actual = ", ".join(sorted(ensembles)) or "an unrecognized ensemble"
+        raise NepTrainError(f"{path} uses {actual}, but you requested {requested}. "
+                            "Edit the template or omit --ensemble to use it as written.")
+
+
+@contextmanager
+def manual_template(explicit, inherited, backend, spin, ensemble):
+    """Resolve an explicit ensemble without changing the project or custom templates."""
+    path = explicit or inherited
+    if not ensemble or not path or not Path(path).is_file():
+        yield path
+        return
+    text = Path(path).read_text()
+    if explicit or not is_starter_template(text, backend):
+        check_custom_ensemble(Path(path), text, backend, ensemble)
+    elif ensemble == "nve":
+        if backend != "gpumd" or spin:
+            raise NepTrainError("For this backend, supply an NVE template with --template.")
+        yield None
+        return
+    else:
+        desired = starter_template(backend, spin, ensemble)
+        if desired != text:
+            with TemporaryDirectory(prefix="neptrain-md-template-") as tmp:
+                template = Path(tmp) / f"{backend}.in"
+                template.write_text(desired)
+                yield template
+            return
+    yield path

@@ -44,10 +44,10 @@ python download_model.py
 本例不用 `mace_mp()` 的动态默认别名，因为 MACE 版本升级可能改变默认模型。
 NepTrain 将本地 checkpoint 的真实 SHA256 写入标签 provenance。
 
-## 3. 生成候选结构
+## 3. 查看随附的候选结构
 
 ```bash
-python make_candidates.py
+ls candidates.xyz
 ```
 
 `candidates.xyz` 包含12 个不同晶格缩放与局域位移的 fcc Al 结构：

@@ -153,7 +153,7 @@ def prepare_material(cfg: ProjectConfig, project_yaml: str | Path, resource_cach
     for route in cfg.sampling.routes:
         for path in route.structures:
             try:
-                route_elements.update(s for f in read_structures(path) for s in f.get_chemical_symbols())
+                route_elements.update(s for f in read_structures(path, require_spin=cfg.md.spin) for s in f.get_chemical_symbols())
             except (ValueError, OSError) as error:
                 problems.append(f"route {route.id}: {error}")
     elements.update(route_elements)

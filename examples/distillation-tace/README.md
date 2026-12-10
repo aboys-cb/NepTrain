@@ -51,10 +51,10 @@ python download_model.py
 `TACE-OAM-7M.pt`，并校验固定 SHA256。文件已存在时也会重新校验。
 NepTrain 还会把本地模型的真实 SHA256 写入标签 provenance。
 
-## 3. 生成候选结构
+## 3. 查看随附的候选结构
 
 ```bash
-python make_candidates.py
+ls candidates.xyz
 ```
 
 `candidates.xyz` 包含12 个不同晶格缩放与局域位移的 fcc Al 结构：

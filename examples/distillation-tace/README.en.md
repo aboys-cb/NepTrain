@@ -52,10 +52,10 @@ The script downloads `TACE-OAM-7M.pt` from a pinned revision of the official
 TACE Hugging Face repository and verifies a fixed SHA256. NepTrain records the
 same local model content in label provenance.
 
-## 3. Generate candidates
+## 3. Inspect the included candidates
 
 ```bash
-python make_candidates.py
+ls candidates.xyz
 ```
 
 `candidates.xyz` contains 12 strained and displaced fcc Al cells with different lattice scaling:

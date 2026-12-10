@@ -44,8 +44,12 @@ def read_structures(
     patterns: Sequence[str] = ("*.xyz", "*.extxyz", "*.vasp", "POSCAR*"),
     allow_empty: bool = False,
     exclude_output: Path | None = None,
+    require_spin: bool = False,
 ) -> list[Atoms]:
     """Read every matching structure in deterministic order and fail closed on errors."""
+    if require_spin:
+        from .spin import SpinDataError, validate_spin_structure
+
     path = Path(source).expanduser()
     if not path.exists():
         raise StructureReadError(f"structure input does not exist: {path}")
@@ -62,7 +66,14 @@ def read_structures(
             if path.is_dir():
                 continue
             raise StructureReadError(f"input and output refer to the same file: {path}")
-        frames.extend(iter_structure_file(file_path, allow_empty=allow_empty))
+        for index, frame in enumerate(iter_structure_file(file_path, allow_empty=allow_empty), start=1):
+            if require_spin:
+                try:
+                    if not validate_spin_structure(frame, require_mforce=False):
+                        raise SpinDataError("missing per-atom spin:R:3")
+                except SpinDataError as error:
+                    raise StructureReadError(f"{file_path}, frame {index}: {error}") from error
+            frames.append(frame)
     if not frames and not allow_empty:
         raise StructureReadError(f"no structures found in {path}")
     return frames

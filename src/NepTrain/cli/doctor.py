@@ -204,7 +204,7 @@ def run_doctor(
             )
         for s_raw in route.structures:
             try:
-                frames = read_structures(s_raw)
+                frames = read_structures(s_raw, require_spin=cfg.md.spin)
                 for f in frames:
                     all_elements.update(f.get_chemical_symbols())
                 checks.append(

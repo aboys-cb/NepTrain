@@ -35,10 +35,10 @@ python -m pip install -e '../..[torchnep]'
 ## 2. 生成未标注的种子结构
 
 ```bash
-python ../prepare_al_seed.py --output-dir .
+ls seed-train.xyz seed-validation.xyz structures/al.xyz
 ```
 
-生成 `seed-train.xyz`（24 帧）、`seed-validation.xyz`（4 帧可选测试结构）和
+目录内已有 `seed-train.xyz`（24 帧）、`seed-validation.xyz`（4 帧可选测试结构）和
 `structures/al.xyz`。此时没有能量、力和 virial 标签，也不会生成 EMT 标签。
 第 6 步使用与 workflow 相同的后端、输入和资源目录标注种子，生成 `train.xyz`。
 

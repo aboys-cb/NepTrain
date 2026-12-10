@@ -23,7 +23,9 @@ For a TorchNEP recipe, install PyTorch for your hardware, then run `python -m pi
 
 ## Start a Slurm workflow
 
-**1. Create a material project.** From the repository root, run one recipe. Each generates seed structures and MD starting structures. `--directory` names the material directory.
+To run an assembled project, copy the [Fe spin example with structures and annotated inputs](examples/workflow-abacus-deltaspin/README.en.md) and fill in the marked cluster settings.
+
+**1. Create a material project.** From the repository root, run one recipe. Each copies the included seed structures and MD starting structures into a fresh directory. `--directory` names the material directory.
 
 <details open>
 <summary>Al · VASP + TorchNEP + LAMMPS (NPT)</summary>
@@ -31,7 +33,8 @@ For a TorchNEP recipe, install PyTorch for your hardware, then run `python -m pi
 Requires `vasp_std` and LAMMPS with NEP support.
 
 ```bash
-python examples/prepare_al_seed.py --output-dir Al-vasp
+mkdir Al-vasp
+cp -R examples/workflow-vasp-slurm/{seed-train.xyz,structures} Al-vasp/
 neptrain workflow init --profile slurm \
   --labeling-backend vasp --training-backend torchnep --md-backend lammps \
   --ensemble npt --directory Al-vasp
@@ -46,7 +49,8 @@ cd Al-vasp
 Uses ABACUS in plane-wave mode, `nep` for training and `gpumd` for MD.
 
 ```bash
-python examples/prepare_al_seed.py --output-dir Al-abacus
+mkdir Al-abacus
+cp -R examples/workflow-abacus-slurm/{seed-train.xyz,structures} Al-abacus/
 neptrain workflow init --profile slurm \
   --labeling-backend abacus --training-backend gpumd --md-backend gpumd \
   --ensemble npt --directory Al-abacus
@@ -61,8 +65,8 @@ cd Al-abacus
 Use ABACUS with constrained-spin support, an Fe UPF and matching ORB, and GPUMD with TSPIN. This command generates NVT input. For NPT, change `--ensemble nvt` to `--ensemble npt` during initialization.
 
 ```bash
-python examples/workflow-abacus-deltaspin/make_candidates.py --output-dir Fe-spin
-cp examples/workflow-abacus-deltaspin/{INPUT,nep.in} Fe-spin/
+mkdir Fe-spin
+cp -R examples/workflow-abacus-deltaspin/{seed-train.xyz,structures,INPUT,nep.in} Fe-spin/
 neptrain workflow init --profile slurm \
   --labeling-backend abacus --training-backend torchnep --md-backend gpumd \
   --spin --ensemble nvt --directory Fe-spin
@@ -92,9 +96,11 @@ Find the first published model at `run/latest/nep.txt`.
 In a new directory alongside `Al-vasp/`, place the new material’s labeled `train.xyz` and MD starting structures (`structures/`). Reuse the first project’s cluster settings. Check that your potentials and any custom training or spin inputs cover the new elements.
 
 ```bash
-neptrain workflow init --from ../Al-vasp/project.yaml
+neptrain workflow init --from ../Al-vasp/run/project.yaml
 neptrain workflow run project.yaml -o run
 ```
+
+This uses the settings saved in `run/project.yaml`, including the partition and selection budget. For the original settings use `../Al-vasp/project.yaml`. Project-local setup scripts are copied into the new material directory.
 
 <a id="edit-running-workflow"></a>
 

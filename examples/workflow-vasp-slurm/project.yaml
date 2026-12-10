@@ -42,7 +42,7 @@ sampling:
 labeling:
   backend: vasp
   input_path: ./INCAR
-  resource_path: /REPLACE/WITH/YOUR/potpaw_PBE
+  resource_path: /REPLACE/WITH/YOUR/potpaw_PBE  # REQUIRED: absolute path to your DFT resource library.
   resources:
     Al: Al/POTCAR
   kpoint_mode: auto
@@ -78,22 +78,22 @@ execution:
   targets:
     train-gpu:
       executor: slurm
-      partition: REPLACE_GPU_PARTITION
+      partition: REPLACE_GPU_PARTITION  # REQUIRED: your Slurm partition for this target.
       time: 00:30:00
       gpus_per_node: 1
-      setup_script: ./env-training.sh
+      setup_script: ./env-training.sh  # Load NepTrain and this target's executables here.
     md-gpu:
       executor: slurm
-      partition: REPLACE_GPU_PARTITION
+      partition: REPLACE_GPU_PARTITION  # REQUIRED: your Slurm partition for this target.
       time: 00:10:00
       gpus_per_node: 1
-      setup_script: ./env-gpumd.sh
+      setup_script: ./env-gpumd.sh  # Load NepTrain and this target's executables here.
     vasp:
       executor: slurm
-      partition: REPLACE_CPU_PARTITION
+      partition: REPLACE_CPU_PARTITION  # REQUIRED: your Slurm partition for this target.
       time: 01:00:00
       cpus_per_task: 32
-      setup_script: ./env-vasp.sh
+      setup_script: ./env-vasp.sh  # Load NepTrain and this target's executables here.
       environment:
         NEPTRAIN_VASP_COMMAND: srun vasp_std
     local:

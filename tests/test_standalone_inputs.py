@@ -112,3 +112,37 @@ def test_gpumd_tspin_init_and_standalone_render_same_input(tmp_path, monkeypatch
     with pytest.raises(StopIteration):
         main(["md", "spin.xyz", "--backend", "gpumd", "--spin", "--ensemble", ensemble,
               "--pressure-gpa", str(pressure), "--temperature", "400", "--steps", "40", "--seed", "23"])
+
+
+def test_explicit_ensemble_switches_project_default_and_protects_custom_input(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    args = ["workflow", "init", "--profile", "local", "--md-backend", "gpumd", "--ensemble"]
+    assert main([*args, "nvt"]) == 0
+    source = Path("gpumd.in")
+    original = source.read_text()
+    write_extxyz("a.xyz", bulk("Al", "fcc", a=4.05))
+    Path("nep.txt").write_text("model fixture")
+    inputs = []
+
+    def capture(self, atoms, directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.write_run(directory / "run.in")
+        inputs.append((directory / "run.in").read_text())
+        raise StopIteration
+
+    from NepTrain.backends.md.gpumd_io import RunInput
+    monkeypatch.setattr(RunInput, "calculate", capture)
+    md = ["md", "a.xyz", "--project", "project.yaml", "--ensemble", "npt"]
+    with pytest.raises(StopIteration):
+        main(md)
+    assert "ensemble npt_scr" in inputs[0] and source.read_text() == original
+    source.write_text(original + "# custom\n")
+    assert main(md) == 2 and "uses nvt" in capsys.readouterr().err
+    before = Path("project.yaml").read_bytes()
+    assert main([*args, "npt", "--force"]) == 2
+    assert Path("project.yaml").read_bytes() == before
+    source.write_text(original)
+    assert main([*args, "npt", "--force"]) == 0
+    assert "ensemble npt_scr" in source.read_text()
+    assert main(["select", "a.xyz", "--novelty", "oops"]) == 2
+    assert "number or 'auto'" in capsys.readouterr().err

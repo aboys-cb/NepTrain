@@ -45,10 +45,10 @@ This example deliberately avoids the dynamic default of `mace_mp()`, which may
 change across MACE releases. NepTrain records the local checkpoint SHA256 in
 label provenance.
 
-## 3. Generate candidates
+## 3. Inspect the included candidates
 
 ```bash
-python make_candidates.py
+ls candidates.xyz
 ```
 
 `candidates.xyz` contains 12 strained and displaced fcc Al cells with different lattice scaling:

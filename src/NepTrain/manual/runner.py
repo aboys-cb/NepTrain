@@ -405,7 +405,7 @@ def run_manual_md(
         raise ManualTaskError(f"Missing MD model: {model_file}. Run 'neptrain train train.xyz' or pass --model PATH.")
     if template_path and not Path(template_path).expanduser().is_file():
         raise ManualTaskError(f"Missing MD template: {template_path}. Supply --template PATH or omit it for ordinary MD.")
-    frames = read_structures(structures_source, exclude_output=out)
+    frames = read_structures(structures_source, exclude_output=out, require_spin=spin)
 
     if target is not None and (target.executor == "slurm" or target.is_remote or target.command
                                or target.setup_script or target.environment):

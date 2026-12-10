@@ -40,7 +40,7 @@ sampling:
 
 labeling:
   backend: model
-  model_path: ./DPA-3.2-5M.pt
+  model_path: ./DPA-3.2-5M.pt  # Run download_model.py here or set the path to your teacher.
   model_name: dpa-3.2-5m-omol25
   runner: neptrain model-worker deepmd --head OMol25
   device: cuda

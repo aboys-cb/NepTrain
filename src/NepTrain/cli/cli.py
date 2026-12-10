@@ -10,6 +10,7 @@ import sys
 from typing import Any, Sequence
 
 from NepTrain import NepTrainError, __version__
+from NepTrain.backends.md.template import manual_template
 from NepTrain.config.loader import load_project_config
 from NepTrain.config.schema import DEFAULT_MAX_CONCURRENT, MATURITY_STAGES, ExecutionTarget, ProjectConfig, TrainingConfig, validated_poll_interval
 from NepTrain.manual.runner import (
@@ -187,7 +188,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Train with TorchNEP (default) or the GPUMD nep executable",
     )
     p_init.add_argument("--md-backend", choices=("lammps", "gpumd"), default="lammps")
-    p_init.add_argument("--ensemble", choices=("npt", "nvt"), default="npt")
+    p_init.add_argument("--ensemble", choices=("npt", "nvt"), help="MD ensemble for the generated template (default: npt)")
     p_init.add_argument("--spin", action="store_true")
     p_init.add_argument(
         "--labeling-backend",
@@ -579,7 +580,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     source=args.source,
                     force=args.force,
                 )
-                _emit({"ok": True, "project": str(proj), "pending_inputs": pending_inputs(load_project_config(proj), proj)},
+                cfg = load_project_config(proj)
+                hints = pending_inputs(cfg, proj)
+                if args.source:
+                    partitions = ", ".join(f"{t.name}={t.partition}" for t in cfg.execution.targets.values() if t.partition)
+                    hints.insert(0, f"Inherited from {Path(args.source).resolve()} "
+                                    f"(partitions: {partitions or 'local'}, selection budget: {cfg.sampling.selection.max_selected}).")
+                _emit({"ok": True, "project": str(proj), "pending_inputs": hints},
                       as_json=as_json, kind="workflow_init")
                 return 0
             if wc == "run":
@@ -687,37 +694,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif args.pressure is not None:
                 pressure = args.pressure / 10000 if backend == "lammps" else args.pressure
             pool = cfg.sampling.candidate_pool if cfg else None
-            res = run_manual_md(
-                args.structures,
-                model_file=args.model,
-                output_path=args.output,
-                backend=backend,
-                temperatures=args.temperature or (route.conditions.temperature_path if route else [300.0]),
-                pressure_gpa=pressure,
-                ensemble=args.ensemble,
-                steps=args.steps if args.steps is not None else (route.progression["steps"][args.maturity] if route else 10000),
-                timestep=args.timestep,
-                spin=args.spin if args.spin is not None else bool(cfg and cfg.md.spin),
-                spin_temperature=args.spin_temperature,
-                inference_backend=args.inference_backend or (cfg.md.inference_backend if cfg else "auto"),
-                seed=args.seed if args.seed is not None else (cfg.workflow.seed if cfg else 20260721),
-                lmp_command=args.lmp, mpiexec=args.mpiexec, mpi_ranks=args.mpi_ranks,
-                pre_failure_frames=args.pre_failure_frames if args.pre_failure_frames is not None else (pool.pre_failure_frames if pool else 8),
-                bad_tail_frames=args.bad_tail_frames if args.bad_tail_frames is not None else (pool.bad_tail_frames if pool else 2),
-                health=asdict(pool.health) if pool else None,
-                template_path=args.template or (route.template_path if route else None),
-                force=args.force,
-                target=_resolve_target(cfg, "sampling", args.target, route.id if route else None),
-                max_concurrent=args.max_concurrent,
-                workdir=args.workdir,
-                wait=args.wait,
-                poll_interval=args.poll_interval,
-            )
+            spin = args.spin if args.spin is not None else bool(cfg and cfg.md.spin)
+            with manual_template(args.template, route.template_path if route else None, backend, spin, args.ensemble) as template:
+                res = run_manual_md(
+                    args.structures,
+                    model_file=args.model,
+                    output_path=args.output,
+                    backend=backend,
+                    temperatures=args.temperature or (route.conditions.temperature_path if route else [300.0]),
+                    pressure_gpa=pressure,
+                    ensemble=args.ensemble,
+                    steps=args.steps if args.steps is not None else (route.progression["steps"][args.maturity] if route else 10000),
+                    timestep=args.timestep,
+                    spin=spin,
+                    spin_temperature=args.spin_temperature,
+                    inference_backend=args.inference_backend or (cfg.md.inference_backend if cfg else "auto"),
+                    seed=args.seed if args.seed is not None else (cfg.workflow.seed if cfg else 20260721),
+                    lmp_command=args.lmp, mpiexec=args.mpiexec, mpi_ranks=args.mpi_ranks,
+                    pre_failure_frames=args.pre_failure_frames if args.pre_failure_frames is not None else (pool.pre_failure_frames if pool else 8),
+                    bad_tail_frames=args.bad_tail_frames if args.bad_tail_frames is not None else (pool.bad_tail_frames if pool else 2),
+                    health=asdict(pool.health) if pool else None,
+                    template_path=template,
+                    force=args.force,
+                    target=_resolve_target(cfg, "sampling", args.target, route.id if route else None),
+                    max_concurrent=args.max_concurrent,
+                    workdir=args.workdir,
+                    wait=args.wait,
+                    poll_interval=args.poll_interval,
+                )
             _emit(res.to_dict(), as_json=as_json, kind="manual_task")
             return 0 if res.state in {"completed", "running"} else 1
 
         if args.command == "select":
-            nov: float | str = "auto" if args.novelty == "auto" else float(args.novelty)
+            try:
+                nov = "auto" if args.novelty == "auto" else float(args.novelty)
+            except ValueError as error:
+                raise NepTrainError("--novelty expects a number or 'auto'.") from error
             res = select_from_files(
                 args.candidates,
                 base_path=args.base,

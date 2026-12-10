@@ -53,7 +53,8 @@ def test_prepare_then_change_material_on_same_cluster(tmp_path, capsys):
     assert main(["workflow", "init", "--from", str(project), "-d", str(second)]) == 0
     new = load_project_config(second / "project.yaml")
     assert new.labeling.resources == {"Fe": "Fe_pv/POTCAR", "Co": "Co/POTCAR"}
-    assert new.execution.targets["gpu"].setup_script == str(first / "env-gpu.sh")
+    assert new.execution.targets["gpu"].setup_script == str(second / "env-gpu.sh")
+    assert (second / "env-gpu.sh").read_bytes() == (first / "env-gpu.sh").read_bytes()
     assert new.training.initial_path == str(second / "train.xyz")
     assert "type 2 Fe Ni" in (second / "nep.in").read_text()
     assert main(["workflow", "run", str(second / "project.yaml"), "--prepare-only"]) == 0
@@ -190,3 +191,84 @@ def test_spin_pw_resolves_orbitals_before_labeling(tmp_path, monkeypatch):
         return manifest["elements"]["Fe"]["orbital"]["path"]
     monkeypatch.setattr("NepTrain.manual.runner._submit_async_operation", check_submission)
     assert run_manual_label(**args) == "Fe.orb"
+
+
+def test_invalid_live_edit_polls_submitted_jobs_until_corrected(tmp_path):
+    from NepTrain.runtime.protocol import TaskHandle, TaskStatus
+    from NepTrain.workflow.controller import WorkflowController
+    from NepTrain.workflow.state import StageRun, TaskItem
+    from NepTrain.workflow.status import inspect_workflow_status
+    from NepTrain.workflow.workspace import WorkflowWorkspace
+
+    material(tmp_path, "Fe2")
+    potcar(tmp_path / "pot", "Fe")
+    project = tmp_path / "project.yaml"
+    assert main(["workflow", "init", "--profile", "local", "-d", str(tmp_path)]) == 0
+    cfg = load_yaml_mapping(project)
+    cfg["labeling"]["resource_path"] = "./pot"
+    save_project_config(cfg, project)
+    run = tmp_path / "run"
+    assert main(["workflow", "run", str(project), "-o", str(run), "--prepare-only"]) == 0
+    ws = WorkflowWorkspace.locate(run)
+    polled = []
+
+    class Executor:
+        def inspect_many(self, handles):
+            polled.extend(h.task_id for h in handles)
+            return {h.task_id: TaskStatus("running", "observed") for h in handles}
+
+    controller = WorkflowController(ws, executor_factory=lambda target: Executor())
+    state = ws.state_store.load_state()
+    state.run_state = "running"
+    handle = TaskHandle("active", "process", "local", str(run))
+    state.active_run = StageRun(1, "train", tasks=[
+        TaskItem("active", "active", "local", str(run), status="running", handle=handle.to_dict()),
+        TaskItem("pending", "pending", "local", str(run)),
+    ])
+    ws.state_store.save_state(state)
+    original = ws.project_file.read_text()
+    ws.project_file.write_text(original + "\nbroken: [\n")
+    state = controller.step()
+    assert state.run_state == "running" and polled == ["active"]
+    assert state.active_run.tasks[1].status == "pending"
+    assert inspect_workflow_status(run).config_error
+    ws.project_file.write_text(original)
+    edited = load_yaml_mapping(ws.project_file)
+    edited["sampling"]["selection"]["max_selected"] = 7
+    save_project_config(edited, ws.project_file)
+    state = controller.step()
+    assert state.config_revision > 0 and not state.reason
+    assert not inspect_workflow_status(run).config_error and controller.config.sampling.selection.max_selected == 7
+
+
+def test_spin_example_validates_each_start_before_submission(tmp_path):
+    import shutil
+    from NepTrain.cli.doctor import run_doctor
+    from NepTrain.workflow.material import prepare_material
+    from NepTrain.workflow.state import WorkflowError
+    from ase.io import read
+
+    example = Path(__file__).resolve().parents[1] / "examples/workflow-abacus-deltaspin"
+    base = tmp_path / "Fe"
+    shutil.copytree(example, base)
+    cfg = load_yaml_mapping(base / "project.yaml")
+    for name, target in cfg["execution"]["targets"].items():
+        target["partition"] = name
+    cfg["labeling"]["resource_path"] = "."
+    (base / "Fe.orb").write_text("Element Fe\n")
+    (base / "Fe.upf").write_text('<PP_HEADER element="Fe"/>')
+    save_project_config(cfg, base / "project.yaml")
+    cfg = load_project_config(base / "project.yaml")
+    seed = read(base / "seed-train.xyz")
+    seed.set_array("mforce", np.zeros((len(seed), 3)))
+    seed.calc = SinglePointCalculator(seed, energy=0., forces=np.zeros((len(seed), 3)))
+    write_extxyz(base / "train.xyz", seed)
+    prepare_material(cfg, base / "project.yaml", tmp_path / "resources")
+    missing = seed.copy()
+    del missing.arrays["spin"]
+    del missing.arrays["mforce"]
+    write_extxyz(base / "structures/extra.xyz", [seed, missing])
+    with pytest.raises(WorkflowError, match=r"extra.xyz, frame 2: missing per-atom spin:R:3"):
+        prepare_material(cfg, base / "project.yaml", tmp_path / "resources")
+    report = run_doctor(project_path=base / "project.yaml", resource_cache=tmp_path / "resources")
+    assert any("extra.xyz, frame 2" in check.detail for check in report.checks)

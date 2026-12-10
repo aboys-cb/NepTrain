@@ -42,8 +42,7 @@ sampling:
 labeling:
   backend: abacus
   input_path: ./INPUT
-  resource_path: /REPLACE/WITH/YOUR/abacus-resources
-  # Unique matches are automatic. To select among multiple files, uncomment the applicable lines.
+  resource_path: /REPLACE/WITH/YOUR/abacus-resources  # REQUIRED: absolute path to your DFT resource library.
   # resources:
   #   Al:
   #     pseudopotential: Al_ONCV_PBE.upf
@@ -81,22 +80,22 @@ execution:
   targets:
     train-gpu:
       executor: slurm
-      partition: REPLACE_GPU_PARTITION
+      partition: REPLACE_GPU_PARTITION  # REQUIRED: your Slurm partition for this target.
       time: 00:30:00
       gpus_per_node: 1
-      setup_script: ./env-training.sh
+      setup_script: ./env-training.sh  # Load NepTrain and this target's executables here.
     md-gpu:
       executor: slurm
-      partition: REPLACE_GPU_PARTITION
+      partition: REPLACE_GPU_PARTITION  # REQUIRED: your Slurm partition for this target.
       time: 00:10:00
       gpus_per_node: 1
-      setup_script: ./env-gpumd.sh
+      setup_script: ./env-gpumd.sh  # Load NepTrain and this target's executables here.
     abacus:
       executor: slurm
-      partition: REPLACE_CPU_PARTITION
+      partition: REPLACE_CPU_PARTITION  # REQUIRED: your Slurm partition for this target.
       time: 01:00:00
       cpus_per_task: 32
-      setup_script: ./env-abacus.sh
+      setup_script: ./env-abacus.sh  # Load NepTrain and this target's executables here.
       environment:
         NEPTRAIN_ABACUS_COMMAND: srun abacus
     local:

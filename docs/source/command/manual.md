@@ -89,10 +89,7 @@ neptrain md structures/ \
   -o trajectories.xyz
 ```
 
-不提供模板时会生成可直接运行的 NVE/NVT/NPT 输入。提供 `--template run.in` 时，
-NepTrain 只替换 `{{ temperature }}` 等显式占位符，不限制系综类型，也不自动改写
-温压、速度初始化、步数或 dump 设置。固定数值保持原样，具体命令是否合法由 GPUMD
-检查。`--ensemble` 只选择内置默认输入；自定义模板决定实际系综。
+使用项目生成的标准模板时，显式指定 `--ensemble` 可为这一次 MD 切换系综。自定义模板由文件中的积分命令决定系综，NepTrain 会替换 `{{ temperature }}` 等占位符。如果同时指定 `--ensemble`，程序会在提交前检查两者是否一致。复杂或多阶段积分方案可直接传 `--template run.in` 并省略 `--ensemble`。
 
 例如，以下模板使用任务温度初始化速度，随后进行 NVE 采样：
 
@@ -124,7 +121,7 @@ neptrain md spin.xyz --backend gpumd --spin --ensemble npt --temperature 300 --p
 
 独立命令从当前目录读取 `nep.txt`。NVT 固定晶胞，NPT 使用各向同性 MTTK 控压。两者默认时间步长 0.1 fs，`mass_factor 0.001`，自旋与晶格共用目标温度。无模板时可用 `--timestep` 指定时间步长（ps）。生成的模板请求 `force spin mforce`，轨迹保留自旋，力和磁力用于轨迹健康检查。
 
-`workflow init --md-backend gpumd --spin` 会将所选系综的 TSPIN 输入写入 `gpumd.in`。已有自定义积分方案可继续使用 `--template run.in`；自定义模板中 `{{ spin_temperature }}` 默认取任务温度，也可用 `--spin-temperature` 指定。
+`workflow init --md-backend gpumd --spin --labeling-backend abacus` 会将所选系综的 TSPIN 输入写入 `gpumd.in`。已有自定义积分方案可继续使用 `--template run.in`；自定义模板中 `{{ spin_temperature }}` 默认取任务温度，也可用 `--spin-temperature` 指定。
 
 ## 手动采样
 

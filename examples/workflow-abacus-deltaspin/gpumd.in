@@ -1,0 +1,6 @@
+potential {{ model_file }}
+velocity {{ temperature }} seed {{ seed }}
+time_step 0.1
+ensemble nvt_tspin {{ temperature }} {{ temperature }} 100 mass_factor 0.001 seed {{ seed }}
+dump_xyz {{ dump_interval }} {{ trajectory_file }} force spin mforce
+run {{ steps }}

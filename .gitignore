@@ -22,7 +22,6 @@ dump.lammpstrj
 # Tutorial downloads and generated TACE outputs
 examples/distillation-tace/TACE-OAM-7M.pt
 examples/distillation-tace/*.part
-examples/distillation-tace/candidates.xyz
 examples/distillation-tace/labeled.xyz
 examples/distillation-tace/student-nep.txt
 examples/distillation-tace/student-train/
@@ -36,7 +35,7 @@ examples/*/candidates.xyz
 examples/*/labeled.xyz
 examples/*/check.xyz
 examples/*/*-check.xyz
-examples/*/structures/
+examples/*/structures/*
 examples/*/vasp-resources.json
 examples/*/abacus-resources.json
 examples/*/.teacher-cache/
@@ -52,3 +51,11 @@ examples/*/*-workflow/
 /src/NepTrain/_xyz*.pyd
 
 /.neptrain-tasks/
+
+# Small, runnable tutorial inputs distributed with the examples.
+!examples/distillation-*/candidates.xyz
+!examples/workflow-*/seed-train.xyz
+!examples/workflow-*-slurm/seed-validation.xyz
+!examples/workflow-*-slurm/structures/al.xyz
+!examples/workflow-abacus-deltaspin/structures/fm.xyz
+!examples/workflow-abacus-deltaspin/structures/canted.xyz

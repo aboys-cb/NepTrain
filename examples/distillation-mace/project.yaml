@@ -41,7 +41,7 @@ sampling:
 
 labeling:
   backend: model
-  model_path: ./mace-mp-0-small.model
+  model_path: ./mace-mp-0-small.model  # Run download_model.py here or set the path to your teacher.
   model_name: mace-mp-0-small
   runner: neptrain model-worker mace
   device: cuda

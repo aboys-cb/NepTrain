@@ -1,0 +1,62 @@
+schema_version: 9
+training:
+  backend: torchnep
+  initial_path: ./train.xyz  # Written by the seed labeling command in the README.
+  config_path: ./nep.in
+  device: cuda
+  restart: true
+md:
+  backend: gpumd
+  inference_backend: auto
+  spin: true
+sampling:
+  routes:
+    - id: default
+      structures:
+        - ./structures
+      template_path: ./gpumd.in  # GPUMD TSPIN at fixed volume (NVT).
+      conditions:
+        temperature_path:
+          - 300  # Sampling temperature in K.
+      # Short trajectories for checking the example.
+      progression:
+        steps: {smoke_passed: 10, short_stable: 20, long_stable: 40, production_ready: 80}
+  selection:
+    max_selected: 2
+labeling:
+  backend: abacus
+  input_path: ./INPUT
+  # Unique matches are automatic. For multiple matches, use paths relative to resource_path:
+  # resources:
+  #   Fe:
+  #     pseudopotential: Fe.upf
+  #     orbital: Fe.orb  # LCAO or constrained spin (including PW)
+  resource_path: /REPLACE/WITH/abacus_resources  # REQUIRED: absolute path to your DFT resource library.
+  kpoint_mode: auto
+  structures_per_job: 1
+workflow:
+  id: Fe-spin
+  max_model_generations: 1
+  seed: 20260721
+  activation_guard: balanced
+execution:
+  poll_interval: 10
+  default_target: cpu
+  stage_targets:
+    training: gpu
+    sampling: gpu
+    labeling: cpu
+    analysis: cpu
+  targets:
+    gpu:
+      executor: slurm
+      partition: REPLACE_GPU_PARTITION  # REQUIRED: your Slurm partition for this target.
+      time: 24:00:00
+      gpus_per_node: 1
+      setup_script: ./env-gpu.sh  # Load NepTrain and this target's executables here.
+    cpu:
+      executor: slurm
+      partition: REPLACE_CPU_PARTITION  # REQUIRED: your Slurm partition for this target.
+      time: 08:00:00
+      cpus_per_task: 16
+      setup_script: ./env-cpu.sh  # Load NepTrain and this target's executables here.

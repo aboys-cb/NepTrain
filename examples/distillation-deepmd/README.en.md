@@ -51,13 +51,13 @@ the `OMol25` branch and H/O elements.
 NepTrain takes a local model file instead of a version-dependent alias and
 records that file's SHA256 in every labeling task.
 
-## 3. Generate three candidate structures
+## 3. Inspect the included candidate structures
 
 ```bash
-python make_candidates.py
+ls candidates.xyz
 ```
 
-This writes three periodic water structures with slightly scaled O–H bonds:
+The supplied file contains three periodic water structures with slightly scaled O–H bonds:
 
 ```bash
 python - <<'PY'

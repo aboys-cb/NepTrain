@@ -4,16 +4,12 @@
 
 Label constrained noncollinear moments with ABACUS in the LCAO basis, train a spin potential with TorchNEP, then sample with GPUMD TSPIN. The example generates twelve 16-atom Fe structures spanning three lattice constants and four canting angles, plus ferromagnetic and canted MD starting structures. The seed `spin` vectors are target moments in μB.
 
-## Create the project
+## Copy the complete project
 
-Run from the NepTrain repository root. The supplied INPUT disables SOC. This recipe generates a fixed-cell `nvt_tspin` input. For isotropic NPT at 0 GPa, change `--ensemble nvt` to `--ensemble npt` during initialization to generate `npt_tspin`.
+Run from the repository root. The directory contains `seed-train.xyz` with target moments, two MD starts in `structures/`, ABACUS `INPUT`, TorchNEP `nep.in`, GPUMD `gpumd.in`, environment scripts and `project.yaml`. It uses LCAO without SOC and NVT sampling at 300 K.
 
 ```bash
-python examples/workflow-abacus-deltaspin/make_candidates.py --output-dir Fe-spin
-cp examples/workflow-abacus-deltaspin/{INPUT,nep.in} Fe-spin/
-neptrain workflow init --profile slurm \
-  --labeling-backend abacus --training-backend torchnep --md-backend gpumd \
-  --spin --ensemble nvt --directory Fe-spin
+cp -R examples/workflow-abacus-deltaspin Fe-spin
 cd Fe-spin
 ```
 
@@ -30,3 +26,5 @@ neptrain workflow status run --jobs
 ```
 
 The first published model is at `run/latest/nep.txt`. The small training set and short training schedule are for trying the workflow. Validate the potential before using it for materials calculations.
+
+To create an NPT project, use the Fe initialization recipe with `--ensemble npt`. [Quick start](../../README.md#workflow-quickstart)

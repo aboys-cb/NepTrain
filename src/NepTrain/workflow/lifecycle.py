@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from NepTrain.backends.labeling.resource_selection import project_resources
 from .material import prepare_material, template_notes
-from NepTrain.config.schema import validated_poll_interval
+from NepTrain.config.schema import ProjectConfig, validated_poll_interval
 from .scenario import plan_generation_attempts
 from NepTrain.config.diff import config_with_content_hashes, review_config_changes
 from NepTrain.config.loader import (
@@ -161,11 +161,12 @@ def _adopt_project_edits(
     *,
     allow_protocol_change: bool = False,
     validate_only: bool = False,
+    config: ProjectConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Review and adopt edits made to project.yaml against the approved baseline."""
     state = ws.state_store.load_state()
     ledger = ws.state_store.load_ledger()
-    new_cfg = load_project_config(ws.project_file, resolve_paths=True)
+    new_cfg = config or load_project_config(ws.project_file, resolve_paths=True)
     new_dict = config_with_content_hashes(new_cfg.to_dict(), ws.root)
     new_sha = canonical_sha256(new_dict)
     if new_sha == state.config_sha256:

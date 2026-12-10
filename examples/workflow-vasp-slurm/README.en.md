@@ -32,13 +32,13 @@ Training nodes must run `neptrain` and TorchNEP, MD nodes must run `gpumd`, and
 labeling nodes must run `vasp_std`. Record the conda/module setup for each node
 type and put it in `env-training.sh`, `env-gpumd.sh`, and `env-vasp.sh`.
 
-## 2. Generate unlabeled seed structures
+## 2. Inspect the included seed structures
 
 ```bash
-python ../prepare_al_seed.py --output-dir .
+ls seed-train.xyz seed-validation.xyz structures/al.xyz
 ```
 
-This generates `seed-train.xyz` (24 frames), `seed-validation.xyz` (4 optional test frames),
+The example includes `seed-train.xyz` (24 frames), `seed-validation.xyz` (4 optional test frames),
 and `structures/al.xyz`. It creates no energy, force, virial, or EMT labels. Step 6 labels the
 seeds with the same backend, inputs, and resource directory used by the workflow.
 

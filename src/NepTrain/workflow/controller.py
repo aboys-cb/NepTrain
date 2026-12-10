@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 import uuid
 
 from NepTrain.config.loader import load_project_config, save_project_config
-from NepTrain.config.schema import DEFAULT_PROCESS_LABEL_CONCURRENCY, ExecutionTarget, ProjectConfig
+from NepTrain.config.schema import ConfigError, DEFAULT_PROCESS_LABEL_CONCURRENCY, ExecutionTarget, ProjectConfig
 from NepTrain.runtime.bundle import SharedBundleInput, build_task_bundle, load_task_result
 from NepTrain.runtime.bundle_recovery import checkpoint_bundles, restore_pending_bundles
 from NepTrain.runtime.content_addressing import canonical_sha256, file_sha256
@@ -189,6 +189,7 @@ class WorkflowController:
         self._executors: dict[str, TaskExecutor] = {}
         # Strictly in-session counter (never persisted across stop/resume).
         self._unknown_streaks: dict[str, int] = {}
+        self._waiting_for_config = False
         self._transport_error = ""
         self._instance_id: str | None = None
 
@@ -1225,6 +1226,28 @@ class WorkflowController:
                 logger.warning("Transient launch error on %s (will reconcile): %s", target_name, error)
             self.store.save_state(state)
 
+        self._poll_submitted_tasks(state, run, stage)
+
+        # 3. Check if all tasks reached terminal states (no pending/running/submitting/cancelling/cancelled_by_user).
+        still_active = any(
+            item.status in {"pending", "running", "submitting", "cancelling", "cancelled_by_user"}
+            for item in run.tasks
+        )
+        if still_active:
+            return None
+
+        # Any unrecoverable runtime failure on train/select/label fails the tick cleanly.
+        runtime_failures = [i for i in run.tasks if i.status == "failed_runtime"]
+        if runtime_failures:
+            details = "; ".join(f"{i.display_name}: {i.detail}" for i in runtime_failures[:3])
+            raise WorkflowError(f"g{run.generation:03d} {stage.value} runtime failure: {details}")
+
+        outcome = self._finalize_stage_run(ctx, run)
+        # Keep state.active_run persisted until step() commits the stage to the ledger
+        # so a crash between finalization and ledger commit never re-submits the stage!
+        return outcome
+
+    def _poll_submitted_tasks(self, state: WorkflowState, run: StageRun, stage: StageName) -> None:
         # 2. Poll running and cancelling tasks batched per PINNED submission target.
         running_groups: dict[str, tuple[ExecutionTarget, list[TaskItem]]] = {}
         for item in run.tasks:
@@ -1327,25 +1350,6 @@ class WorkflowController:
         if running_groups:
             self.store.save_state(state)
 
-        # 3. Check if all tasks reached terminal states (no pending/running/submitting/cancelling/cancelled_by_user).
-        still_active = any(
-            item.status in {"pending", "running", "submitting", "cancelling", "cancelled_by_user"}
-            for item in run.tasks
-        )
-        if still_active:
-            return None
-
-        # Any unrecoverable runtime failure on train/select/label fails the tick cleanly.
-        runtime_failures = [i for i in run.tasks if i.status == "failed_runtime"]
-        if runtime_failures:
-            details = "; ".join(f"{i.display_name}: {i.detail}" for i in runtime_failures[:3])
-            raise WorkflowError(f"g{run.generation:03d} {stage.value} runtime failure: {details}")
-
-        outcome = self._finalize_stage_run(ctx, run)
-        # Keep state.active_run persisted until step() commits the stage to the ledger
-        # so a crash between finalization and ledger commit never re-submits the stage!
-        return outcome
-
     # ------------------------------------------------------------------
     # Main state-machine tick
     # ------------------------------------------------------------------
@@ -1380,7 +1384,22 @@ class WorkflowController:
                 state.active_run = None
                 self.store.save_state(state)
 
-        self.reload_config()
+        try:
+            self.reload_config()
+        except ConfigError as error:
+            # Keep observing existing handles using the last valid configuration.
+            # Leave pending jobs and stage transitions untouched until the edit is fixed.
+            self._waiting_for_config = True
+            state.reason = f"Waiting for valid {self.workspace.project_file}: {error}"
+            if state.active_run:
+                self.reconcile_submitting_tasks(state)
+                self._poll_submitted_tasks(state, state.active_run, StageName(state.active_run.stage))
+            self.store.save_state(state)
+            return state
+        if self._waiting_for_config:
+            self._waiting_for_config = False
+            state.reason = ""
+            self.store.save_state(state)
         # Enforce config/DFT protocol audit (including INCAR/manifest content hashes)
         # if files were edited outside resume/restart.
         if state.config_sha256:
@@ -1392,10 +1411,9 @@ class WorkflowController:
             if disk_sha != state.config_sha256:
                 from .lifecycle import _adopt_project_edits
 
-                _adopt_project_edits(self.workspace, allow_protocol_change=False)
-                state = self.store.load_state()
-                ledger = self.store.load_ledger()
-                self.reload_config()
+                _adopt_project_edits(self.workspace, allow_protocol_change=False, config=self.config)
+                # Re-read the adopted configuration (including any re-pinned inputs) on the next tick.
+                return self.store.load_state()
         budget = self.config.workflow.max_model_generations
         gen = state.current_generation
         kind = self._next_generation_kind(ledger, gen)
@@ -1573,7 +1591,7 @@ class WorkflowController:
                     WorkflowRunState.FAILED.value,
                 }:
                     return state
-                if state.active_run is not None:
+                if state.active_run is not None or self._waiting_for_config:
                     interval = (
                         poll_interval
                         if poll_interval is not None
