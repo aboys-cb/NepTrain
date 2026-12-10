@@ -151,15 +151,6 @@ msgstr "Inspect stages, logs, PNG plots, and the final model state."
 msgid "将教程参数替换为正式项目参数。"
 msgstr "Replace tutorial parameters with production project settings."
 
-msgid "VASP DeltaSpin"
-msgstr ""
-
-msgid "[Fe 自旋 workflow](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-vasp-deltaspin)"
-msgstr "[Fe spin workflow](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-vasp-deltaspin)"
-
-msgid "目标磁矩、磁力标签、LAMMPS spin NPT 与多 route"
-msgstr "Target moments, magnetic-force labels, LAMMPS spin NPT, and multiple routes"
-
 msgid "普通 VASP 示例还提供 `project-lammps.yaml`，用于对照 GPUMD 与 LAMMPS NPT。 所有案例配置均为 `schema_version: 9`。"
 msgstr "The ordinary VASP example also provides `project-lammps.yaml` to compare GPUMD and LAMMPS NPT. All example configurations use `schema_version: 9`."
 
@@ -168,3 +159,12 @@ msgstr "Prepare and start one sampling generation;"
 
 msgid "VASP/ABACUS 示例先生成无标签结构，再使用与后续 workflow 一致的后端和输入 标注初始训练集，不生成或混入 EMT 标签。块体示例使用 NPT；DeepMD 的单水分子 示例保持固定盒 NVT。所有示例的小数据、短训练和短轨迹都只用于检查接口与流程， 不代表势函数精度、平衡或生产可用性已经通过验证。"
 msgstr "VASP/ABACUS examples first generate unlabeled structures, then label the initial training set with the same backend and inputs used by the subsequent workflow. They do not generate or mix in EMT labels. Bulk examples use NPT; the DeepMD single-water-molecule example keeps a fixed box with NVT. All examples use small datasets, short training, and short trajectories to check interfaces and workflow behavior, not to establish model accuracy, equilibration, or production readiness."
+
+msgid "ABACUS DeltaSpin"
+msgstr "ABACUS DeltaSpin"
+
+msgid "[Fe 自旋标注](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-abacus-deltaspin)"
+msgstr "[Fe spin labeling](https://github.com/aboys-cb/NepTrain/blob/master/examples/workflow-abacus-deltaspin/README.en.md)"
+
+msgid "LCAO 磁矩约束、磁力标签和 GPUMD TSPIN"
+msgstr "LCAO constrained moments, magnetic-force labels and GPUMD TSPIN"

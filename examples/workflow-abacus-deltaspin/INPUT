@@ -1,0 +1,21 @@
+INPUT_PARAMETERS
+calculation     scf
+basis_type      lcao
+ecutwfc         100
+kspacing        0.4
+scf_thr         1e-6
+scf_nmax        200
+smearing_method gaussian
+smearing_sigma  0.01
+mixing_type     broyden
+mixing_beta     0.2
+
+nspin           4
+noncolin        1
+lspinorb        0
+symmetry        0
+onsite_radius   3.0
+sc_mag_switch   1
+sc_thr          1e-6
+cal_force       1
+cal_stress      1

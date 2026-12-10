@@ -3,7 +3,6 @@
 第一次运行建议先从标注后端对应的完整教程开始：
 
 - [VASP + Slurm](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-vasp-slurm)
-- [VASP DeltaSpin](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-vasp-deltaspin)
 - [ABACUS + Slurm](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-abacus-slurm)
 - [DeepMD / DPA 蒸馏](https://github.com/aboys-cb/NepTrain/tree/master/examples/distillation-deepmd)
 - [MACE 蒸馏](https://github.com/aboys-cb/NepTrain/tree/master/examples/distillation-mace)
@@ -53,9 +52,7 @@ neptrain doctor --project project.yaml
   1000 步输出一帧。自定义模板可以复用该变量，也可以显式固定间隔。
 - `execution.targets.*.setup_script`：module、Python 环境和 LAMMPS plugin。
 
-`workflow init` 根据 MD 后端生成 `lammps.in` 或 `gpumd.in`，并为 VASP 或 ABACUS 写入对应的标注输入。Spin 流程可使用
-`--spin --dft-backend abacus` 或 `--spin --dft-backend vasp`；后者生成
-[VASP DeltaSpin](vasp-deltaspin.md) INCAR。
+`workflow init` 根据 MD 后端生成 `lammps.in` 或 `gpumd.in`，并为 VASP 或 ABACUS 写入对应的标注输入。使用 ABACUS 做自旋标注时，加上 `--spin --labeling-backend abacus`。
 
 最小 route 只需要：
 

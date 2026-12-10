@@ -36,9 +36,9 @@ These examples teach the software path; they do not supply production-ready pote
 | VASP `project.yaml` | Periodic Al, GPUMD NPT | Slurm targets, pinned POTCAR, same-backend seed labels |
 | VASP `project-lammps.yaml` | Periodic Al, LAMMPS NPT | Switching MD backends |
 | ABACUS `project.yaml` | Periodic Al, GPUMD NPT | Plane waves, pinned UPF, backend replacement |
+| [ABACUS DeltaSpin](workflow-abacus-deltaspin/README.en.md) | Periodic bcc Fe, GPUMD TSPIN NVT or NPT | LCAO constrained moments, magnetic-force labels and spin training |
 | MACE / TACE | Periodic Al, GPUMD NPT | Teacher invocation, hashes, and provenance |
 | DeepMD / DPA | Single water molecule in vacuum, GPUMD NVT | Multiple elements, model head, fixed-volume molecular labels |
-| [DeltaSpin](workflow-vasp-deltaspin/README.en.md) | Periodic Fe, LAMMPS spin NPT, two routes | Vector moments, mforce, and independent route coverage |
 
 All example projects use `schema_version: 9`; test data are optional. DFT seeds are unlabeled until
 processed with the same backend and inputs used later. No EMT/DFT mixing is part of the tutorial.

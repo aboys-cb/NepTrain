@@ -1,4 +1,4 @@
-"""Generate Fe spin targets, without fabricating DeltaSpin labels."""
+"""Generate Fe spin targets, for ABACUS constrained-spin labeling."""
 
 from pathlib import Path
 import argparse
@@ -38,9 +38,9 @@ def main():
     write(paths[1], frames[4], format="extxyz")
     write(paths[2], frames[6], format="extxyz")
     print(
-        "Wrote 12 unlabeled 16-atom Fe frames and two route starts; moments are in mu_B."
+        "Wrote 12 unlabeled 16-atom Fe frames and two MD starting structures; moments are in mu_B."
     )
-    print("Run DeltaSpin labeling to create train.xyz with actual spin and mforce.")
+    print("Run ABACUS labeling to create train.xyz with actual spin and mforce.")
 
 
 if __name__ == "__main__":

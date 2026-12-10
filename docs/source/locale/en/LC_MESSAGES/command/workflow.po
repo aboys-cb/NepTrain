@@ -999,8 +999,8 @@ msgstr ""
 "rerun from scratch, create a new directory instead of deleting "
 "`.neptrain` or editing JSON by hand to “reset” the workflow."
 
-msgid "`workflow init` 根据 MD 后端生成 `lammps.in` 或 `gpumd.in`，并为 VASP 或 ABACUS 写入对应的标注输入。Spin 流程可使用 `--spin --dft-backend abacus` 或 `--spin --dft-backend vasp`；后者生成 [VASP DeltaSpin](vasp-deltaspin.md) INCAR。"
-msgstr "`workflow init` writes `lammps.in` or `gpumd.in` for the selected MD backend and the corresponding VASP or ABACUS labeling input. Spin workflows may use `--spin --dft-backend abacus` or `--spin --dft-backend vasp`; the latter generates a [VASP DeltaSpin](vasp-deltaspin.md) INCAR."
+msgid "`workflow init` 根据 MD 后端生成 `lammps.in` 或 `gpumd.in`，并为 VASP 或 ABACUS 写入对应的标注输入。使用 ABACUS 做自旋标注时，加上 `--spin --labeling-backend abacus`。"
+msgstr "`workflow init` writes `lammps.in` or `gpumd.in` for the selected MD backend and the corresponding VASP or ABACUS labeling input. For spin labeling with ABACUS, add `--spin --labeling-backend abacus`."
 
 msgid "两种 MD 后端均提供 `timestep_ps`（ps）和 `timestep_fs`（fs）占位符。仅显式引用时才填充；模板中写死的时间步长保持原样。内置 LAMMPS 模板使用 `timestep {{ timestep_ps }}`。任务接口的时间步长默认是 0.001 ps，命令行和工作流未另外设置时沿用此值。项目中的 `pressure_gpa` 统一以 GPa 填写。渲染 `{{ pressure }}` 时，GPUMD 使用 GPa，LAMMPS 的 `units metal` 使用换算后的 bar。"
 msgstr "Both MD backends expose timestep_ps (ps) and timestep_fs (fs). Only explicit placeholders are filled; fixed template values remain unchanged. Built-in LAMMPS templates use `timestep {{ timestep_ps }}`. The task interface defaults to 0.001 ps, also used by CLI and workflow requests unless otherwise set. Set `pressure_gpa` in GPa for both engines. NepTrain renders `{{ pressure }}` in GPa for GPUMD and converts it to bar for LAMMPS with `units metal`."
@@ -1086,9 +1086,6 @@ msgstr "Use `--details` to show all available evaluations and optional auxiliary
 
 msgid "`--jobs` 按“代次 + 阶段 + attempt + 执行目标”压缩同一批任务，显示执行完成、运行、等待和失败计数。历史失败可能已由后续重试恢复；逐任务结构和检查时间保留在 `--json` 中。"
 msgstr "`--jobs` groups tasks by generation, stage, attempt, and execution target, with execution-complete, running, waiting, and failure counts. Historical failures may have been recovered by subsequent retries. Individual tasks and inspection times remain in `--json`."
-
-msgid "[VASP DeltaSpin](https://github.com/aboys-cb/NepTrain/tree/master/examples/workflow-vasp-deltaspin)"
-msgstr "[VASP + Slurm](https://github.com/aboys-cb/NepTrain/blob/master/examples/workflow-vasp-slurm/README.en.md)"
 
 msgid "neptrain smoke --profile recovery --workflow --output ./outputs/workflow-smoke\n"
 msgstr ""

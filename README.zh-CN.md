@@ -56,33 +56,17 @@ cd Al-abacus
 </details>
 
 <details>
-<summary>Fe · VASP DeltaSpin + TorchNEP + GPUMD (NVT)</summary>
+<summary>Fe · ABACUS DeltaSpin + TorchNEP + GPUMD (NVT / NPT)</summary>
 
-需要支持 DeltaSpin 的 `vasp_ncl` 和支持 TSPIN 的 GPUMD。生成的 `gpumd.in` 使用 `nvt_tspin`，在 300 K 固定晶胞采样。
-
-```bash
-python examples/workflow-vasp-deltaspin/make_candidates.py --output-dir Fe-nvt
-cp examples/workflow-vasp-deltaspin/nep.in Fe-nvt/nep.in
-neptrain workflow init --profile slurm \
-  --labeling-backend vasp --training-backend torchnep --md-backend gpumd \
-  --spin --ensemble nvt --directory Fe-nvt
-cd Fe-nvt
-```
-
-</details>
-
-<details>
-<summary>Fe · VASP DeltaSpin + TorchNEP + GPUMD (NPT)</summary>
-
-需要支持 DeltaSpin 的 `vasp_ncl` 和支持 TSPIN 的 GPUMD。生成的 `gpumd.in` 使用 `npt_tspin`，在 300 K、0 GPa 下各向同性控压。
+使用支持自旋约束的 ABACUS、Fe 的 UPF 和匹配的 ORB，以及支持 TSPIN 的 GPUMD。下面生成 NVT 输入。需要 NPT 时，把初始化命令的 `--ensemble nvt` 改为 `--ensemble npt`。
 
 ```bash
-python examples/workflow-vasp-deltaspin/make_candidates.py --output-dir Fe-npt
-cp examples/workflow-vasp-deltaspin/nep.in Fe-npt/nep.in
+python examples/workflow-abacus-deltaspin/make_candidates.py --output-dir Fe-spin
+cp examples/workflow-abacus-deltaspin/{INPUT,nep.in} Fe-spin/
 neptrain workflow init --profile slurm \
-  --labeling-backend vasp --training-backend torchnep --md-backend gpumd \
-  --spin --ensemble npt --directory Fe-npt
-cd Fe-npt
+  --labeling-backend abacus --training-backend torchnep --md-backend gpumd \
+  --spin --ensemble nvt --directory Fe-spin
+cd Fe-spin
 ```
 
 </details>
@@ -91,7 +75,7 @@ cd Fe-npt
 
 - 在 `project.yaml` 中，把 `execution.targets.gpu.partition` 和 `execution.targets.cpu.partition` 改为实际分区名。
 - 在同一文件里将 `labeling.resource_path` 指向赝势目录。每个元素只有一个匹配时程序自动选用，有多个时在 `labeling.resources` 里指定。VASP 用 POTCAR，ABACUS 普通 PW 每种元素需要 UPF，LCAO 和自旋约束 PW 还需要 ORB。
-- 在 `env-gpu.sh` 和 `env-cpu.sh` 中激活 NepTrain，加载对应程序。这四个例子把训练和 GPUMD 放在 GPU 分区，把 DFT 和 LAMMPS 放在 CPU 分区。
+- 在 `env-gpu.sh` 和 `env-cpu.sh` 中激活 NepTrain，加载对应程序。这些例子把训练和 GPUMD 放在 GPU 分区，把 DFT 和 LAMMPS 放在 CPU 分区。
 
 **3. 标注种子结构并启动。** 如果已有按相同方法标注的 `train.xyz`，直接从第二条开始。默认跑一轮采样。
 
@@ -121,5 +105,5 @@ neptrain workflow run project.yaml -o run
 ## 更多用法
 
 - 只做标注、训练、MD 或选样，可以在材料目录单独运行 `label`、`train`、`md` 或 `select`。[独立命令用法](docs/source/command/manual.md)
-- 查看 VASP、ABACUS、自旋动力学，以及 MACE、DeepMD、TACE 蒸馏的完整项目。[示例目录](examples/README.md)
+- 查看 VASP、ABACUS，以及 MACE、DeepMD、TACE 蒸馏的完整项目。[示例目录](examples/README.md)
 - [完整文档](https://neptrain.readthedocs.io/zh-cn/latest/) · [PyPI](https://pypi.org/project/NepTrain/) · [反馈问题](https://github.com/aboys-cb/NepTrain/issues)

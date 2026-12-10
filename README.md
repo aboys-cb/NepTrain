@@ -23,7 +23,7 @@ For a TorchNEP recipe, install PyTorch for your hardware, then run `python -m pi
 
 ## Start a Slurm workflow
 
-**1. Create a material project.** From the repository root, run one of the four recipes. Each generates seed structures and MD starting structures. `--directory` names the material directory.
+**1. Create a material project.** From the repository root, run one recipe. Each generates seed structures and MD starting structures. `--directory` names the material directory.
 
 <details open>
 <summary>Al · VASP + TorchNEP + LAMMPS (NPT)</summary>
@@ -56,33 +56,17 @@ cd Al-abacus
 </details>
 
 <details>
-<summary>Fe · VASP DeltaSpin + TorchNEP + GPUMD (NVT)</summary>
+<summary>Fe · ABACUS DeltaSpin + TorchNEP + GPUMD (NVT / NPT)</summary>
 
-Requires a DeltaSpin-enabled `vasp_ncl` and GPUMD with TSPIN support. The generated `gpumd.in` uses `nvt_tspin` at 300 K with a fixed cell.
-
-```bash
-python examples/workflow-vasp-deltaspin/make_candidates.py --output-dir Fe-nvt
-cp examples/workflow-vasp-deltaspin/nep.in Fe-nvt/nep.in
-neptrain workflow init --profile slurm \
-  --labeling-backend vasp --training-backend torchnep --md-backend gpumd \
-  --spin --ensemble nvt --directory Fe-nvt
-cd Fe-nvt
-```
-
-</details>
-
-<details>
-<summary>Fe · VASP DeltaSpin + TorchNEP + GPUMD (NPT)</summary>
-
-Requires a DeltaSpin-enabled `vasp_ncl` and GPUMD with TSPIN support. The generated `gpumd.in` uses `npt_tspin` at 300 K and 0 GPa with isotropic pressure control.
+Use ABACUS with constrained-spin support, an Fe UPF and matching ORB, and GPUMD with TSPIN. This command generates NVT input. For NPT, change `--ensemble nvt` to `--ensemble npt` during initialization.
 
 ```bash
-python examples/workflow-vasp-deltaspin/make_candidates.py --output-dir Fe-npt
-cp examples/workflow-vasp-deltaspin/nep.in Fe-npt/nep.in
+python examples/workflow-abacus-deltaspin/make_candidates.py --output-dir Fe-spin
+cp examples/workflow-abacus-deltaspin/{INPUT,nep.in} Fe-spin/
 neptrain workflow init --profile slurm \
-  --labeling-backend vasp --training-backend torchnep --md-backend gpumd \
-  --spin --ensemble npt --directory Fe-npt
-cd Fe-npt
+  --labeling-backend abacus --training-backend torchnep --md-backend gpumd \
+  --spin --ensemble nvt --directory Fe-spin
+cd Fe-spin
 ```
 
 </details>
@@ -121,5 +105,5 @@ Edit **`run/project.yaml`** and save. The controller rereads it at each stage st
 ## More ways to use NepTrain
 
 - Run `label`, `train`, `md` or `select` without a project. [Standalone commands](https://neptrain.readthedocs.io/en/latest/command/manual.html)
-- Browse complete VASP, ABACUS, spin and MACE / DeepMD / TACE distillation projects. [Example projects](examples/README.en.md)
+- Browse complete VASP and ABACUS workflows and MACE / DeepMD / TACE distillation projects. [Example projects](examples/README.en.md)
 - [Full documentation](https://neptrain.readthedocs.io/en/latest/) · [PyPI](https://pypi.org/project/NepTrain/) · [Issue tracker](https://github.com/aboys-cb/NepTrain/issues)
