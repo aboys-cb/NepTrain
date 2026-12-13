@@ -54,6 +54,17 @@ def _dft_protocol_context(ctx: StageContext) -> tuple[str | None, tuple[str, ...
     return lb.backend, tuple(pids)
 
 
+def _template_deforms(template: Path) -> bool:
+    if template.is_file():
+        for line in template.read_text().splitlines():
+            words = line.partition("#")[0].split()
+            if words[:1] == ["deform"] or (
+                len(words) >= 4 and words[0] == "fix" and words[3] in {"deform", "deform/pressure"}
+            ):
+                return True
+    return False
+
+
 def build_route_seeds(
     ctx: StageContext,
     candidates: Sequence[Any] = (),
@@ -67,7 +78,10 @@ def build_route_seeds(
     for route in ctx.config.sampling.routes:
         rfp = route_fingerprint(route)
         route_ids[rfp] = route.id
+        deforms = _template_deforms(Path(route.template_path))
         for _name, seed_atoms in load_route_structures(route):
+            if deforms:
+                seed_atoms.info["_neptrain_deformation_route"] = route.id
             ssid = structure_id(seed_atoms)
             seeds[(rfp, ssid)] = seed_atoms
     match_route_seeds(seeds, route_ids, candidates, references)
@@ -85,16 +99,18 @@ def match_route_seeds(
         (route_ids[rfp], sid): a for (rfp, sid), a in seeds.items() if rfp in route_ids
     }
     by_sid = {}
-    for (_, sid), atoms in seeds.items():
-        by_sid.setdefault(sid, atoms)
+    for (_, sid), atoms in by_route_and_sid.items():
+        # Identical physical seeds may carry different phase/order/loading
+        # metadata across routes. Never guess which one a retired route used.
+        by_sid[sid] = None if sid in by_sid else atoms
     for frame in chain(candidates, references):
         info = getattr(frame, "info", {}) or {}
-        rfp = str(info.get("route_fingerprint") or "")
+        rid = str(info.get("route_id") or "")
+        rfp = str(info.get("route_fingerprint") or rid)
         ssid = str(info.get("scenario_structure_id") or "")
         if not ssid or (rfp, ssid) in seeds:
             continue
-        rid = str(info.get("route_id") or "")
-        seed_atoms = by_route_and_sid.get((rid, ssid)) or by_sid.get(ssid)
+        seed_atoms = by_route_and_sid.get((rid, ssid), by_sid.get(ssid))
         if seed_atoms is not None:
             seeds[(rfp, ssid)] = seed_atoms
 
@@ -258,7 +274,8 @@ def _select_files(out_dir, payload, inputs, describe, seeds, cleanup):
         del cov
         uncovered = {aid for aid, info in summaries.items() if not info}
         coverage_mask = [
-            str(f.info.get("attempt_id") or "") in uncovered for f in candidates
+            str(f.info.get("scenario_attempt_id") or f.info.get("attempt_id") or "") in uncovered
+            for f in candidates
         ]
         coverage_summary = {
             "covered_trajectories": sum(1 for info in summaries.values() if info),

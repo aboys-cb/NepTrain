@@ -796,18 +796,22 @@ def test_r4_8_teacher_workflow_extra_selection_does_not_block_certification(tmp_
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("loading", ["explicit", "route", "template"])
 def test_r4_9_strain_route_seeds_enable_near_neighbor_dft_coverage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loading
 ):
     seed_cell = bulk("Al", "fcc", a=4.05).repeat((2, 2, 2))
     seed_cell.info["phase"] = "fcc"
+    route_id = "custom" if loading == "template" else "fcc_tension"
     proj_yaml = _build_project(
         tmp_path / "seed_strain",
         labeling_backend="vasp",
-        route_id="fcc_tension",
+        route_id=route_id,
         novelty=0.3,
         seed_atoms_list=[seed_cell],
     )
+    if loading == "template":
+        (proj_yaml.parent / "md.in").write_text("fix path all deform 1 x erate 0.005 remap x\n")
     wf_dir = tmp_path / "wf_strain"
     prepare_workflow(proj_yaml, output_dir=wf_dir)
     ws = WorkflowWorkspace(wf_dir)
@@ -832,13 +836,14 @@ def test_r4_9_strain_route_seeds_enable_near_neighbor_dft_coverage(
     # Create 2 strained DFT reference frames from 2 independent sources + 4 strained candidates
     def _strained_frame(dx: float, *, step: int, source_tag: str, is_ref: bool) -> Atoms:
         f = seed_cell.copy()
-        f.set_cell(f.cell * np.diag([1.05, 1.0, 1.0]), scale_atoms=True)
+        f.set_cell(f.cell @ np.diag([1.05, 1.0, 1.0]), scale_atoms=True)
         f.positions[0, 0] += dx
-        f.info["route_id"] = "fcc_tension"
+        f.info["route_id"] = route_id
         f.info["route_fingerprint"] = "historical-" + rfp
         f.info["scenario_structure_id"] = ssid
         f.info["phase"] = "fcc"
-        f.info["loading_branch"] = "uniaxial_x"
+        if loading == "explicit":
+            f.info["loading_branch"] = "uniaxial_x"
         f.info["md_step"] = step
         f.info["frame_step"] = step
         if is_ref:
@@ -900,6 +905,7 @@ def test_r4_9_strain_route_seeds_enable_near_neighbor_dft_coverage(
     cov_local = TrajectoryCoverage(
         local_out.artifacts["coverage"], model=file_sha256(model_path)
     )
+    assert cov_local.strain.all() and all(cov_local.loading)
     assert np.all(np.isfinite(cov_local.distance))
     assert cov_local.summary(cov_local.attempts["att_strain"])["covered"] is True
 
@@ -919,6 +925,7 @@ def test_r4_9_strain_route_seeds_enable_near_neighbor_dft_coverage(
     assert run_stage_worker(run.tasks[0].bundle_dir) == 0
     _wdata, warts = load_task_result(run.tasks[0].bundle_dir)
     cov_worker = TrajectoryCoverage(warts["coverage"], model=file_sha256(model_path))
+    assert cov_worker.strain.all() and all(cov_worker.loading)
     assert np.all(np.isfinite(cov_worker.distance))
     assert cov_worker.summary(cov_worker.attempts["att_strain"])["covered"] is True
 

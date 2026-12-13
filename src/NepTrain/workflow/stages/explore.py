@@ -27,6 +27,10 @@ from NepTrain.workflow.state import PauseReason, StageName
 from . import StageContext, StageOutcome
 
 
+def has_trajectory(path: str | Path | None) -> bool:
+    return bool(path and Path(path).is_file() and Path(path).stat().st_size)
+
+
 def write_candidates(path: Path, attempts: list[dict[str, Any]], excluded_compositions: tuple[str, ...]) -> int:
     """Publish filtered trajectories in attempt order, one frame at a time."""
     excluded_comp = {
@@ -47,8 +51,11 @@ def write_candidates(path: Path, attempts: list[dict[str, Any]], excluded_compos
                     frame.arrays.pop(key, None)
                 frame.calc = None
                 for key in ("route_fingerprint", "scenario_structure_id"):
-                    if attempt.get(key) and not frame.info.get(key):
+                    if attempt.get(key):
                         frame.info[key] = attempt[key]
+                for key, value in attempt.get("seed_metadata", {}).items():
+                    if not frame.info.get(key):
+                        frame.info[key] = value
                 for key in ("route_id", "scenario_id", "attempt_id"):
                     frame.info[key] = attempt[key]
                 frame.info["scenario_attempt_id"] = attempt["attempt_id"]
@@ -145,15 +152,20 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
         receipt = saved_dir / "completed.json" if saved_dir else None
         if receipt and receipt.is_file():
             old = json.loads(receipt.read_text())
-        if old and all(old.get(k) == v for k, v in attempt.to_dict().items()):
+        # Pre-upgrade receipts lack seed_metadata. It is restored from the
+        # current plan after checking the original seed ID and MD inputs.
+        if (
+            old and old.get("completed") and old.get("trajectory_file")
+            and all(old.get(k) == v for k, v in attempt.to_dict().items() if k != "seed_metadata")
+        ):
             original = Path(old["trajectory_file"])
             if original.is_relative_to(run_dir):
                 rel = original.relative_to(run_dir)
                 saved = previous / "runs" / attempt.display_name
-                if ((saved / rel).is_file() and (not old.get("trajectory_sha256")
+                if (has_trajectory(saved / rel) and (not old.get("trajectory_sha256")
                         or file_sha256(saved / rel) == old["trajectory_sha256"])):
                     shutil.copytree(saved, run_dir, dirs_exist_ok=True, copy_function=shutil.copyfile)
-                    attempts_report.append(old)
+                    attempts_report.append({**old, "seed_metadata": attempt.seed_metadata})
                     continue
         try:
             res = ctx.runtime.run_md_attempt(
@@ -206,7 +218,9 @@ def run_explore_stage(ctx: StageContext) -> StageOutcome:
             "failure_reason": str(res.get("failure_reason", "")),
             "trajectory_file": res.get("trajectory_file"),
         }
-        if row["completed"] and row["trajectory_file"] and Path(row["trajectory_file"]).is_file():
+        if row["completed"] and not has_trajectory(row["trajectory_file"]):
+            row.update(completed=False, failure_reason="missing or empty MD trajectory")
+        if row["completed"]:
             row["trajectory_sha256"] = file_sha256(row["trajectory_file"])
             atomic_write_json(run_dir / "completed.json", row)
         attempts_report.append(row)

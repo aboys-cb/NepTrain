@@ -59,7 +59,7 @@ from .scenario import (
 from .stages import StageContext, StageOutcome, WorkflowRuntime
 from .stages.dataset import run_dataset_stage
 from .stages.evaluate import load_predictions_npz, run_evaluate_stage
-from .stages.explore import run_explore_stage, write_candidates
+from .stages.explore import has_trajectory, run_explore_stage, write_candidates
 from .stages.label import run_label_stage
 from .stages.runtime_adapters import ProductionRuntime
 from .stages.select import run_select_stage
@@ -388,7 +388,9 @@ class WorkflowController:
                 continue
             if result["task_id"] != Path(task.bundle_dir).name:
                 continue
-            if stage == StageName.EXPLORE and not result.get("metrics", {}).get("completed"):
+            if stage == StageName.EXPLORE and (
+                not result.get("metrics", {}).get("completed") or not has_trajectory(artifacts.get("trajectory"))
+            ):
                 continue
             if stage == StageName.LABEL and (
                 "labeled" not in artifacts or len(read_structures(artifacts["labeled"], allow_empty=True))
@@ -817,9 +819,12 @@ class WorkflowController:
                 if item.collected:
                     res_meta, artifacts = load_task_result(item.bundle_dir)
                     metrics = res_meta.get("metrics") or {}
-                    completed = bool(metrics.get("completed", True))
+                    completed = bool(metrics.get("completed", False))
                     failure_reason = str(metrics.get("failure_reason", "") or "")
                     traj_file = artifacts.get("trajectory")
+                    if completed and not has_trajectory(traj_file):
+                        completed = False
+                        failure_reason = "missing or empty MD trajectory"
                 attempts_report.append(
                     {
                         **attempt,

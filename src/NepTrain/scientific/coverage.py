@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import groupby
 import json
+import re
 from zipfile import ZIP_DEFLATED, ZipFile
 from numpy.lib import format as npformat
 
@@ -15,7 +16,7 @@ from .row_store import CandidateRecord, DiskRows
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .fps import _group_scale, element_set
+from .fps import _group_scale, _pooled_scale, element_set
 from .data import (
     compatible_dft_reference,
     known_labeled_structure_ids,
@@ -44,25 +45,43 @@ def _time_blocks(steps, rows, count):
     return non_empty if len(non_empty) >= 2 else np.array_split(rows, count)
 
 
+@lru_cache(maxsize=256)
+def _loading_route(route):
+    # Historical trajectories only carry the route name and seed identity.
+    name = route.lower()
+    return any(
+        word in name
+        for word in (
+            "strain",
+            "tension",
+            "compression",
+            "tensile",
+            "shear",
+            "deform",
+            "stretch",
+        )
+    ) or bool(re.search(r"(?:^|[^a-z])bain(?:$|[^a-z])", name))
+
+
 def _branch(frame, seeds):
     if isinstance(frame, CandidateRecord):
         return frame.branch
     info = frame.info
-    seed = seeds.get(
-        (
-            str(info.get("route_fingerprint", "")),
-            str(info.get("scenario_structure_id", "")),
-        )
-    )
-    phase = info.get("phase") or (seed.info.get("phase") if seed is not None else "")
+    route = str(info.get("route_id") or "")
+    fingerprint = str(info.get("route_fingerprint") or "")
+    sid = str(info.get("scenario_structure_id") or "")
+    seed = seeds.get((fingerprint or route, sid))
+    if seed is None and not fingerprint:
+        seed = seeds.get(("", sid))
+    seed_info = seed.info if seed is not None else {}
+    phase = info.get("phase") or seed_info.get("phase")
     spin = frame.arrays.get("spin")
-    order = info.get("magnetic_branch") or (
-        seed.info.get("magnetic_branch") if seed is not None else ""
-    )
-    route = str(info.get("route_id", "")).lower()
-    strain = (
-        any(word in route for word in ("strain", "tension", "compression", "tensile"))
-        or "loading_branch" in info
+    order = info.get("magnetic_branch") or seed_info.get("magnetic_branch") or ""
+    explicit = info.get("loading_branch") or seed_info.get("loading_branch")
+    strain = bool(
+        explicit
+        or _loading_route(route)
+        or seed_info.get("_neptrain_deformation_route") == route
     )
     if not phase or (spin is not None and not order):
         return "", False, strain
@@ -75,21 +94,26 @@ def _branch(frame, seeds):
 
     loading = None
     if strain:
-        if seed is None or ("mc" not in route and not info.get("loading_branch")):
+        if seed is None:
             return "", True, True
-        deformation = np.linalg.solve(np.asarray(seed.cell), np.asarray(frame.cell))
-        # Keep shear and loading axis in the seed basis as well as signed strain.
-        tensor = (deformation @ deformation.T - np.eye(3)) / 2
-        components = tensor[np.triu_indices(3)]
-        coordinate = (
-            np.round(components, 8)
-            if info.get("loading_branch")
-            else np.floor(components / 0.025)
-        )
-        loading = [
-            str(info.get("loading_branch", info.get("route_id", ""))),
-            coordinate.tolist(),
-        ]
+        # ASE stores cell vectors as rows: H = H0 F.T. Remove rigid rotations
+        # but keep the six signed Green-Lagrange components in the seed frame.
+        try:
+            ft = np.linalg.solve(np.asarray(seed.cell), np.asarray(frame.cell))
+        except np.linalg.LinAlgError:
+            return "", True, True
+        if not np.isfinite(ft).all() or np.linalg.det(ft) <= 0:
+            return "", True, True
+        tensor = (ft @ ft.T - np.eye(3)) / 2
+        components = np.round(tensor[np.triu_indices(3)], 8)
+        components[components == 0] = 0  # Canonicalize signed zero for JSON.
+        if explicit:
+            loading = [route, str(explicit), components.tolist()]
+        else:
+            # 40 bins per unit strain (width 0.025), plus a distinct zero.
+            # Otherwise small positive strains on different axes would merge.
+            bins = np.sign(components) * (1 + np.floor(np.abs(components) * 40))
+            loading = [route, None, bins.astype(int).tolist()]
     rare = (
         strain
         or str(phase).lower() in {"c15", "l12"}
@@ -169,10 +193,11 @@ def build_coverage(
     reference_points = None
     if features is not None:
         reference_points = np.empty_like(references, dtype=dtype)
-        # The novelty threshold uses the full training set's descriptor scale.
+        # FPS uses the full training set's descriptor scale.
         # Only protocol-compatible rows enter the witness trees below.
+        pooled = _pooled_scale(references)
         for key, ix in ref_groups.items():
-            center, scale = scales[key] = _group_scale(references[ix])
+            center, scale = scales[key] = _group_scale(references[ix], pooled)
             reference_points[ix] = (references[ix] - center) / scale
 
     branch = []
@@ -277,7 +302,12 @@ def build_coverage(
         branch_names=branch_names,
         rare=rare,
         strain=strain,
-        loading=[str(f.info.get("loading_branch", "")) for f in frames],
+        loading=[
+            str(f.info.get("loading_branch") or f.info.get("route_id") or "")
+            if loaded
+            else ""
+            for f, loaded in zip(frames, strain)
+        ],
         distance=distance,
         witness=witness,
         source=source,
@@ -514,12 +544,16 @@ class TrajectoryCoverage(CoverageSummary):
             rows = order[
                 ordered.searchsorted(index) : ordered.searchsorted(index, "right")
             ]
+            owned = rows[self.attempt[rows] == owner]
+            if not owner or not len(owned):
+                continue
             exact.append((rows, key, owner))
-            for row in rows[self.attempt[rows] == owner]:
-                self.credited_attempts.add(owner)
-                branch = self.branch[row]
-                if self.branch_names[branch]:
-                    anchors[branch].append((index, owner))
+            self.credited_attempts.add(owner)
+            # The same input can recur on both legs of a loading cycle.
+            # Without a unique branch only its physical aliases are proven.
+            branch = self.branch[owned[0]]
+            if self.branch_names[branch] and np.all(self.branch[owned] == branch):
+                anchors[branch].append((index, owner))
         if anchors:
             needed = np.unique([i for pairs in anchors.values() for i, _ in pairs])
             vectors = {}

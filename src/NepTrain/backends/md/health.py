@@ -139,8 +139,10 @@ def _frame_health(
         reasons.append("non_finite_positions")
     if not np.all(np.isfinite(cell)):
         reasons.append("non_finite_cell")
-    volume = float(abs(frame.get_volume())) if np.all(np.isfinite(cell)) else np.nan
+    volume = float(frame.cell.volume) if np.all(np.isfinite(cell)) else np.nan
     if np.isfinite(volume):
+        if volume <= 0:
+            reasons.append("zero_volume")
         volume_ratio = volume / reference_volume
         metrics["volume_ratio"] = volume_ratio
         if (
@@ -236,7 +238,7 @@ def classify_trajectory(
             "pre_failure_frames must be non-negative and bad_tail_frames at least 1"
         )
     policy = policy or TrajectoryHealthPolicy()
-    reference_volume = float(abs(reference.get_volume()))
+    reference_volume = float(reference.cell.volume)
     if not np.isfinite(reference_volume) or reference_volume <= 0:
         raise TrajectoryHealthError(
             "trajectory health requires a finite positive reference volume"
@@ -264,6 +266,8 @@ def classify_trajectory(
         reasons, metrics, spin_violations = _frame_health(
             frame, reference_volume=reference_volume, policy=policy
         )
+        if len(frame) != len(reference):
+            reasons = ("atom_count_changed", *reasons)
         if reasons and first_bad is None:
             first_bad = index
             reason_codes = reasons

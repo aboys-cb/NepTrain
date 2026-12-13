@@ -279,6 +279,15 @@ def test_fractional_coverage_and_distinct_replica_minimum(tmp_path):
         dict(**a.to_dict(), completed=a.structure_index == 0 and a.replica != 2)
         for a in attempts
     ]
+    missing, _ = update_scenario_progress(
+        progress, rows, active_model_sha256="model", config=cfg, attempt_coverage={},
+    )
+    # A tolerated failed replica and insufficient label coverage are independent.
+    for attempt in attempts:
+        rec = missing[attempt.scenario_id]
+        assert not rec.is_done
+        assert rec.consecutive_failures == int(attempt.structure_index != 0)
+
     progress, _ = update_scenario_progress(
         progress,
         rows,
@@ -416,3 +425,64 @@ def test_status_verifies_frozen_inputs_even_with_invalid_draft(tmp_path, capsys)
     )
     status = json.loads(capsys.readouterr().out)
     assert status["config_error"] and status["verification_errors"]
+
+
+def test_restart_only_reuses_complete_trajectories_and_preserves_seed_metadata(tmp_path):
+    from pathlib import Path
+    from NepTrain.scientific.data import structure_id
+    from NepTrain.workflow.stages.explore import run_explore_stage
+
+    project = _make_minimal_project(tmp_path / "p")
+    raw = load_yaml_mapping(project)
+    paths = []
+    for i in range(2):
+        path = project.parent / str(i) / "seed.xyz"
+        path.parent.mkdir()
+        seed = bulk("Al", a=4 + i)
+        seed.info.update(phase="fcc", loading_branch="seed-leg")
+        write_extxyz(path, [seed])
+        paths.append(str(path))
+    raw["sampling"]["routes"][0]["structures"] = paths
+    save_project_config(raw, project)
+    cfg = load_project_config(project)
+    ws = WorkflowWorkspace(tmp_path / "wf")
+    model = tmp_path / "nep.txt"
+    model.write_text("frozen")
+    calls = []
+
+    class BareRuntime(ToyRuntime):
+        def run_md_attempt(self, *, work_dir, atoms, **kwargs):
+            calls.append(structure_id(atoms))
+            work_dir.mkdir(parents=True)
+            frame = atoms.copy()
+            frame.info = {"scenario_structure_id": "stale", "route_fingerprint": "stale"}
+            if len(calls) == 2:
+                frame.info["loading_branch"] = "return-leg"
+            path = write_extxyz(work_dir / "trajectory.xyz", [frame])
+            return {"completed": True, "trajectory_file": str(path)}
+
+    ctx = StageContext(ws, cfg, BareRuntime(), 1, "acquisition", 1, {}, {}, {"active_model": model})
+    out = run_explore_stage(ctx)
+    frames = read_structures(out.artifacts["candidates"])
+    assert [structure_id(f) for f in frames] == calls
+    assert [f.info["scenario_structure_id"] for f in frames] == calls
+    assert all(f.info["phase"] == "fcc" and f.info["route_fingerprint"] != "stale" for f in frames)
+    assert [f.info["loading_branch"] for f in frames] == ["seed-leg", "return-leg"]
+    stage = out.artifacts["attempts"].parent
+    archive = ws.internal_dir / "history" / "old"
+    saved = archive / stage.relative_to(ws.root)
+    saved.parent.mkdir(parents=True)
+    stage.rename(saved)
+    stage.mkdir()
+    (stage / "restart-source.json").write_text(json.dumps({
+        "archive": str(archive.relative_to(ws.root)), "bundles": {},
+    }))
+    rows = json.loads((saved / "attempts.json").read_text())["attempts"]
+    first = saved / "runs" / rows[0]["display_name"] / "completed.json"
+    receipt = json.loads(first.read_text())
+    receipt.pop("seed_metadata")  # Pre-upgrade receipts are still reusable.
+    first.write_text(json.dumps(receipt))
+    second = saved / Path(rows[1]["trajectory_file"]).relative_to(stage)
+    second.write_bytes(b"")
+    run_explore_stage(ctx)
+    assert calls == [rows[0]["scenario_structure_id"], rows[1]["scenario_structure_id"], rows[1]["scenario_structure_id"]]

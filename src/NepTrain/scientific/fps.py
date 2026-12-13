@@ -253,6 +253,14 @@ def _normalized_group(
     return normalized_points, normalized_references
 
 
+def _pooled_scale(references):
+    if len(references) < 2:
+        return None
+    scale = np.std(references, axis=0, dtype=np.float64)
+    scale[scale < 1.0e-12] = 1.0
+    return scale
+
+
 def _group_scale(fit, fallback_scale=None):
     # A warm-started FPS group measures novelty relative to the training set,
     # so candidates must not influence the coordinate system that defines
@@ -653,10 +661,7 @@ def hierarchical_farthest_point_sampling(
             else dict.fromkeys(group_sizes, 0)
         )
 
-    pooled_scale: np.ndarray | None = None
-    if len(references) >= 2:
-        pooled_scale = np.std(references, axis=0, dtype=np.float64)
-        pooled_scale[pooled_scale < 1.0e-12] = 1.0
+    pooled_scale = _pooled_scale(references)
 
     states: dict[ElementSet, _GroupState] = {}
     for key in sorted(group_sizes):

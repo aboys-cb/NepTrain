@@ -11,7 +11,7 @@ import numpy as np
 from NepTrain.runtime.content_addressing import file_sha256
 from NepTrain.runtime.persistence import atomic_write_json
 from NepTrain.scientific.coverage import TrajectoryCoverage
-from NepTrain.scientific.data import INPUT_STRUCTURE_ID_KEY, known_labeled_structure_ids, structure_id
+from NepTrain.scientific.data import INPUT_STRUCTURE_ID_KEY, compatible_dft_reference, known_labeled_structure_ids
 from NepTrain.scientific.prediction import compare_predictions
 from NepTrain.scientific.reporting import build_evaluation_report, build_parity_report
 from NepTrain.scientific.structures import read_structures
@@ -24,6 +24,7 @@ from NepTrain.workflow.scenario import (
 )
 from NepTrain.workflow.state import PauseReason, StageName
 from . import StageContext, StageOutcome
+from .select import _dft_protocol_context
 
 
 def _credit_post_label_coverage(
@@ -35,20 +36,20 @@ def _credit_post_label_coverage(
         return None
     model_sig = file_sha256(ctx.current_artifacts["active_model"])
     cov = TrajectoryCoverage(cov_path, model=model_sig)
+    backend, protocols = _dft_protocol_context(ctx)
+    if backend and (cov.backend != backend or cov.protocol not in protocols):
+        raise ValueError("coverage belongs to a different DFT protocol")
     successes: dict[str, str] = {}
     for frame in labeled_frames:
+        if backend and not compatible_dft_reference(frame, backend, protocols):
+            continue
         owner = str(frame.info.get("scenario_attempt_id") or frame.info.get("attempt_id") or "")
         if not owner:
             continue
-        # Match by persisted input structure ID first (critical for DeltaSpin where
-        # converged DFT magnetic moments differ slightly from MD input moments),
-        # then fall back to final structure_id for legacy/ordinary frames.
-        candidate_keys: list[str] = []
+        # An explicit DFT target is authoritative. A different final spin
+        # must not give credit to another candidate when that target is absent.
         input_sid = frame.info.get(INPUT_STRUCTURE_ID_KEY)
-        if input_sid:
-            candidate_keys.append(str(input_sid))
-        candidate_keys.extend(sorted(known_labeled_structure_ids([frame])))
-        candidate_keys.append(structure_id(frame))
+        candidate_keys = [str(input_sid)] if input_sid else sorted(known_labeled_structure_ids([frame]))
         for key in candidate_keys:
             if cov.contains_id(key):
                 successes[key] = owner

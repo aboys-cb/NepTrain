@@ -274,3 +274,20 @@ def test_run_lammps_strips_nep_forces_and_removes_raw_dump(
     assert "force" not in saved[0].arrays
     assert "forces" not in saved[0].arrays
     assert saved[0].calc is None
+
+
+@pytest.mark.parametrize("reason", ["zero_volume", "atom_count_changed"])
+def test_invalid_geometry_quarantines_tail_even_without_volume_cutoff(reason):
+    seed = bulk("Fe", "bcc", a=2.86, cubic=True)
+    broken = seed.copy()
+    if reason == "zero_volume":
+        broken.cell[2] = 0
+    else:
+        del broken[0]
+    report = classify_trajectory(
+        [seed, broken, seed], seed, process_completed=True,
+        policy=TrajectoryHealthPolicy(min_volume_ratio=None),
+    )
+    assert not report.trajectory_completed
+    assert reason in report.hard_reason_codes
+    assert report.windows == ("pre_failure", "bad_tail", "bad_tail")

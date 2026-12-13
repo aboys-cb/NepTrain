@@ -373,32 +373,9 @@ def test_r2_p1_dft_production_cert_requires_coverage_and_deltaspin_input_id(tmp_
     fe_ref.info["virial"] = np.eye(3) * (-0.2)
     fe_ref.info["neptrain_label_origin"] = "dft"
     fe_ref.info["neptrain_label_backend"] = "vasp"
-    fe_ref.info["neptrain_dft_protocol_sha256"] = "proto-spin"
-
     model_file = tmp_path / "spin_model.txt"
     model_file.write_text("spin-model\n", encoding="utf-8")
     cov_path = tmp_path / "coverage.npz"
-    build_coverage(
-        cov_path,
-        [fe_in],
-        [in_sid],
-        {in_sid: np.array([1.0, 0.0, 0.0])},
-        [fe_ref],
-        np.array([[10.0, 0.0, 0.0]]),
-        seeds={},
-        model=file_sha256(model_file),
-        threshold=0.05,
-        backend="vasp",
-        protocol="proto-spin",
-        reference_protocols=("proto-spin",),
-    )
-
-    # Relaxed output frame has different final spin (1.99 vs 2.00), so structure_id(fe_out) != in_sid!
-    fe_out = fe_in.copy()
-    fe_out.arrays["spin"] = np.array([[0.0, 0.0, 1.99]], dtype=float)
-    fe_out.info[INPUT_STRUCTURE_ID_KEY] = in_sid
-    assert structure_id(fe_out) != in_sid
-
     wf_dir = tmp_path / "wf_spin_cov"
     prepare_workflow(proj_yaml, output_dir=wf_dir)
     ws = WorkflowWorkspace(wf_dir)
@@ -413,8 +390,42 @@ def test_r2_p1_dft_production_cert_requires_coverage_and_deltaspin_input_id(tmp_
         current_artifacts={"coverage": cov_path, "active_model": model_file},
         previous_signals={},
     )
+    _, protocols = _dft_protocol_context(ctx)
+    fe_ref.info["neptrain_dft_protocol_sha256"] = protocols[0]
+
+    build_coverage(
+        cov_path,
+        [fe_in],
+        [in_sid],
+        {in_sid: np.array([1.0, 0.0, 0.0])},
+        [fe_ref],
+        np.array([[10.0, 0.0, 0.0]]),
+        seeds={},
+        model=file_sha256(model_file),
+        threshold=0.05,
+        backend="vasp",
+        protocol=protocols[0],
+        reference_protocols=protocols,
+    )
+
+    # Relaxed output frame has different final spin (1.99 vs 2.00), so structure_id(fe_out) != in_sid!
+    fe_out = fe_in.copy()
+    fe_out.arrays["spin"] = np.array([[0.0, 0.0, 1.99]], dtype=float)
+    fe_out.info[INPUT_STRUCTURE_ID_KEY] = in_sid
+    assert structure_id(fe_out) != in_sid
+
+    assert _credit_post_label_coverage(ctx, [fe_out]) == {"att-spin-1": False}
+    fe_out.info.update(neptrain_label_origin="dft", neptrain_label_backend="vasp",
+                       neptrain_dft_protocol_sha256="unrelated")
+    assert _credit_post_label_coverage(ctx, [fe_out]) == {"att-spin-1": False}
+    fe_out.info["neptrain_dft_protocol_sha256"] = protocols[-1]
     att_cov = _credit_post_label_coverage(ctx, [fe_out])
     assert att_cov == {"att-spin-1": True}
+    fe_out.arrays["spin"][:] = fe_in.arrays["spin"]
+    fe_out.info[INPUT_STRUCTURE_ID_KEY] = "a" * 64
+    assert _credit_post_label_coverage(ctx, [fe_out]) == {"att-spin-1": False}
+    del fe_out.info[INPUT_STRUCTURE_ID_KEY]
+    assert _credit_post_label_coverage(ctx, [fe_out]) == {"att-spin-1": True}
 
 
 # ---------------------------------------------------------------------------
@@ -503,6 +514,12 @@ def test_r2_p1_bad_tail_unusable_frames_filtered_and_health_validated(tmp_path: 
     dist_kept = read_structures(dist_out.artifacts["candidates"])
     assert len(dist_kept) == 1
     assert dist_kept[0].info.get("md_window") == "healthy"
+
+    # Neither a scheduler success nor a completed flag alone proves an MD run.
+    write_task_result(bundle.bundle_dir, task_id=bundle.task_id, artifacts={}, metrics={"completed": True})
+    missing = ctrl._finalize_stage_run(ctx2, run)
+    assert missing.metrics["completed_attempts"] == 0
+    assert "missing" in json.loads(missing.artifacts["attempts"].read_text())["attempts"][0]["failure_reason"]
 
     # HealthPolicyConfig must reject unsupported keys instead of silently dropping them!
     with pytest.raises(ConfigError):

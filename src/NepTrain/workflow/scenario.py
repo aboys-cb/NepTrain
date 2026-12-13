@@ -43,6 +43,7 @@ class PlannedAttempt:
     is_production_temperature: bool = True
     route_fingerprint: str = ""
     scenario_structure_id: str = ""
+    seed_metadata: dict[str, str] = field(default_factory=dict, hash=False)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -126,6 +127,7 @@ def route_fingerprint(route: RouteConfig, *, maturity: bool = False) -> str:
 
 def load_route_structures(route: RouteConfig) -> list[tuple[str, Any]]:
     seen = set()
+    names = set()
     items: list[tuple[str, Any]] = []
     for raw in route.structures:
         path = Path(raw)
@@ -137,6 +139,11 @@ def load_route_structures(route: RouteConfig) -> list[tuple[str, Any]]:
             seen.add(sid)
             stem = path.stem if path.is_file() else f"{path.name}_{idx}"
             label = stem if len(frames) == 1 else f"{stem}_{idx}"
+            # Different input directories may each contain a seeds.xyz.
+            # A shared run directory would overwrite the first trajectory.
+            while label in names:
+                label = f"{label}_{sid[:12]}"
+            names.add(label)
             items.append((label, frame))
     return items
 
@@ -189,6 +196,10 @@ def plan_generation_attempts(
         for s_idx, (s_name, frame) in enumerate(structs):
             full_shash = structure_id(frame)
             shash = full_shash[:12]
+            seed_metadata = {
+                k: str(frame.info[k]) for k in ("phase", "magnetic_branch", "loading_branch")
+                if frame.info.get(k)
+            }
             if finalization:
                 temps_to_check = route.conditions.production_temperatures
             else:
@@ -289,6 +300,7 @@ def plan_generation_attempts(
                             is_production_temperature=is_prod_t,
                             route_fingerprint=cur_route_fp,
                             scenario_structure_id=full_shash,
+                            seed_metadata=seed_metadata,
                         )
                     )
     if finalization and all_active_scenarios_production_ready(progress, config, muted_scenarios=muted_scenarios):
@@ -311,9 +323,8 @@ def update_scenario_progress(
     - Checks configured ``production_min_successful_replicas`` before awarding
       ``production_ready`` certification.
     - When ``attempt_coverage`` is provided (from ``TrajectoryCoverage`` after
-      crediting newly acquired DFT labels), every attempt of a scenario must
-      satisfy ``attempt_coverage[attempt_id] == True`` before ``production_ready``
-      certification is granted.
+      crediting newly acquired DFT labels), only completed, covered replicas
+      can contribute to ``production_ready`` certification.
     - Instant MD crashes (even 0-frame ``MdError``) increment ``consecutive_failures``.
     """
     updated = {k: ScenarioProgress.from_dict(v.to_dict()) for k, v in progress.items()}
@@ -334,12 +345,12 @@ def update_scenario_progress(
         route = routes_by_id.get(rec.route_id)
         min_reps = _required_production_replicas(config, route) if config and route else 1
         if rec.current_stage_name() == "production_ready" and route:
-            # Distinct replicas are required even if the input listed a structure twice.
+            # A missing witness blocks certification, not MD completion.
+            replicas = {r.get("replica", r["attempt_id"]) for r in completed_rows}
+            all_ok = len(replicas) >= min_reps
             eligible = [r for r in completed_rows if attempt_coverage is None or
                         attempt_coverage.get(str(r["attempt_id"]), False)]
-            distinct = {r.get("replica", r["attempt_id"]): r for r in eligible}
-            all_ok = all_ok or len(distinct) >= min_reps
-            completed_rows = list(distinct.values())
+            completed_rows = list({r.get("replica", r["attempt_id"]): r for r in eligible}.values())
         if not all_ok:
             rec.consecutive_failures += 1
             reasons = [str(r.get("failure_reason") or "md_failed") for r in rows if not r.get("completed")]

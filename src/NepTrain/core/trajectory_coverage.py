@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from itertools import groupby
-import json
 
 import numpy as np
 from scipy.spatial import cKDTree
 
+from NepTrain.scientific.coverage import _branch
 from .fps import _normalized_group, element_set
 from .scientific_data import (
     compatible_dft_reference,
@@ -32,65 +32,6 @@ def _time_blocks(steps, rows, count):
         return np.array_split(rows, count)
     boundaries = np.linspace(t[0], t[-1], count + 1)[1:-1]
     return np.split(rows, np.searchsorted(t, boundaries))
-
-
-def _branch(frame, seeds):
-    info = frame.info
-    seed = seeds.get(
-        (
-            str(info.get("route_fingerprint", "")),
-            str(info.get("scenario_structure_id", "")),
-        )
-    )
-    phase = info.get("phase") or (seed.info.get("phase") if seed is not None else "")
-    spin = frame.arrays.get("spin")
-    order = info.get("magnetic_branch") or (
-        seed.info.get("magnetic_branch") if seed is not None else ""
-    )
-    route = str(info.get("route_id", "")).lower()
-    strain = (
-        any(word in route for word in ("strain", "tension", "compression", "tensile"))
-        or "loading_branch" in info
-    )
-    if not phase or (spin is not None and not order):
-        return "", False, strain
-    alignment = None
-    if spin is not None:
-        ratio = np.linalg.norm(spin.sum(axis=0)) / max(
-            np.linalg.norm(spin, axis=1).sum(), 1e-12
-        )
-        alignment = int(np.digitize(ratio, [0.25, 0.75]))
-
-    loading = None
-    if strain:
-        if seed is None or ("mc" not in route and not info.get("loading_branch")):
-            return "", True, True
-        deformation = np.linalg.solve(np.asarray(seed.cell), np.asarray(frame.cell))
-        # Keep shear and loading axis in the seed basis as well as signed strain.
-        tensor = (deformation @ deformation.T - np.eye(3)) / 2
-        components = tensor[np.triu_indices(3)]
-        coordinate = (
-            np.round(components, 8)
-            if info.get("loading_branch")
-            else np.floor(components / 0.025)
-        )
-        loading = [
-            str(info.get("loading_branch", info.get("route_id", ""))),
-            coordinate.tolist(),
-        ]
-    rare = (
-        strain
-        or str(phase).lower() in {"c15", "l12"}
-        or str(order).lower().startswith("afm")
-    )
-    key = [
-        frame.get_chemical_formula(empirical=True),
-        str(phase),
-        str(order),
-        alignment,
-        loading,
-    ]
-    return json.dumps(key, separators=(",", ":")), rare, strain
 
 
 def build_coverage(
