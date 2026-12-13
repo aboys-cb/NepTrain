@@ -48,6 +48,29 @@ def test_vasp_deltaspin_parse_full_outcar_fixture():
     assert np.allclose(res.mforce[1], [-0.0072396120, 0.0000004429, 0.0494380481], atol=1e-9)
 
 
+def test_vasp_atomic_titles_preserve_only_constrained_labels(tmp_path):
+    targets = np.array([[0.35, 0.0, 2.677], [-0.35, 0.0, 2.677]])
+    fixture = VASP_DS_DIR / "OUTCAR.final.txt"
+    original = deltaspin.read_result(fixture, ["Fe", "Fe"], targets)
+    text = fixture.read_text().replace(" VASP PROCAR LORBIT=11 Projector Spin Moment (uB)\n", "")
+    text = text.replace(" Moments below list constrained atoms; omitted atoms may have induced moments.",
+                        " Moments below list all ions in POSCAR order.")
+    text = text.replace("   ion elem", " Atomic Spin Moments (uB)\n   ion elem", 1)
+    text = text.replace(" Magnetic force (eV/uB)\n", "")
+    text = text.replace(" Unconstrained components have lambda = 0.\n",
+                        " Unconstrained components have lambda = 0.\n Atomic Magnetic Forces (eV/uB)\n")
+    assert "Atomic Spin Moments (uB)" in text and "Atomic Magnetic Forces (eV/uB)" in text
+    path = tmp_path / "OUTCAR"
+    path.write_text(text)
+    result = deltaspin.read_result(path, ["Fe", "Fe"], targets)
+    np.testing.assert_array_equal(result.spin, original.spin)
+    np.testing.assert_array_equal(result.mforce, original.mforce)
+
+    path.write_text(text.replace("DeltaSpin final constrained observables", "DeltaSpin-style unconstrained observables"))
+    with pytest.raises(deltaspin.DeltaSpinError, match="observables block"):
+        deltaspin.read_result(path, ["Fe", "Fe"], targets)
+
+
 @pytest.mark.parametrize(("printed", "free_energy", "expected"), [
     ("-18.6513695053390620", -18.65136951, -18.6513695053390620),
     (None, -12.34567890, -12.34567890),
