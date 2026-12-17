@@ -458,3 +458,166 @@ def test_selection_gpu_is_independent_of_evaluation_target():
     assert config.target_for_stage("analysis").name == "cpu"
     assert config.target_for_stage("selection").name == "gpu"
     assert SelectionConfig.from_mapping({"inference_backend": "cuda"}).inference_backend == "cuda"
+
+
+def test_group_scale_falls_back_on_float32_ulp_jitter_and_preserves_real_variance():
+    from NepTrain.scientific.fps import _group_scale, _pooled_scale
+
+    # (a) Real AlMnNiTi 6-frame float32 1-4 ULP jitter on dim 30 (~2.85e-9 in float64)
+    jitter_f32 = np.array(
+        [0.049627673, 0.049627677, 0.049627677, 0.049627677, 0.04962767, 0.049627677],
+        dtype=np.float32,
+    )
+    assert np.std(jitter_f32.astype(np.float64)) < 1e-8
+    varying_f32 = np.array([0.10, 0.12, 0.14, 0.16, 0.18, 0.20], dtype=np.float32)
+    arr_f32 = np.column_stack((jitter_f32, varying_f32))
+    expected_col1_std = float(np.std(varying_f32.astype(np.float64)))
+
+    for arr in (arr_f32, arr_f32.astype(np.float64)):
+        center, scale = _group_scale(arr, fallback_scale=np.array([0.05, 0.2]))
+        assert center[0] == pytest.approx(float(np.median(jitter_f32.astype(np.float64))))
+        assert scale[0] == pytest.approx(0.05)
+        assert scale[1] == pytest.approx(expected_col1_std)
+
+        for degenerate_fallback in (None, np.array([0.0, 0.2]), np.array([1e-9, 0.2])):
+            _, safe_scale = _group_scale(arr, fallback_scale=degenerate_fallback)
+            assert safe_scale[0] == pytest.approx(1.0)
+            assert safe_scale[1] == pytest.approx(expected_col1_std)
+
+        pooled = _pooled_scale(arr)
+        assert pooled[0] == pytest.approx(1.0)
+        assert pooled[1] == pytest.approx(expected_col1_std)
+
+    # (b) Large-magnitude (center ~= 100.0) float32 1-2 ULP jitter also falls back
+    base = np.float32(100.0)
+    ulp = np.spacing(base)
+    large_jitter_f32 = np.array(
+        [base, np.float32(base + ulp), base, base, np.float32(base - 2 * ulp), np.float32(base + ulp)],
+        dtype=np.float32,
+    )[:, None]
+    for arr in (large_jitter_f32, large_jitter_f32.astype(np.float64)):
+        _, scale = _group_scale(arr, fallback_scale=np.array([0.5]))
+        assert scale[0] == pytest.approx(0.5)
+        _, safe_scale = _group_scale(arr, fallback_scale=None)
+        assert safe_scale[0] == pytest.approx(1.0)
+        assert _pooled_scale(arr)[0] == pytest.approx(1.0)
+
+    # (c) Genuine small variances (e.g. n=2 std ~= 7.53e-4, n=11 std ~= 9.07e-3) keep group scale
+    pool_small = np.array([0.01])
+    small_n2_f32 = np.array([[0.05 - 7.53e-4], [0.05 + 7.53e-4]], dtype=np.float32)
+    expected_n2 = float(np.std(small_n2_f32.astype(np.float64)))
+    for arr in (small_n2_f32, small_n2_f32.astype(np.float64)):
+        _, scale = _group_scale(arr, fallback_scale=pool_small)
+        assert scale[0] == pytest.approx(expected_n2, rel=1e-6)
+
+    unit = np.linspace(-1.0, 1.0, 11)
+    small_n11_f32 = (0.1 + unit * (9.07e-3 / np.std(unit))).astype(np.float32)[:, None]
+    expected_n11 = float(np.std(small_n11_f32.astype(np.float64)))
+    for arr in (small_n11_f32, small_n11_f32.astype(np.float64)):
+        _, scale = _group_scale(arr, fallback_scale=pool_small)
+        assert scale[0] == pytest.approx(expected_n11, rel=1e-6)
+
+
+def test_fps_and_select_do_not_let_float32_ulp_jitter_monopolize_budget():
+    dim = 32
+    jitter_col30 = np.array(
+        [0.049627673, 0.049627677, 0.049627677, 0.049627677, 0.04962767, 0.049627677],
+        dtype=np.float32,
+    )
+    spread = np.array([-1.4, -1.35, -0.1, 0.1, 1.35, 1.4], dtype=np.float32) * np.float32(0.05)
+
+    def _unique_atoms(symbols: tuple[str, ...], offset: float) -> Atoms:
+        positions = [[i * 2.5 + offset, 0.0, 0.0] for i in range(len(symbols))]
+        return Atoms("".join(symbols), positions=positions, cell=[20.0, 20.0, 20.0], pbc=True)
+
+    normal_groups = [
+        ("Al", "Co", "Cr", "Fe"),
+        ("Co", "Cr", "Fe", "Ni"),
+        ("Cr", "Fe", "Mn", "Ni"),
+        ("Fe", "Mn", "Ni", "Ti"),
+        ("Al", "Cr", "Fe", "Ti"),
+    ]
+    bad_group = ("Al", "Mn", "Ni", "Ti")
+
+    ref_frames: list[Atoms] = []
+    ref_rows: list[np.ndarray] = []
+    uid = 0
+
+    for idx in range(6):
+        ref_frames.append(_unique_atoms(bad_group, 0.01 * uid))
+        uid += 1
+        row = np.full(dim, spread[idx], dtype=np.float32)
+        row[30] = jitter_col30[idx]
+        ref_rows.append(row)
+
+    for g_idx, elems in enumerate(normal_groups):
+        for idx in range(6):
+            ref_frames.append(_unique_atoms(elems, 0.01 * uid))
+            uid += 1
+            row = np.full(dim, spread[idx] + np.float32(0.02 * (g_idx + 1)), dtype=np.float32)
+            ref_rows.append(row)
+
+    cand_frames: list[Atoms] = []
+    cand_rows: list[np.ndarray] = []
+    cand_ids: list[str] = []
+    cand_strata: list[str] = []
+
+    for c_idx in range(4):
+        cand_frames.append(_unique_atoms(bad_group, 0.01 * uid))
+        uid += 1
+        row = np.zeros(dim, dtype=np.float32)
+        row[30] = np.float32(0.049627677 + 0.08 + 0.02 * c_idx)
+        cand_rows.append(row)
+        cand_ids.append(f"bad-{c_idx:02d}")
+        cand_strata.append("s0")
+
+    for g_idx, elems in enumerate(normal_groups):
+        base_shift = np.float32(0.02 * (g_idx + 1))
+        for c_idx in range(8):
+            cand_frames.append(_unique_atoms(elems, 0.01 * uid))
+            uid += 1
+            row = np.full(dim, base_shift, dtype=np.float32)
+            row[0] = base_shift + np.float32(0.5 + 0.2 * c_idx)
+            cand_rows.append(row)
+            cand_ids.append(f"good-{g_idx}-{c_idx:02d}")
+            cand_strata.append(f"s{g_idx + 1}")
+
+    ref_f32 = np.vstack(ref_rows).astype(np.float32)
+    cand_f32 = np.vstack(cand_rows).astype(np.float32)
+
+    for r_arr, c_arr in ((ref_f32, cand_f32), (ref_f32.astype(np.float64), cand_f32.astype(np.float64))):
+        res = hierarchical_farthest_point_sampling(
+            cand_frames,
+            c_arr,
+            cand_ids,
+            cand_strata,
+            budget=4,
+            reference_structures=ref_frames,
+            reference_descriptors=r_arr,
+        )
+        assert res.groups[bad_group].selected_count == 0
+        assert max(res.selected_novelty) < 100.0
+
+    sel = select_structures(
+        cand_frames,
+        references=ref_frames,
+        candidate_descriptors=cand_f32,
+        reference_descriptors=ref_f32,
+        max_selected=10,
+        novelty="auto",
+    )
+    assert sel.report["selected_count"] == 10
+    assert sel.report["group_selected"]["Al,Mn,Ni,Ti"] == 1
+    assert sel.report["max_novelty"] < 100.0
+
+    sel_compete = select_structures(
+        cand_frames,
+        references=ref_frames,
+        candidate_descriptors=cand_f32,
+        reference_descriptors=ref_f32,
+        max_selected=4,
+        novelty="auto",
+    )
+    assert sel_compete.report["selected_count"] == 4
+    assert sel_compete.report["group_selected"]["Al,Mn,Ni,Ti"] == 0
+    assert sel_compete.report["max_novelty"] < 100.0

@@ -253,27 +253,54 @@ def _normalized_group(
     return normalized_points, normalized_references
 
 
+_FLOAT32_EPS = float(np.finfo(np.float32).eps)
+# Descriptors are computed or stored in float32 before scaling, even when cast
+# to float64 here. Treat spreads within a small float32 rounding band—both in
+# absolute terms and relative to |center| and fallback_scale—as degenerate so
+# single-precision ULP jitter cannot act as a tiny denominator.
+_MIN_SCALE_ABS = _FLOAT32_EPS
+_MIN_SCALE_REL = 64.0 * _FLOAT32_EPS
+
+
+def _scale_floor(
+    center: np.ndarray,
+    fallback_scale: np.ndarray | None = None,
+) -> np.ndarray:
+    floor = np.maximum(_MIN_SCALE_ABS, _MIN_SCALE_REL * np.abs(center))
+    if fallback_scale is not None and len(fallback_scale) == len(floor):
+        fallback = np.asarray(fallback_scale, dtype=np.float64)
+        valid_fallback = np.where(
+            np.isfinite(fallback) & (fallback > 0.0), fallback, 0.0
+        )
+        floor = np.maximum(floor, _MIN_SCALE_REL * valid_fallback)
+    return floor
+
+
 def _pooled_scale(references):
     if len(references) < 2:
         return None
-    scale = np.std(references, axis=0, dtype=np.float64)
-    scale[scale < 1.0e-12] = 1.0
+    _, scale = _group_scale(references)
     return scale
 
 
 def _group_scale(fit, fallback_scale=None):
     # A warm-started FPS group measures novelty relative to the training set,
     # so candidates must not influence the coordinate system that defines
-    # training-set resolution. When a group has only 1 reference, fall back to
-    # the pooled reference standard deviation so cross-group novelty scales match.
+    # training-set resolution. When a group feature has zero or float32-noise
+    # spread, fall back to the pooled reference standard deviation (or 1.0 if
+    # the fallback itself is degenerate) so cross-group novelty scales match.
     fit = np.asarray(fit, dtype=np.float64)
     center = np.median(fit, axis=0)
     scale = np.std(fit, axis=0)
-    degenerate = scale < 1.0e-12
+    base_floor = _scale_floor(center)
+    floor = _scale_floor(center, fallback_scale)
+    degenerate = (~np.isfinite(scale)) | (scale < floor)
     if degenerate.any():
         if fallback_scale is not None and len(fallback_scale) == len(scale):
-            scale = np.where(degenerate, fallback_scale, scale)
-        scale[scale < 1.0e-12] = 1.0
+            scale = np.where(
+                degenerate, np.asarray(fallback_scale, dtype=np.float64), scale
+            )
+        scale[(~np.isfinite(scale)) | (scale < base_floor)] = 1.0
     return center, scale
 
 
@@ -419,6 +446,7 @@ def adaptive_novelty_threshold(
     )
     candidate_keys = tuple(element_set(value) for value in candidate_structures)
     reference_keys = tuple(element_set(value) for value in reference_structures)
+    pooled_scale = _pooled_scale(references)
     distances: list[float] = []
     for key in sorted(set(candidate_keys)):
         group_references = references[
@@ -427,7 +455,7 @@ def adaptive_novelty_threshold(
         if len(group_references) < 2:
             continue
         _, normalized_references = _normalized_group(
-            points[:0], group_references
+            points[:0], group_references, fallback_scale=pooled_scale
         )
         if len(normalized_references) > max_references_per_group:
             indices = np.linspace(
